@@ -23,6 +23,15 @@ public sealed class AccumulationRegisterAttribute(string name) : Attribute
 
     /// <summary>Balance or turnover. Balance by default.</summary>
     public AccumulationRegisterKind Kind { get; init; }
+
+    /// <summary>
+    /// Periodicity of the intervals of the totals table of a balance register, or
+    /// <see cref="RegisterPeriodicity.NonPeriodic"/>, the default, when the register keeps no
+    /// totals. The totals carry the balance of every combination of dimensions at the start of
+    /// an interval: a write corrects them by the difference of its records, and
+    /// <c>RecalculateTotalsAsync</c> builds them.
+    /// </summary>
+    public RegisterPeriodicity TotalsPeriodicity { get; init; }
 }
 
 /// <summary>

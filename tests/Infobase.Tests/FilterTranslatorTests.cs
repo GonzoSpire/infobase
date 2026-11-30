@@ -17,6 +17,7 @@ public sealed class FilterTranslatorTests
         .Register<Price>()
         .Register<Setting>()
         .Register<StockMovement>()
+        .Register<MonthlyStockMovement>()
         .Register<Sale>());
 
     [Fact]
@@ -160,6 +161,27 @@ public sealed class FilterTranslatorTests
         Assert.Throws<NotSupportedException>(() => store.Sql.SliceLast<Price>(NoonMarch15, x => (x.Value > 1m ? 1 : 2) == 1));
         Assert.Throws<NotSupportedException>(() => store.Sql.SliceLast<Price>(NoonMarch15, x => x.Value.ToString() == "1"));
         Assert.Throws<NotSupportedException>(() => store.Sql.SliceLast<Price>(NoonMarch15, x => Math.Round(x.Value) > 1m));
+    }
+
+    [Fact]
+    public void Only_a_condition_over_the_dimensions_alone_selects_whole_combinations()
+    {
+        using var store = CreateStore();
+        var register = store.Model.Get<MonthlyStockMovement>();
+        Guid[] warehouses = [Guid.NewGuid()];
+        Expression<Func<MonthlyStockMovement, bool>> oneDimension = x => x.Warehouse == warehouses[0];
+        Expression<Func<MonthlyStockMovement, bool>> manyDimensions = x => warehouses.Contains(x.Warehouse) && x.Nomenclature != Guid.Empty;
+        Expression<Func<MonthlyStockMovement, bool>> movement = x => x.Movement == MovementType.Income;
+        Expression<Func<MonthlyStockMovement, bool>> recorder = x => x.Recorder == Guid.Empty;
+        Expression<Func<MonthlyStockMovement, bool>> period = x => x.Period >= NoonMarch15;
+        Expression<Func<MonthlyStockMovement, bool>> resource = x => x.Quantity > 0m;
+
+        Assert.True(FilterTranslator.IsOverDimensions(register, oneDimension));
+        Assert.True(FilterTranslator.IsOverDimensions(register, manyDimensions));
+        Assert.False(FilterTranslator.IsOverDimensions(register, movement));
+        Assert.False(FilterTranslator.IsOverDimensions(register, recorder));
+        Assert.False(FilterTranslator.IsOverDimensions(register, period));
+        Assert.False(FilterTranslator.IsOverDimensions(register, resource));
     }
 
     // The condition part of a statement: from the first AND to the end of its line.

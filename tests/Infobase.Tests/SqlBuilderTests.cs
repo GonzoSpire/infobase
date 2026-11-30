@@ -14,12 +14,18 @@ public sealed class SqlBuilderTests
 
     private static readonly DateTimeOffset April1 = new(2026, 4, 1, 0, 0, 0, TimeSpan.Zero);
 
+    private static readonly DateTimeOffset February1 = new(2026, 2, 1, 0, 0, 0, TimeSpan.Zero);
+
+    private static readonly DateTimeOffset March1 = new(2026, 3, 1, 0, 0, 0, TimeSpan.Zero);
+
     private static InfobaseStore CreateStore() => new(options => options
         .WithConnectionString("Host=localhost")
         .Register<Price>()
         .Register<DocumentPrice>()
         .Register<Setting>()
         .Register<StockMovement>()
+        .Register<MonthlyStockMovement>()
+        .Register<TillMovement>()
         .Register<Sale>());
 
     [Fact]
@@ -102,6 +108,264 @@ public sealed class SqlBuilderTests
 
         Assert.Contains("has no balances",
             Assert.Throws<InvalidOperationException>(() => store.Sql.Balance<Sale>(NoonMarch15)).Message);
+    }
+
+    [Fact]
+    public void The_balance_of_a_register_with_totals_reads_the_totals_of_the_interval_and_the_movements_since_its_start()
+    {
+        using var store = CreateStore();
+
+        var statement = store.Sql.Balance<MonthlyStockMovement>(March1);
+
+        Assert.Equal("""
+            SELECT "warehouse", "nomenclature", @p0 AS "period", "quantity", "amount"
+            FROM (
+                SELECT "warehouse", "nomenclature", CAST(COALESCE(SUM("quantity"), 0) AS numeric) AS "quantity", CAST(COALESCE(SUM("amount"), 0) AS numeric) AS "amount"
+                FROM (
+                    SELECT "warehouse", "nomenclature", CAST(COALESCE(SUM(CASE WHEN "movement" = 1 THEN "quantity" ELSE -"quantity" END), 0) AS numeric) AS "quantity", CAST(COALESCE(SUM(CASE WHEN "movement" = 1 THEN "amount" ELSE -"amount" END), 0) AS numeric) AS "amount"
+                    FROM "reg"."monthly_stock"
+                    WHERE "period" < @p0
+                    GROUP BY "warehouse", "nomenclature"
+                ) "without_totals"
+                WHERE NOT EXISTS (SELECT 1 FROM "reg"."monthly_stock_totals" WHERE "period" = @p1)
+                GROUP BY "warehouse", "nomenclature"
+                UNION ALL
+                SELECT "warehouse", "nomenclature", CAST(COALESCE(SUM("quantity"), 0) AS numeric) AS "quantity", CAST(COALESCE(SUM("amount"), 0) AS numeric) AS "amount"
+                FROM (
+                    SELECT "warehouse", "nomenclature", "quantity", "amount"
+                    FROM "reg"."monthly_stock_totals"
+                    WHERE "period" = @p1
+                    UNION ALL
+                    SELECT "warehouse", "nomenclature", CAST(COALESCE(SUM(CASE WHEN "movement" = 1 THEN "quantity" ELSE -"quantity" END), 0) AS numeric) AS "quantity", CAST(COALESCE(SUM(CASE WHEN "movement" = 1 THEN "amount" ELSE -"amount" END), 0) AS numeric) AS "amount"
+                    FROM "reg"."monthly_stock"
+                    WHERE "period" >= @p1 AND "period" < @p0
+                    GROUP BY "warehouse", "nomenclature"
+                ) "with_totals"
+                WHERE EXISTS (SELECT 1 FROM "reg"."monthly_stock_totals" WHERE "period" = @p1)
+                GROUP BY "warehouse", "nomenclature"
+            ) "balance"
+            WHERE NOT ("quantity" = 0 AND "amount" = 0)
+            """, statement.Text);
+        Assert.Equal(
+            new object?[] { March1, RegisterPeriod.Normalize(RegisterPeriodicity.Month, March1, store.TimeZone) },
+            statement.Parameters.Select(parameter => parameter.Value).ToArray());
+    }
+
+    [Fact]
+    public void A_moment_inside_an_interval_of_the_totals_adds_the_movements_since_its_start()
+    {
+        using var store = CreateStore();
+
+        var statement = store.Sql.Balance<MonthlyStockMovement>(NoonMarch15);
+
+        Assert.Contains("WHERE \"period\" <= @p0\n", statement.Text);
+        Assert.Contains("WHERE \"period\" >= @p1 AND \"period\" <= @p0\n", statement.Text);
+    }
+
+    [Fact]
+    public void A_condition_over_the_dimensions_alone_is_answered_from_the_totals()
+    {
+        using var store = CreateStore();
+        var warehouse = Guid.NewGuid();
+
+        var statement = store.Sql.Balance<MonthlyStockMovement>(March1, x => x.Warehouse == warehouse);
+
+        Assert.Contains("WHERE \"period\" < @p0 AND (\"warehouse\" = @p2)", statement.Text);
+        Assert.Contains("WHERE \"period\" = @p1 AND (\"warehouse\" = @p3)", statement.Text);
+        Assert.Contains("WHERE \"period\" >= @p1 AND \"period\" < @p0 AND (\"warehouse\" = @p4)", statement.Text);
+    }
+
+    [Fact]
+    public void A_condition_over_anything_but_the_dimensions_sums_the_movements()
+    {
+        using var store = CreateStore();
+
+        var statement = store.Sql.Balance<MonthlyStockMovement>(March1, x => x.Movement == MovementType.Income);
+
+        Assert.DoesNotContain("monthly_stock_totals", statement.Text);
+        Assert.Contains("WHERE \"period\" < @p0 AND (\"movement\" = @p1)\n    GROUP BY \"warehouse\", \"nomenclature\"", statement.Text);
+    }
+
+    [Fact]
+    public void Balances_and_turnovers_of_a_register_with_totals_open_with_the_totals()
+    {
+        using var store = CreateStore();
+
+        var statement = store.Sql.BalanceAndTurnovers<MonthlyStockMovement>(February1, April1, TurnoverPeriodicity.Month);
+
+        Assert.Contains("""
+            "opening" AS (
+                SELECT "warehouse", "nomenclature", "quantity" AS "quantity_opening", "amount" AS "amount_opening"
+                FROM (
+                    SELECT "warehouse", "nomenclature", CAST(COALESCE(SUM("quantity"), 0) AS numeric) AS "quantity", CAST(COALESCE(SUM("amount"), 0) AS numeric) AS "amount"
+                    FROM (
+                        SELECT "warehouse", "nomenclature", CAST(COALESCE(SUM(CASE WHEN "movement" = 1 THEN "quantity" ELSE -"quantity" END), 0) AS numeric) AS "quantity", CAST(COALESCE(SUM(CASE WHEN "movement" = 1 THEN "amount" ELSE -"amount" END), 0) AS numeric) AS "amount"
+                        FROM "reg"."monthly_stock"
+                        WHERE "period" < @p1
+                        GROUP BY "warehouse", "nomenclature"
+                    ) "without_totals"
+            """, statement.Text);
+        Assert.Contains(") \"balance\"\n),\n\"united\" AS (", statement.Text);
+    }
+
+    [Fact]
+    public void A_write_of_a_register_with_totals_locks_their_table_and_reads_their_horizon()
+    {
+        using var store = CreateStore();
+        var register = store.Model.Get<MonthlyStockMovement>();
+
+        Assert.Equal("LOCK TABLE \"reg\".\"monthly_stock_totals\" IN ROW EXCLUSIVE MODE", store.Sql.LockTotalsForWrite(register).Text);
+        Assert.Equal("LOCK TABLE \"reg\".\"monthly_stock_totals\" IN EXCLUSIVE MODE", store.Sql.LockTotals(register).Text);
+        Assert.Equal("SELECT MAX(\"period\") FROM \"reg\".\"monthly_stock_totals\"", store.Sql.TotalsHorizon(register).Text);
+    }
+
+    [Fact]
+    public void The_first_write_after_an_interval_brings_every_combination_over_to_the_next()
+    {
+        using var store = CreateStore();
+        var register = store.Model.Get<MonthlyStockMovement>();
+
+        var statement = store.Sql.OpenTotals(register, February1, March1);
+
+        Assert.Equal("""
+            WITH "opened" AS (
+                INSERT INTO "reg"."monthly_stock_totals" ("period", "warehouse", "nomenclature", "quantity", "amount")
+                SELECT @p1, "warehouse", "nomenclature", CAST(COALESCE(SUM("quantity"), 0) AS numeric) AS "quantity", CAST(COALESCE(SUM("amount"), 0) AS numeric) AS "amount"
+                FROM (
+                    SELECT "warehouse", "nomenclature", "quantity", "amount"
+                    FROM "reg"."monthly_stock_totals"
+                    WHERE "period" = @p0
+                    UNION ALL
+                    SELECT "warehouse", "nomenclature", CAST(COALESCE(SUM(CASE WHEN "movement" = 1 THEN "quantity" ELSE -"quantity" END), 0) AS numeric) AS "quantity", CAST(COALESCE(SUM(CASE WHEN "movement" = 1 THEN "amount" ELSE -"amount" END), 0) AS numeric) AS "amount"
+                    FROM "reg"."monthly_stock"
+                    WHERE "period" >= @p0 AND "period" < @p1
+                    GROUP BY "warehouse", "nomenclature"
+                ) "united"
+                GROUP BY "warehouse", "nomenclature"
+                ORDER BY "warehouse", "nomenclature"
+                ON CONFLICT ("period", "warehouse", "nomenclature") DO NOTHING
+                RETURNING 1
+            )
+            DELETE FROM "reg"."monthly_stock_totals"
+            WHERE "period" = @p0 AND ("quantity" = 0 AND "amount" = 0)
+            """, statement.Text);
+        Assert.Equal(new object?[] { February1, March1 }, statement.Parameters.Select(parameter => parameter.Value).ToArray());
+    }
+
+    [Fact]
+    public void A_write_adds_its_difference_to_the_totals_of_every_interval_after_the_change()
+    {
+        using var store = CreateStore();
+        var register = store.Model.Get<MonthlyStockMovement>();
+        var east = Guid.NewGuid();
+        var lenses = Guid.NewGuid();
+        var frames = Guid.NewGuid();
+        TotalsRowChange[] rows =
+        [
+            new(February1, [east, lenses], [10m, 100m]),
+            new(March1, [east, frames], [-3m, 0m]),
+        ];
+
+        var statement = store.Sql.InsertTotals(register, rows);
+
+        Assert.Equal($"""
+            INSERT INTO "reg"."monthly_stock_totals" AS "totals" ("period", "warehouse", "nomenclature", "quantity", "amount")
+            VALUES
+                (@p0, @p1, @p2, @p3, @p4),
+                (@p5, @p6, @p7, @p8, @p9)
+            ON CONFLICT ("period", "warehouse", "nomenclature") DO UPDATE SET "quantity" = "totals"."quantity" + EXCLUDED."quantity", "amount" = "totals"."amount" + EXCLUDED."amount"
+            """, statement.Text);
+        Assert.Equal(new object?[] { February1, east, lenses, 10m, 100m, March1, east, frames, -3m, 0m }, statement.Parameters.Select(parameter => parameter.Value).ToArray());
+
+        // What a write brings to zero goes, but for the row of the latest interval, which keeps the horizon.
+        Assert.Equal("""
+            DELETE FROM "reg"."monthly_stock_totals"
+            WHERE ("period", "warehouse", "nomenclature") IN ((@p0, @p1, @p2), (@p3, @p4, @p5)) AND "period" < @p6 AND ("quantity" = 0 AND "amount" = 0)
+            """, store.Sql.DeleteZeroTotals(register, rows, April1).Text);
+    }
+
+    [Fact]
+    public void The_totals_of_a_register_without_dimensions_have_the_period_for_their_whole_key()
+    {
+        using var store = CreateStore();
+        var register = store.Model.Get<TillMovement>();
+        TotalsRowChange[] rows = [new(March1, [], [5m])];
+
+        Assert.Equal("""
+            INSERT INTO "reg"."till_totals" AS "totals" ("period", "amount")
+            VALUES
+                (@p0, @p1)
+            ON CONFLICT ("period") DO UPDATE SET "amount" = "totals"."amount" + EXCLUDED."amount"
+            """, store.Sql.InsertTotals(register, rows).Text);
+        Assert.Equal("""
+            DELETE FROM "reg"."till_totals"
+            WHERE ("period") IN ((@p0)) AND "period" < @p1 AND ("amount" = 0)
+            """, store.Sql.DeleteZeroTotals(register, rows, April1).Text);
+
+        var balance = store.Sql.Balance<TillMovement>(March1);
+
+        Assert.Contains("SELECT @p0 AS \"period\", \"amount\"", balance.Text);
+        Assert.DoesNotContain("GROUP BY", balance.Text);
+    }
+
+    [Fact]
+    public void A_recalculation_rebuilds_the_totals_from_an_interval_to_the_horizon()
+    {
+        using var store = CreateStore();
+        var register = store.Model.Get<MonthlyStockMovement>();
+
+        Assert.Equal("DELETE FROM \"reg\".\"monthly_stock_totals\" WHERE \"period\" >= @p0", store.Sql.DeleteTotals(register, February1).Text);
+
+        var statement = store.Sql.BuildTotals(register, February1, April1);
+        Assert.Equal("""
+            WITH "intervals" AS (
+                SELECT DISTINCT date_trunc('month', "local") AS "bucket_local"
+                FROM generate_series(GREATEST(@p1, date_trunc('day', (SELECT MIN("period") FROM "reg"."monthly_stock") AT TIME ZONE @p0)), @p2, INTERVAL '1 day') AS "day"("local")
+            ),
+            "src" AS (
+                SELECT "period" AT TIME ZONE @p0 AS "local", "warehouse", "nomenclature", "movement", "quantity", "amount"
+                FROM "reg"."monthly_stock"
+            ),
+            "movements" AS (
+                SELECT date_trunc('month', "local") AS "bucket_local", "warehouse", "nomenclature", CAST(COALESCE(SUM(CASE WHEN "movement" = 1 THEN "quantity" ELSE -"quantity" END), 0) AS numeric) AS "quantity", CAST(COALESCE(SUM(CASE WHEN "movement" = 1 THEN "amount" ELSE -"amount" END), 0) AS numeric) AS "amount"
+                FROM "src"
+                GROUP BY date_trunc('month', "local"), "warehouse", "nomenclature"
+            ),
+            "running" AS (
+                SELECT "bucket_local",
+                    "warehouse",
+                    "nomenclature",
+                    "quantity",
+                    "amount",
+                    CAST(COALESCE(SUM("quantity") OVER "balance", 0) AS numeric) AS "quantity_balance",
+                    CAST(COALESCE(SUM("amount") OVER "balance", 0) AS numeric) AS "amount_balance",
+                    LEAD("bucket_local") OVER (PARTITION BY "warehouse", "nomenclature" ORDER BY "bucket_local") AS "next_local"
+                FROM "movements"
+                WINDOW "balance" AS (PARTITION BY "warehouse", "nomenclature" ORDER BY "bucket_local" ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING)
+            ),
+            "rows" AS (
+                SELECT "bucket_local", "warehouse", "nomenclature", "quantity_balance", "amount_balance"
+                FROM "running"
+                WHERE "bucket_local" >= @p1 AND "bucket_local" <= @p2
+                UNION ALL
+                SELECT "i"."bucket_local", "r"."warehouse", "r"."nomenclature", "r"."quantity_balance" + "r"."quantity", "r"."amount_balance" + "r"."amount"
+                FROM "running" "r"
+                JOIN "intervals" "i" ON "i"."bucket_local" > "r"."bucket_local" AND ("i"."bucket_local" < "r"."next_local" OR "r"."next_local" IS NULL)
+            )
+            INSERT INTO "reg"."monthly_stock_totals" AS "totals" ("period", "warehouse", "nomenclature", "quantity", "amount")
+            SELECT "bucket_local" AT TIME ZONE @p0, "warehouse", "nomenclature", "quantity_balance", "amount_balance"
+            FROM "rows"
+            WHERE NOT ("quantity_balance" = 0 AND "amount_balance" = 0) OR "bucket_local" = @p2
+            ON CONFLICT ("period", "warehouse", "nomenclature") DO UPDATE SET "quantity" = "totals"."quantity" + EXCLUDED."quantity", "amount" = "totals"."amount" + EXCLUDED."amount"
+            """, statement.Text);
+        Assert.Equal(
+            new object?[]
+            {
+                IanaId(store.TimeZone),
+                RegisterPeriod.Normalize(RegisterPeriodicity.Month, February1, store.TimeZone).DateTime,
+                RegisterPeriod.Normalize(RegisterPeriodicity.Month, April1, store.TimeZone).DateTime,
+            },
+            statement.Parameters.Select(parameter => parameter.Value).ToArray());
     }
 
     [Fact]

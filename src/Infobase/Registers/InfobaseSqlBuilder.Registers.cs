@@ -63,35 +63,130 @@ public sealed partial class InfobaseSqlBuilder
     /// <summary>
     /// The balances of a balance register: for every combination of dimensions the resources
     /// carry the sum of the incomes minus the expenses with a period not after the moment. A
-    /// combination where every balance is zero is absent.
+    /// combination where every balance is zero is absent. When the register keeps totals and the
+    /// condition is over the dimensions alone, the balance is read from the totals of the interval
+    /// of the moment and the movements since the start of the interval.
     /// </summary>
     public SqlStatement Balance<T>(RegisterMoment moment, Expression<Func<T, bool>>? condition = null)
         where T : AccumulationRecord
     {
         var register = BalanceRegister(typeof(T), nameof(Balance));
-        var dimensions = register.Dimensions.Select(field => field.ColumnName).ToList();
-        var balances = register.Resources.Select(field => $"{Sum(Signed(field), field)} AS {field.QuotedColumnName}");
         var sql = new SqlText();
         var period = sql.Param(moment.Value);
 
         var outer = new List<string>();
-        outer.AddRange(dimensions.Select(Naming.Quote));
+        outer.AddRange(register.Dimensions.Select(field => field.QuotedColumnName));
         outer.Add($"{period} AS \"period\"");
         outer.AddRange(register.Resources.Select(field => field.QuotedColumnName));
 
-        sql.Append("SELECT ").Append(string.Join(", ", outer))
-            .Append("\nFROM (\n    SELECT ")
-            .Append(string.Join(", ", dimensions.Select(Naming.Quote).Concat(balances)))
-            .Append($"\n    FROM {register.QuotedTableName}\n    WHERE \"period\" {Operator(moment, before: true)} {period}");
-        WriteCondition(sql, register, condition);
-        if (dimensions.Count > 0)
-        {
-            sql.Append($"\n    GROUP BY {QuoteColumns(dimensions)}");
-        }
-
+        sql.Append("SELECT ").Append(string.Join(", ", outer)).Append("\nFROM (");
+        AppendBalance(sql, register, moment, period, condition, "    ");
         sql.Append("\n) \"balance\"\nWHERE ").Append(AllZero(register.Resources.Select(field => field.ColumnName)));
         return sql.Build();
     }
+
+    /// <summary>
+    /// Appends, indented, the query of the balance of every combination of dimensions at a
+    /// moment: the sum of the movements, or, when the register keeps totals and the condition is
+    /// over the dimensions alone, the totals of the interval of the moment and the movements
+    /// since the start of the interval.
+    /// </summary>
+    private void AppendBalance(
+        SqlText sql,
+        RegisterDefinition register,
+        RegisterMoment moment,
+        string period,
+        LambdaExpression? condition,
+        string indent)
+    {
+        if (UsesTotals(register, condition))
+        {
+            AppendTotalsBalance(sql, register, moment, period, condition, indent);
+            return;
+        }
+
+        AppendSumOfMovements(sql, register, moment, period, condition, indent);
+    }
+
+    /// <summary>Appends, indented, the sum of the signed movements up to a moment, per combination of dimensions.</summary>
+    private static void AppendSumOfMovements(
+        SqlText sql,
+        RegisterDefinition register,
+        RegisterMoment moment,
+        string period,
+        LambdaExpression? condition,
+        string indent)
+    {
+        var dimensions = register.Dimensions.Select(field => field.ColumnName).ToList();
+        sql.Append($"\n{indent}SELECT ").Append(string.Join(", ", dimensions.Select(Naming.Quote)
+                .Concat(register.Resources.Select(field => $"{Sum(Signed(field), field)} AS {field.QuotedColumnName}"))))
+            .Append($"\n{indent}FROM {register.QuotedTableName}")
+            .Append($"\n{indent}WHERE \"period\" {Operator(moment, before: true)} {period}");
+        WriteCondition(sql, register, condition);
+        if (dimensions.Count > 0)
+        {
+            sql.Append($"\n{indent}GROUP BY {QuoteColumns(dimensions)}");
+        }
+    }
+
+    /// <summary>
+    /// Appends the balance at a moment from the totals of a register. The totals answer only
+    /// when the interval of the moment is open, which a row of totals at its start tells; until
+    /// then the movements are summed as without totals.
+    /// </summary>
+    private void AppendTotalsBalance(
+        SqlText sql,
+        RegisterDefinition register,
+        RegisterMoment moment,
+        string period,
+        LambdaExpression? condition,
+        string indent)
+    {
+        var dimensions = register.Dimensions.Select(field => field.ColumnName).ToList();
+        var head = dimensions.Select(Naming.Quote).ToList();
+        var sums = register.Resources.Select(field => $"{Sum(field.QuotedColumnName, field)} AS {field.QuotedColumnName}");
+        var start = sql.Param(RegisterPeriod.Normalize(register.TotalsPeriodicity!.Value, moment.Value, _timeZone));
+        var covers = $"(SELECT 1 FROM {register.QuotedTotalsTableName} WHERE \"period\" = {start})";
+        var inner = indent + "    ";
+
+        sql.Append($"\n{indent}SELECT ").Append(string.Join(", ", head.Concat(sums))).Append($"\n{indent}FROM (");
+        AppendSumOfMovements(sql, register, moment, period, condition, inner);
+        sql.Append($"\n{indent}) \"without_totals\"\n{indent}WHERE NOT EXISTS {covers}");
+        if (dimensions.Count > 0)
+        {
+            sql.Append($"\n{indent}GROUP BY {QuoteColumns(dimensions)}");
+        }
+
+        sql.Append($"\n{indent}UNION ALL")
+            .Append($"\n{indent}SELECT ").Append(string.Join(", ", head.Concat(sums))).Append($"\n{indent}FROM (")
+            .Append($"\n{inner}SELECT ").Append(string.Join(", ", head.Concat(register.Resources.Select(field => field.QuotedColumnName))))
+            .Append($"\n{inner}FROM {register.QuotedTotalsTableName}")
+            .Append($"\n{inner}WHERE \"period\" = {start}");
+        WriteCondition(sql, register, condition);
+        sql.Append($"\n{inner}UNION ALL")
+            .Append($"\n{inner}SELECT ").Append(string.Join(", ", head.Concat(
+                register.Resources.Select(field => $"{Sum(Signed(field), field)} AS {field.QuotedColumnName}"))))
+            .Append($"\n{inner}FROM {register.QuotedTableName}")
+            .Append($"\n{inner}WHERE \"period\" >= {start} AND \"period\" {Operator(moment, before: true)} {period}");
+        WriteCondition(sql, register, condition);
+        if (dimensions.Count > 0)
+        {
+            sql.Append($"\n{inner}GROUP BY {QuoteColumns(dimensions)}");
+        }
+
+        sql.Append($"\n{indent}) \"with_totals\"\n{indent}WHERE EXISTS {covers}");
+        if (dimensions.Count > 0)
+        {
+            sql.Append($"\n{indent}GROUP BY {QuoteColumns(dimensions)}");
+        }
+    }
+
+    /// <summary>
+    /// Whether the totals of a register answer a condition: with none, or with one over the
+    /// dimensions alone, which selects whole combinations as the totals are kept per combination.
+    /// </summary>
+    private static bool UsesTotals(RegisterDefinition register, LambdaExpression? condition) =>
+        register.HasTotals && (condition is null || FilterTranslator.IsOverDimensions(register, condition));
 
     /// <summary>
     /// The turnovers of an accumulation register for the records with a period from
@@ -152,7 +247,9 @@ public sealed partial class InfobaseSqlBuilder
     /// <paramref name="begin"/> (included) to <paramref name="end"/> (not included): the balance
     /// at the start of every interval, the income, the expense, the turnover and the balance at
     /// its end. A combination that had a balance before the period but no movements in it gets
-    /// the first interval. A row where every value is zero is absent.
+    /// the first interval. A row where every value is zero is absent. When the register keeps
+    /// totals and the condition is over the dimensions alone, the balance at the start is read
+    /// from them.
     /// </summary>
     /// <exception cref="NotSupportedException">The rows are asked per recorder: one recorder has no interval of its own.</exception>
     public SqlStatement BalanceAndTurnovers<T>(
@@ -253,14 +350,26 @@ public sealed partial class InfobaseSqlBuilder
             sql.Append("\n    GROUP BY ").Append(string.Join(", ", grouping.Select(group => group.Expression)));
         }
 
-        sql.Append("\n),\n\"opening\" AS (\n    SELECT ")
-            .Append(string.Join(", ", dimensions.Select(Naming.Quote)
-                .Concat(resources.Select(field => $"{Sum(Signed(field), field)} AS {Naming.Quote(Opening(field))}"))))
-            .Append($"\n    FROM {register.QuotedTableName}\n    WHERE \"period\" < {from}");
-        WriteCondition(sql, register, condition);
-        if (dimensions.Count > 0)
+        if (UsesTotals(register, condition))
         {
-            sql.Append($"\n    GROUP BY {QuoteColumns(dimensions)}");
+            sql.Append("\n),\n\"opening\" AS (\n    SELECT ")
+                .Append(string.Join(", ", dimensions.Select(Naming.Quote)
+                    .Concat(resources.Select(field => $"{field.QuotedColumnName} AS {Naming.Quote(Opening(field))}"))))
+                .Append("\n    FROM (");
+            AppendBalance(sql, register, RegisterMoment.StartOf(begin), from, condition, "        ");
+            sql.Append("\n    ) \"balance\"");
+        }
+        else
+        {
+            sql.Append("\n),\n\"opening\" AS (\n    SELECT ")
+                .Append(string.Join(", ", dimensions.Select(Naming.Quote)
+                    .Concat(resources.Select(field => $"{Sum(Signed(field), field)} AS {Naming.Quote(Opening(field))}"))))
+                .Append($"\n    FROM {register.QuotedTableName}\n    WHERE \"period\" < {from}");
+            WriteCondition(sql, register, condition);
+            if (dimensions.Count > 0)
+            {
+                sql.Append($"\n    GROUP BY {QuoteColumns(dimensions)}");
+            }
         }
 
         sql.Append("\n),\n\"united\" AS (\n    SELECT ").Append(string.Join(", ", movements))
@@ -291,6 +400,12 @@ public sealed partial class InfobaseSqlBuilder
             if (register.IsPeriodic && register.Dimensions.Count > 0)
             {
                 sql.AppendLine(CreateIndex(register));
+            }
+
+            if (register.HasTotals)
+            {
+                sql.AppendLine(CreateTotalsTable(register));
+                sql.AppendLine(CreatePeriodIndex(register));
             }
         }
 
@@ -326,6 +441,28 @@ public sealed partial class InfobaseSqlBuilder
     private static string CreateIndex(RegisterDefinition register) =>
         $"CREATE INDEX IF NOT EXISTS {Naming.Quote("ix_" + register.Name + "_dims")} ON {register.QuotedTableName} " +
         $"({QuoteColumns(register.Dimensions.Select(field => field.ColumnName).Concat(["period"]))});";
+
+    // A combination with a NULL dimension has no row of totals, and a balance is never NULL.
+    private static string CreateTotalsTable(RegisterDefinition register)
+    {
+        var columns = new List<string> { "    \"period\" timestamptz NOT NULL" };
+        columns.AddRange(register.Dimensions.Select(field => $"    {field.QuotedColumnName} {field.SqlType} NOT NULL"));
+        columns.AddRange(register.Resources.Select(field => $"    {field.QuotedColumnName} {field.SqlType} NOT NULL"));
+        columns.Add($"    CONSTRAINT {Naming.Quote("pk_" + register.Name + "_totals")} PRIMARY KEY ({QuoteColumns(TotalsKey(register))})");
+        return $"CREATE TABLE IF NOT EXISTS {register.QuotedTotalsTableName} (\n{string.Join(",\n", columns)}\n);";
+    }
+
+    // The movements of one interval, which every balance from the totals reads, are found by the period alone.
+    private static string CreatePeriodIndex(RegisterDefinition register) =>
+        $"CREATE INDEX IF NOT EXISTS {Naming.Quote("ix_" + register.Name + "_period")} ON {register.QuotedTableName} (\"period\");";
+
+    /// <summary>The columns of the key of the totals table: the interval, then the dimensions.</summary>
+    private static List<string> TotalsKey(RegisterDefinition register) =>
+        ["period", .. register.Dimensions.Select(field => field.ColumnName)];
+
+    /// <summary>The columns of the totals table: the key, then the resources.</summary>
+    private static List<string> TotalsColumns(RegisterDefinition register) =>
+        [.. TotalsKey(register), .. register.Resources.Select(field => field.ColumnName)];
 
     internal SqlStatement DeleteByRecorder(RegisterDefinition register, Guid recorder)
     {
@@ -385,6 +522,192 @@ public sealed partial class InfobaseSqlBuilder
                 .Append(changed.Count == 0 ? "NOTHING" : $"UPDATE SET {string.Join(", ", changed)}");
         }
 
+        return sql.Build();
+    }
+
+    /// <summary>
+    /// Locks the totals table for a write that corrects the totals: other writes go on, but the
+    /// opening of an interval and a recalculation wait for the write to end.
+    /// </summary>
+    internal SqlStatement LockTotalsForWrite(RegisterDefinition register) =>
+        new SqlText().Append($"LOCK TABLE {register.QuotedTotalsTableName} IN ROW EXCLUSIVE MODE").Build();
+
+    /// <summary>
+    /// Locks the totals table against every other write: a recalculation, and a write that builds
+    /// the totals, read and write them as a whole.
+    /// </summary>
+    internal SqlStatement LockTotals(RegisterDefinition register) =>
+        new SqlText().Append($"LOCK TABLE {register.QuotedTotalsTableName} IN EXCLUSIVE MODE").Build();
+
+    /// <summary>
+    /// The horizon of the totals of a register: the latest start of an interval they cover, or
+    /// nothing when there are none.
+    /// </summary>
+    internal SqlStatement TotalsHorizon(RegisterDefinition register) =>
+        new SqlText().Append($"SELECT MAX(\"period\") FROM {register.QuotedTotalsTableName}").Build();
+
+    /// <summary>Whether a register has a movement stored.</summary>
+    internal SqlStatement HasMovements(RegisterDefinition register) =>
+        new SqlText().Append($"SELECT EXISTS (SELECT 1 FROM {register.QuotedTableName})").Build();
+
+    /// <summary>
+    /// Opens the interval after the one that starts at <paramref name="current"/>: every
+    /// combination carries its balance at the start of the interval that follows, which is its
+    /// balance at the start of the current one plus the movements in between. A row of zeros is
+    /// carried too, so that the horizon moves on even where every balance is zero, and the rows
+    /// of zeros left behind in the current interval go.
+    /// </summary>
+    internal SqlStatement OpenTotals(RegisterDefinition register, DateTimeOffset current, DateTimeOffset next)
+    {
+        var sql = new SqlText();
+        var from = sql.Param(current);
+        var to = sql.Param(next);
+        var dimensions = register.Dimensions.Select(field => field.ColumnName).ToList();
+        var sums = register.Resources.Select(field => (Alias: field.ColumnName, Expression: Sum(Signed(field), field))).ToList();
+        var key = QuoteColumns(dimensions);
+        var allZero = $"({string.Join(" AND ", register.Resources.Select(field => $"{field.QuotedColumnName} = 0"))})";
+
+        sql.Append("WITH \"opened\" AS (\n    ")
+            .Append($"INSERT INTO {register.QuotedTotalsTableName} ({QuoteColumns(TotalsColumns(register))})\n    SELECT {to}, ")
+            .Append(string.Join(", ", dimensions.Select(Naming.Quote).Concat(register.Resources.Select(field =>
+                $"CAST(COALESCE(SUM({field.QuotedColumnName}), 0) AS {field.SqlType}) AS {field.QuotedColumnName}"))))
+            .Append("\n    FROM (\n        SELECT ")
+            .Append(string.Join(", ", dimensions.Select(Naming.Quote).Concat(register.Resources.Select(field => field.QuotedColumnName))))
+            .Append($"\n        FROM {register.QuotedTotalsTableName}\n        WHERE \"period\" = {from}")
+            .Append("\n        UNION ALL\n        SELECT ").Append(string.Join(", ", GroupColumns(Grouping(null, byRecorder: false, dimensions), sums)))
+            .Append($"\n        FROM {register.QuotedTableName}\n        WHERE \"period\" >= {from} AND \"period\" < {to}");
+        if (dimensions.Count > 0)
+        {
+            sql.Append($"\n        GROUP BY {key}");
+        }
+
+        sql.Append("\n    ) \"united\"");
+        if (dimensions.Count > 0)
+        {
+            sql.Append($"\n    GROUP BY {key}\n    ORDER BY {key}");
+        }
+
+        sql.Append($"\n    ON CONFLICT ({QuoteColumns(TotalsKey(register))}) DO NOTHING\n    RETURNING 1\n)\n")
+            .Append($"DELETE FROM {register.QuotedTotalsTableName}\nWHERE \"period\" = {from} AND ").Append(allZero);
+        return sql.Build();
+    }
+
+    /// <summary>
+    /// Corrects the totals of a register by what a write changed. The row of an interval gets
+    /// the difference added; a combination without a row gets one with the difference, as its
+    /// balance before the write was zero.
+    /// </summary>
+    internal SqlStatement InsertTotals(RegisterDefinition register, IReadOnlyList<TotalsRowChange> rows)
+    {
+        var sql = new SqlText();
+        var values = new List<string>(rows.Count);
+        foreach (var row in rows)
+        {
+            var cells = new List<string> { sql.Param(row.Period) };
+            cells.AddRange(row.Dimensions.Select(sql.Param));
+            cells.AddRange(row.Deltas.Select(sql.Param));
+            values.Add($"    ({string.Join(", ", cells)})");
+        }
+
+        return sql.Append($"INSERT INTO {register.QuotedTotalsTableName} AS \"totals\" ({QuoteColumns(TotalsColumns(register))})\nVALUES\n")
+            .Append(string.Join(",\n", values))
+            .Append($"\nON CONFLICT ({QuoteColumns(TotalsKey(register))}) DO UPDATE SET {string.Join(", ", TotalsUpdate(register))}")
+            .Build();
+    }
+
+    /// <summary>Adds the resources of a proposed row to the ones of the row that is stored.</summary>
+    private static IEnumerable<string> TotalsUpdate(RegisterDefinition register) =>
+        register.Resources.Select(field =>
+            $"{field.QuotedColumnName} = \"totals\".{field.QuotedColumnName} + EXCLUDED.{field.QuotedColumnName}");
+
+    /// <summary>
+    /// Deletes the rows a write brought to zero in the intervals before the horizon. The row of
+    /// the latest interval stays: it keeps the horizon where it is when every balance is zero.
+    /// </summary>
+    internal SqlStatement DeleteZeroTotals(RegisterDefinition register, IReadOnlyList<TotalsRowChange> rows, DateTimeOffset horizon)
+    {
+        var sql = new SqlText();
+        var keys = new List<string>(rows.Count);
+        foreach (var row in rows)
+        {
+            var cells = new List<string> { sql.Param(row.Period) };
+            cells.AddRange(row.Dimensions.Select(sql.Param));
+            keys.Add($"({string.Join(", ", cells)})");
+        }
+
+        var allZero = string.Join(" AND ", register.Resources.Select(field => $"{field.QuotedColumnName} = 0"));
+        return sql.Append($"DELETE FROM {register.QuotedTotalsTableName}\nWHERE ({QuoteColumns(TotalsKey(register))}) IN ({string.Join(", ", keys)})")
+            .Append($" AND \"period\" < {sql.Param(horizon)} AND ({allZero})")
+            .Build();
+    }
+
+    /// <summary>Deletes the totals of a register from the start of an interval on.</summary>
+    internal SqlStatement DeleteTotals(RegisterDefinition register, DateTimeOffset from)
+    {
+        var sql = new SqlText();
+        return sql.Append($"DELETE FROM {register.QuotedTotalsTableName} WHERE \"period\" >= {sql.Param(from)}").Build();
+    }
+
+    /// <summary>
+    /// Builds the totals of a register from its movements: the balance of every combination of
+    /// dimensions at the start of every interval from <paramref name="from"/> to
+    /// <paramref name="horizon"/>, where it is not zero. A combination carries its balance
+    /// through the intervals without movements, to the next interval with movements or to the
+    /// horizon. In the horizon every row stays, zero or not: a row of zeros keeps the horizon
+    /// where it is when every balance is zero.
+    /// </summary>
+    internal SqlStatement BuildTotals(RegisterDefinition register, DateTimeOffset from, DateTimeOffset horizon)
+    {
+        var sql = new SqlText();
+        var periodicity = register.TotalsPeriodicity!.Value;
+        var timeZone = sql.Param(_timeZoneId);
+        // The beginning of time cannot be rounded in a zone east of Greenwich; as a bound it needs no rounding.
+        var begin = sql.ParamLocal(from == DateTimeOffset.MinValue ? from.DateTime : RegisterPeriod.Normalize(periodicity, from, _timeZone).DateTime);
+        var end = sql.ParamLocal(RegisterPeriod.Normalize(periodicity, horizon, _timeZone).DateTime);
+        var dimensions = register.Dimensions.Select(field => field.ColumnName).ToList();
+        var key = QuoteColumns(dimensions);
+        var partition = dimensions.Count == 0 ? string.Empty : $"PARTITION BY {key} ";
+        var grouping = Grouping(Bucket(periodicity), byRecorder: false, dimensions);
+        var sums = register.Resources.Select(field => (Alias: field.ColumnName, Expression: Sum(Signed(field), field))).ToList();
+        var balanceNames = register.Resources.Select(field => field.ColumnName + "_balance").ToList();
+        var balances = balanceNames.Select(Naming.Quote).ToList();
+
+        var running = new List<string> { "\"bucket_local\"" };
+        running.AddRange(dimensions.Select(Naming.Quote));
+        running.AddRange(register.Resources.Select(field => field.QuotedColumnName));
+        running.AddRange(register.Resources.Select(field =>
+            $"CAST(COALESCE(SUM({field.QuotedColumnName}) OVER \"balance\", 0) AS {field.SqlType}) AS {Naming.Quote(field.ColumnName + "_balance")}"));
+        running.Add($"LEAD(\"bucket_local\") OVER ({partition}ORDER BY \"bucket_local\") AS \"next_local\"");
+
+        var carried = new List<string> { "\"i\".\"bucket_local\"" };
+        carried.AddRange(dimensions.Select(column => $"\"r\".{Naming.Quote(column)}"));
+        carried.AddRange(register.Resources.Select(field =>
+            $"\"r\".{Naming.Quote(field.ColumnName + "_balance")} + \"r\".{field.QuotedColumnName}"));
+
+        var result = new List<string> { "\"bucket_local\" AT TIME ZONE " + timeZone };
+        result.AddRange(dimensions.Select(Naming.Quote));
+        result.AddRange(balances);
+
+        // The starts of the intervals from the first movement on, found by the day: a date of each day of
+        // an interval falls into its start, whatever the length of the interval.
+        sql.Append("WITH \"intervals\" AS (\n    SELECT DISTINCT ").Append(grouping[0].Expression).Append(" AS \"bucket_local\"\n    FROM generate_series(")
+            .Append($"GREATEST({begin}, date_trunc('day', (SELECT MIN(\"period\") FROM {register.QuotedTableName}) AT TIME ZONE {timeZone})), {end}, INTERVAL '1 day'")
+            .Append(") AS \"day\"(\"local\")\n),\n\"src\" AS (\n    SELECT ")
+            .Append(string.Join(", ", SourceColumns(register, byRecorder: false, timeZone)))
+            .Append($"\n    FROM {register.QuotedTableName}\n),\n\"movements\" AS (\n    SELECT ")
+            .Append(string.Join(", ", GroupColumns(grouping, sums)))
+            .Append($"\n    FROM \"src\"\n    GROUP BY {string.Join(", ", grouping.Select(group => group.Expression))}")
+            .Append("\n),\n\"running\" AS (\n    SELECT ").Append(string.Join(",\n        ", running))
+            .Append($"\n    FROM \"movements\"\n    WINDOW \"balance\" AS ({partition}ORDER BY \"bucket_local\" ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING)")
+            .Append("\n),\n\"rows\" AS (\n    SELECT \"bucket_local\", ").Append(string.Join(", ", dimensions.Select(Naming.Quote).Concat(balances)))
+            .Append($"\n    FROM \"running\"\n    WHERE \"bucket_local\" >= {begin} AND \"bucket_local\" <= {end}")
+            .Append("\n    UNION ALL\n    SELECT ").Append(string.Join(", ", carried))
+            .Append("\n    FROM \"running\" \"r\"\n    JOIN \"intervals\" \"i\" ON \"i\".\"bucket_local\" > \"r\".\"bucket_local\"")
+            .Append(" AND (\"i\".\"bucket_local\" < \"r\".\"next_local\" OR \"r\".\"next_local\" IS NULL)")
+            .Append($"\n)\nINSERT INTO {register.QuotedTotalsTableName} AS \"totals\" ({QuoteColumns(TotalsColumns(register))})\nSELECT ")
+            .Append(string.Join(", ", result))
+            .Append($"\nFROM \"rows\"\nWHERE ").Append(AllZero(balanceNames)).Append($" OR \"bucket_local\" = {end}")
+            .Append($"\nON CONFLICT ({QuoteColumns(TotalsKey(register))}) DO UPDATE SET {string.Join(", ", TotalsUpdate(register))}");
         return sql.Build();
     }
 
@@ -504,17 +827,20 @@ public sealed partial class InfobaseSqlBuilder
             .Concat(sums.Select(sum => $"{sum.Expression} AS {Naming.Quote(sum.Alias)}"));
 
     /// <summary>The start of the interval of a local time, as a timestamp without time zone.</summary>
-    private static string Bucket(TurnoverPeriodicity periodicity) => periodicity switch
+    private static string Bucket(TurnoverPeriodicity periodicity) =>
+        periodicity == TurnoverPeriodicity.Record ? "\"local\"" : Bucket(PeriodicityOf(periodicity));
+
+    private static string Bucket(RegisterPeriodicity periodicity) => periodicity switch
     {
-        TurnoverPeriodicity.Record => "\"local\"",
-        TurnoverPeriodicity.Day => "date_trunc('day', \"local\")",
-        TurnoverPeriodicity.Week => "date_trunc('week', \"local\")",
-        TurnoverPeriodicity.Decade => "date_trunc('month', \"local\") + LEAST((EXTRACT(DAY FROM \"local\")::int - 1) / 10, 2) * INTERVAL '10 days'",
-        TurnoverPeriodicity.Month => "date_trunc('month', \"local\")",
-        TurnoverPeriodicity.Quarter => "date_trunc('quarter', \"local\")",
-        TurnoverPeriodicity.HalfYear => "date_trunc('year', \"local\") + ((EXTRACT(MONTH FROM \"local\")::int - 1) / 6) * INTERVAL '6 months'",
-        TurnoverPeriodicity.Year => "date_trunc('year', \"local\")",
-        _ => throw new ArgumentOutOfRangeException(nameof(periodicity), periodicity, "A turnover table has no such periodicity."),
+        RegisterPeriodicity.Second => "date_trunc('second', \"local\")",
+        RegisterPeriodicity.Day => "date_trunc('day', \"local\")",
+        RegisterPeriodicity.Week => "date_trunc('week', \"local\")",
+        RegisterPeriodicity.Decade => "date_trunc('month', \"local\") + LEAST((EXTRACT(DAY FROM \"local\")::int - 1) / 10, 2) * INTERVAL '10 days'",
+        RegisterPeriodicity.Month => "date_trunc('month', \"local\")",
+        RegisterPeriodicity.Quarter => "date_trunc('quarter', \"local\")",
+        RegisterPeriodicity.HalfYear => "date_trunc('year', \"local\") + ((EXTRACT(MONTH FROM \"local\")::int - 1) / 6) * INTERVAL '6 months'",
+        RegisterPeriodicity.Year => "date_trunc('year', \"local\")",
+        _ => throw new ArgumentOutOfRangeException(nameof(periodicity), periodicity, "A totals table has no such periodicity."),
     };
 
     private static RegisterPeriodicity PeriodicityOf(TurnoverPeriodicity periodicity) => periodicity switch

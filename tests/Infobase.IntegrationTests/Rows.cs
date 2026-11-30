@@ -67,3 +67,27 @@ public sealed class SaleTurnoverRow
 
     public decimal QuantityTurnover { get; set; }
 }
+
+public sealed class MonthlyTotalsRow
+{
+    public DateTimeOffset Period { get; set; }
+
+    public Guid Warehouse { get; set; }
+
+    public Guid Nomenclature { get; set; }
+
+    public decimal Quantity { get; set; }
+
+    public decimal Amount { get; set; }
+}
+
+public sealed class DailyTotalsRow
+{
+    public DateTimeOffset Period { get; set; }
+
+    public string Store { get; set; } = string.Empty;
+
+    public Guid Nomenclature { get; set; }
+
+    public decimal Quantity { get; set; }
+}

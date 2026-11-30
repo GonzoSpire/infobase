@@ -13,6 +13,7 @@ public sealed class CreateScriptTests
             .Register<DocumentPrice>()
             .Register<Setting>()
             .Register<StockMovement>()
+            .Register<MonthlyStockMovement>()
             .Register<Sale>());
 
         Assert.Equal("""
@@ -52,6 +53,27 @@ public sealed class CreateScriptTests
                 CONSTRAINT "pk_stock" PRIMARY KEY ("recorder", "line_number")
             );
             CREATE INDEX IF NOT EXISTS "ix_stock_dims" ON "reg"."stock" ("warehouse", "nomenclature", "period");
+            CREATE TABLE IF NOT EXISTS "reg"."monthly_stock" (
+                "period" timestamptz NOT NULL,
+                "recorder" uuid NOT NULL,
+                "line_number" integer NOT NULL,
+                "movement" smallint NOT NULL,
+                "warehouse" uuid,
+                "nomenclature" uuid,
+                "quantity" numeric,
+                "amount" numeric,
+                CONSTRAINT "pk_monthly_stock" PRIMARY KEY ("recorder", "line_number")
+            );
+            CREATE INDEX IF NOT EXISTS "ix_monthly_stock_dims" ON "reg"."monthly_stock" ("warehouse", "nomenclature", "period");
+            CREATE TABLE IF NOT EXISTS "reg"."monthly_stock_totals" (
+                "period" timestamptz NOT NULL,
+                "warehouse" uuid NOT NULL,
+                "nomenclature" uuid NOT NULL,
+                "quantity" numeric NOT NULL,
+                "amount" numeric NOT NULL,
+                CONSTRAINT "pk_monthly_stock_totals" PRIMARY KEY ("period", "warehouse", "nomenclature")
+            );
+            CREATE INDEX IF NOT EXISTS "ix_monthly_stock_period" ON "reg"."monthly_stock" ("period");
             CREATE TABLE IF NOT EXISTS "reg"."sales" (
                 "period" timestamptz NOT NULL,
                 "recorder" uuid NOT NULL,

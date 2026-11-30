@@ -31,4 +31,24 @@ public static class RegisterPeriod
         var utc = TimeZoneInfo.ConvertTimeToUtc(start, timeZone);
         return new DateTimeOffset(start, timeZone.GetUtcOffset(utc));
     }
+
+    /// <summary>The start of the interval that follows the one that starts at <paramref name="start"/>.</summary>
+    internal static DateTimeOffset Next(RegisterPeriodicity periodicity, DateTimeOffset start, TimeZoneInfo timeZone)
+    {
+        var wall = TimeZoneInfo.ConvertTime(start, timeZone).DateTime;
+        var next = periodicity switch
+        {
+            RegisterPeriodicity.Day => wall.AddDays(1),
+            RegisterPeriodicity.Week => wall.AddDays(7),
+            // A decade is not ten days: the third one runs to the end of the month.
+            RegisterPeriodicity.Decade => wall.Day < 11 ? wall.AddDays(21 - wall.Day) : new DateTime(wall.Year, wall.Month, 1).AddMonths(1),
+            RegisterPeriodicity.Month => wall.AddMonths(1),
+            RegisterPeriodicity.Quarter => wall.AddMonths(3),
+            RegisterPeriodicity.HalfYear => wall.AddMonths(6),
+            RegisterPeriodicity.Year => wall.AddYears(1),
+            _ => throw new ArgumentOutOfRangeException(nameof(periodicity), periodicity, "A totals table has no such periodicity."),
+        };
+        var utc = TimeZoneInfo.ConvertTimeToUtc(next, timeZone);
+        return Normalize(periodicity, new DateTimeOffset(next, timeZone.GetUtcOffset(utc)), timeZone);
+    }
 }

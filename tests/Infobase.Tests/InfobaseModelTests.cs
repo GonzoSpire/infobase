@@ -61,6 +61,19 @@ public sealed class InfobaseModelTests
         Assert.Contains("is registered more than once", error.Message);
     }
 
+    [Fact]
+    public void The_totals_table_of_a_register_cannot_have_the_name_of_another_register()
+    {
+        var error = Assert.Throws<InvalidOperationException>(() => new InfobaseStore(options => options
+            .WithConnectionString("Host=localhost")
+            .Register<MonthlyStockMovement>()
+            .Register<NamedAsTheTotalsOfTheOther>()));
+
+        Assert.Contains(
+            "The totals table of 'monthly_stock' is named 'monthly_stock_totals', which is the name of the register",
+            error.Message);
+    }
+
     [Theory]
     [InlineData(true)]
     [InlineData(false)]
@@ -79,5 +92,15 @@ public sealed class InfobaseModelTests
     {
         [Dimension]
         public Guid Id { get; set; }
+    }
+
+    [AccumulationRegister("monthly_stock_totals")]
+    private sealed class NamedAsTheTotalsOfTheOther : AccumulationRecord
+    {
+        [Dimension]
+        public Guid Id { get; set; }
+
+        [Resource]
+        public decimal Value { get; set; }
     }
 }
