@@ -65,6 +65,8 @@ public sealed class PostgresFixture : IAsyncLifetime
         .Register<MonthlyStockMovement>()
         .Register<BatchStockMovement>()
         .Register<TillMovement>()
+        .Register<Rate>()
+        .Register<DealerStockMovement>()
         .Register<Sale>());
 }
 

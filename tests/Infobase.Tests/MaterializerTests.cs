@@ -1,9 +1,13 @@
 using System.Data;
+using Infobase.Registers;
+using Infobase.Tests.Samples;
 
 namespace Infobase.Tests;
 
 public sealed class MaterializerTests
 {
+    private static CancellationToken Ct => TestContext.Current.CancellationToken;
+
     private sealed class Row
     {
         public Guid Id { get; set; }
@@ -22,6 +26,16 @@ public sealed class MaterializerTests
         public string Something { get; set; } = string.Empty;
     }
 
+    // A property that is called like the column of a field, and is no field itself.
+    [InformationRegister("misleading_rates")]
+    private sealed class MisleadingRate : InformationRecord
+    {
+        [Dimension(ColumnName = "currency")]
+        public string Money { get; set; } = string.Empty;
+
+        public string? Currency { get; set; }
+    }
+
     [Fact]
     public async Task A_column_fills_the_property_with_the_matching_name()
     {
@@ -35,7 +49,7 @@ public sealed class MaterializerTests
         table.Rows.Add(id, DBNull.Value, 12.5m, 7, "ignored");
         table.Rows.Add(Guid.NewGuid(), "second", -1.25m, DBNull.Value, "ignored");
 
-        var rows = await Materializer.ReadAsync<Row>(table.CreateDataReader(), TestContext.Current.CancellationToken);
+        var rows = await Materializer.ReadAsync<Row>(table.CreateDataReader(), register: null, Ct);
 
         Assert.Equal(2, rows.Count);
         Assert.Equal(id, rows[0].Id);
@@ -55,8 +69,53 @@ public sealed class MaterializerTests
         table.Rows.Add(Guid.NewGuid());
 
         var error = await Assert.ThrowsAsync<InvalidOperationException>(
-            () => Materializer.ReadAsync<Stranger>(table.CreateDataReader(), TestContext.Current.CancellationToken));
+            () => Materializer.ReadAsync<Stranger>(table.CreateDataReader(), register: null, Ct));
 
         Assert.Contains("has no property that matches a column of the query: id", error.Message);
+    }
+
+    [Fact]
+    public async Task Into_a_record_a_column_goes_to_the_field_that_stores_it_however_its_property_is_called()
+    {
+        var table = new DataTable();
+        table.Columns.Add("currency_code", typeof(string));
+        table.Columns.Add("rate", typeof(decimal));
+        table.Columns.Add("extra", typeof(string));
+        table.Rows.Add("EUR", 3.4m, "ignored");
+
+        var rows = await Materializer.ReadAsync<Rate>(table.CreateDataReader(), RegisterTypeInspector.Inspect(typeof(Rate)), Ct);
+
+        var record = Assert.Single(rows);
+        Assert.Equal("EUR", record.Currency);
+        Assert.Equal(3.4m, record.Value);
+    }
+
+    [Fact]
+    public async Task A_field_wins_from_a_property_that_is_only_called_like_its_column()
+    {
+        var table = new DataTable();
+        table.Columns.Add("currency", typeof(string));
+        table.Rows.Add("EUR");
+
+        var rows = await Materializer.ReadAsync<MisleadingRate>(table.CreateDataReader(), RegisterTypeInspector.Inspect(typeof(MisleadingRate)), Ct);
+
+        var record = Assert.Single(rows);
+        Assert.Equal("EUR", record.Money);
+        Assert.Null(record.Currency);
+    }
+
+    [Fact]
+    public async Task Without_the_register_nothing_tells_where_a_field_is_stored()
+    {
+        var table = new DataTable();
+        table.Columns.Add("currency_code", typeof(string));
+        table.Columns.Add("rate", typeof(decimal));
+        table.Rows.Add("EUR", 3.4m);
+
+        // The class has no property called like its columns, so the mistake is told instead of a record left at its defaults.
+        var error = await Assert.ThrowsAsync<InvalidOperationException>(
+            () => Materializer.ReadAsync<Rate>(table.CreateDataReader(), register: null, Ct));
+
+        Assert.Contains("has no property that matches a column of the query: currency_code, rate", error.Message);
     }
 }

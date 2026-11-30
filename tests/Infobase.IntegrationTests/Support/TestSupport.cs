@@ -44,6 +44,21 @@ public static class TestSupport
         return set;
     }
 
+    public static RegisterSet<Rate> Rates(params Rate[] rates) => Set(rates);
+
+    public static Rate Rate(DateTimeOffset period, string currency, decimal value) => new() { Period = period, Currency = currency, Value = value };
+
+    public static RegisterSet<DealerStockMovement> DealerStock(DateTimeOffset period, Guid recorder, params DealerStockMovement[] records)
+    {
+        var set = Set(records);
+        set.Period = period;
+        set.Recorder = recorder;
+        return set;
+    }
+
+    public static DealerStockMovement DealerIncome(Guid dealer, Guid goods, decimal quantity) =>
+        new() { Movement = MovementType.Income, Warehouse = dealer, Nomenclature = goods, Quantity = quantity };
+
     public static RegisterSet<MonthlyStockMovement> MonthlyStock(DateTimeOffset period, Guid recorder, params MonthlyStockMovement[] records)
     {
         var set = Set(records);

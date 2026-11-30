@@ -91,3 +91,14 @@ public sealed class DailyTotalsRow
 
     public decimal Quantity { get; set; }
 }
+
+public sealed class DealerTurnoverRow
+{
+    public Guid Dealer { get; set; }
+
+    public Guid Goods { get; set; }
+
+    public decimal QtyIncome { get; set; }
+
+    public decimal QtyExpense { get; set; }
+}

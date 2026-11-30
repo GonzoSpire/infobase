@@ -62,13 +62,16 @@ public sealed partial class InfobaseSession : IAsyncDisposable
         Transaction = null;
     }
 
-    /// <summary>Runs a statement of the store and reads its rows into objects by column name.</summary>
+    /// <summary>
+    /// Runs a statement of the store and reads its rows into objects: into the record class by
+    /// the columns of its register, into any other class by column name.
+    /// </summary>
     public async Task<IReadOnlyList<TRow>> QueryAsync<TRow>(SqlStatement statement, CancellationToken cancellationToken = default)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
         await using var command = statement.ToCommand(Connection, Transaction);
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
-        return await Materializer.ReadAsync<TRow>(reader, cancellationToken);
+        return await Materializer.ReadAsync<TRow>(reader, _store.Model.Find(typeof(TRow)), cancellationToken);
     }
 
     /// <summary>Closes the connection of the session. A transaction that is still open rolls back.</summary>
