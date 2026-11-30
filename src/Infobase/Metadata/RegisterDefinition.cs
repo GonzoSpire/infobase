@@ -1,0 +1,82 @@
+namespace Infobase.Metadata;
+
+/// <summary>
+/// One register of a model: its record class, its table, its fields and the rules of its records.
+/// </summary>
+public sealed class RegisterDefinition
+{
+    internal RegisterDefinition(
+        Type recordType,
+        string name,
+        AccumulationRegisterKind? accumulationKind,
+        RegisterPeriodicity periodicity,
+        RegisterWriteMode writeMode,
+        IReadOnlyList<RegisterField> dimensions,
+        IReadOnlyList<RegisterField> resources,
+        IReadOnlyList<RegisterField> requisites)
+    {
+        RecordType = recordType;
+        Name = name;
+        AccumulationKind = accumulationKind;
+        Periodicity = periodicity;
+        WriteMode = writeMode;
+        Dimensions = dimensions;
+        Resources = resources;
+        Requisites = requisites;
+        Fields = [.. dimensions, .. resources, .. requisites];
+        KeyColumns = HasRecorder
+            ? ["recorder", "line_number"]
+            : IsPeriodic ? ["period", .. dimensions.Select(field => field.ColumnName)] : [.. dimensions.Select(field => field.ColumnName)];
+    }
+
+    /// <summary>Class of the records of the register.</summary>
+    public Type RecordType { get; }
+
+    /// <summary>Name of the register, which is also the name of its table in the schema <c>reg</c>.</summary>
+    public string Name { get; }
+
+    /// <summary>Information or accumulation.</summary>
+    public RegisterKind Kind => AccumulationKind is null ? RegisterKind.Information : RegisterKind.Accumulation;
+
+    /// <summary>Balance or turnover. Null for an information register.</summary>
+    public AccumulationRegisterKind? AccumulationKind { get; }
+
+    /// <summary>
+    /// Periodicity of the records. An accumulation register has the periods of its recorders,
+    /// exact to a second.
+    /// </summary>
+    public RegisterPeriodicity Periodicity { get; }
+
+    /// <summary>Write mode. An accumulation register is always subordinate to a recorder.</summary>
+    public RegisterWriteMode WriteMode { get; }
+
+    /// <summary>Whether the table has a period column.</summary>
+    public bool IsPeriodic => Kind == RegisterKind.Accumulation || Periodicity != RegisterPeriodicity.NonPeriodic;
+
+    /// <summary>Whether the records of the register belong to a recorder.</summary>
+    public bool HasRecorder => Kind == RegisterKind.Accumulation || WriteMode == RegisterWriteMode.RecorderSubordinate;
+
+    /// <summary>Whether the table has a column with the direction of the movement.</summary>
+    public bool HasMovement => AccumulationKind == AccumulationRegisterKind.Balance;
+
+    /// <summary>Dimensions: the key of a record and the grouping of the virtual tables.</summary>
+    public IReadOnlyList<RegisterField> Dimensions { get; }
+
+    /// <summary>Resources: the values that balances and turnovers are calculated for.</summary>
+    public IReadOnlyList<RegisterField> Resources { get; }
+
+    /// <summary>Requisites: additional data of a record that takes no part in calculations.</summary>
+    public IReadOnlyList<RegisterField> Requisites { get; }
+
+    /// <summary>All fields: dimensions, then resources, then requisites.</summary>
+    public IReadOnlyList<RegisterField> Fields { get; }
+
+    /// <summary>
+    /// Columns of the primary key of the table: the recorder and the line number for a register
+    /// subordinate to a recorder, otherwise the period (of a periodic register) and the dimensions.
+    /// </summary>
+    public IReadOnlyList<string> KeyColumns { get; }
+
+    /// <summary>The table quoted for SQL, for example <c>"reg"."prices"</c>.</summary>
+    public string QuotedTableName => $"{Naming.Quote("reg")}.{Naming.Quote(Name)}";
+}

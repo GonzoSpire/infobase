@@ -1,0 +1,33 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        # The oldest Npgsql the package supports, and the newest one it is known to work with.
+        npgsql: ["10.0.3", "11.0.0"]
+    env:
+      NpgsqlVersion: ${{ matrix.npgsql }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          # Source Link needs the history of the files.
+          fetch-depth: 0
+      - uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: 10.0.x
+      - run: dotnet restore
+      - run: dotnet format Infobase.slnx --verify-no-changes --no-restore
+      - run: dotnet build --no-restore --configuration Release
+      # Docker is there: the integration tests run against a real PostgreSQL.
+      - run: dotnet test --no-build --configuration Release

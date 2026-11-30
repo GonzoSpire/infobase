@@ -1,0 +1,200 @@
+# Infobase
+
+[![CI](https://github.com/GonzoSpire/infobase/actions/workflows/ci.yml/badge.svg)](https://github.com/GonzoSpire/infobase/actions/workflows/ci.yml)
+[![NuGet](https://img.shields.io/nuget/v/Infobase.svg)](https://www.nuget.org/packages/Infobase)
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
+
+Infobase is the kernel of a business application on .NET and PostgreSQL, with the semantics of 1C:Enterprise. In 1C:Enterprise an infobase is the data of an application together with the description of its objects; this library is what holds both for a .NET application.
+
+Today it holds the registers: dimensions, resources, recorders, record sets and the virtual tables — slices, balances and turnovers. Catalogs and documents are on the [roadmap](#roadmap), and nothing of them is in the code yet. The library builds the SQL itself on top of Npgsql; EF Core and Dapper are not needed.
+
+This project is not affiliated with, sponsored by or endorsed by the company behind 1C:Enterprise. "1С" and "1С:Предприятие" are trademarks of their owner and are mentioned here only to describe the semantics.
+
+## Status
+
+The first public version, 0.1.0. It holds the registers and nothing else yet: catalogs and documents are planned, and no code speaks of them. Everything the version has is implemented and covered by tests against a real PostgreSQL 18 with Npgsql 10 and 11. What is missing relative to the 1C:Enterprise platform is listed in [Differences from 1C](#differences-from-1c).
+
+- Information registers: periodic and not, with independent write mode and subordinate to a recorder; the virtual tables SliceLast and SliceFirst.
+- Accumulation registers: balance and turnover; the virtual tables Balance, Turnovers and BalanceAndTurnovers.
+- Record sets: replacing by key, replacing the records of a recorder, deleting by the filter of the set, transactions.
+- Conditions of the virtual tables are typed lambdas that become SQL with parameters.
+- Schema: a creation script and `EnsureCreated`.
+
+## Install
+
+.NET 10 and PostgreSQL. The package depends on Npgsql 10.0.3 or later.
+
+```bash
+dotnet add package Infobase --version 0.1.0
+```
+
+## Quick Start
+
+A register is a record class with attributes: dimensions form the key of a record, resources are what gets summed, requisites are the other data of a record (an attribute in the English interface of 1C).
+
+```csharp
+using Infobase;
+
+// An information register: a price holds for a day, and anyone may write it.
+[InformationRegister("prices", Periodicity = RegisterPeriodicity.Day)]
+public sealed class Price : InformationRecord
+{
+    [Dimension] public Guid Nomenclature { get; set; }
+    [Dimension] public Guid PriceType { get; set; }
+    [Resource] public decimal Value { get; set; }
+    [Requisite] public string? Note { get; set; }
+}
+
+// An accumulation register of the balance kind: its movements are written by documents.
+[AccumulationRegister("stock")]
+public sealed class StockMovement : AccumulationRecord
+{
+    [Dimension] public Guid Warehouse { get; set; }
+    [Dimension] public Guid Nomenclature { get; set; }
+    [Resource] public decimal Quantity { get; set; }
+    [Resource] public decimal Amount { get; set; }
+}
+```
+
+The store is one object for the whole application. A session is a connection through which records are written and read.
+
+```csharp
+await using var store = new InfobaseStore(options => options
+    .WithConnectionString(connectionString)
+    .Register<Price>()
+    .Register<StockMovement>());
+
+await store.EnsureCreatedAsync();   // the schema reg and its tables, where they do not exist yet
+await using var session = await store.OpenSessionAsync();
+```
+
+Records are written as a record set, as in 1C. Writing the set of a recorder again replaces its earlier records.
+
+```csharp
+await session.WriteAsync(new RegisterSet<StockMovement>
+{
+    Recorder = receiptDocumentId,
+    Period = receiptDate,
+    Records =
+    {
+        new StockMovement { Movement = MovementType.Income, Warehouse = warehouse, Nomenclature = lens, Quantity = 10m, Amount = 100m },
+        new StockMovement { Movement = MovementType.Income, Warehouse = warehouse, Nomenclature = frame, Quantity = 1m, Amount = 7m },
+    },
+});
+```
+
+Records are read through the virtual tables. A condition is a lambda over the fields of the record.
+
+```csharp
+// A date without time is the start of that day, as in 1C.
+var stock = await session.BalanceAsync<StockMovement>(day, x => x.Warehouse == warehouse);
+
+// The latest prices.
+var prices = await session.SliceLastAsync<Price>(date, x => x.PriceType == retail);
+
+// The turnovers by month. The row is your own class; its properties are filled from the columns by name.
+var turnovers = await session.TurnoversAsync<StockMovement, StockTurnoverRow>(
+    begin, end, TurnoverPeriodicity.Month, x => x.Warehouse == warehouse);
+```
+
+```csharp
+public sealed class StockTurnoverRow
+{
+    public DateTimeOffset Period { get; set; }
+    public Guid Warehouse { get; set; }
+    public Guid Nomenclature { get; set; }
+    public decimal QuantityIncome { get; set; }
+    public decimal QuantityExpense { get; set; }
+    public decimal AmountIncome { get; set; }
+    public decimal AmountExpense { get; set; }
+}
+```
+
+Only the SQL is needed, for Dapper or EF Core? It is public:
+
+```csharp
+SqlStatement statement = store.Sql.Balance<StockMovement>(moment, x => x.Warehouse == warehouse);
+// statement.Text and statement.Parameters
+```
+
+Supported field types: `Guid`, `string`, `bool`, `short`, `int`, `long`, `float`, `double`, `decimal`, `DateTimeOffset`, `DateTime`, `DateOnly`, and their nullable versions.
+
+## Semantics
+
+Period boundaries are read as in 1C:
+
+- A date without time is a boundary, the start of that day. `BalanceAsync(stock, date)` answers the balance at the start of the day; the records of that day are still ahead.
+- A date with time is a moment. The records with that moment are part of the slice of the last records and of the balance.
+- A period of turnovers runs from its begin, included, to its end, not included.
+
+The virtual tables:
+
+| Table | What it answers |
+|---|---|
+| `SliceLastAsync`, `SliceFirstAsync` | One record per combination of dimensions: the last one before the moment, or the first one from it |
+| `BalanceAsync` | The sum of the incomes minus the expenses up to the moment, per combination of dimensions |
+| `TurnoversAsync` | The income and the expense (the turnover, for a turnover register) of a period: as a whole, per recorder, or per interval |
+| `BalanceAndTurnoversAsync` | The balance at the start, the income, the expense, the turnover and the balance at the end of every interval |
+
+More rules:
+
+- Combinations of dimensions where every balance (or every turnover) is zero are left out.
+- A condition applies to the records before they are aggregated, like the Condition parameter in 1C.
+- The period of a record is rounded down to the periodicity of its register: day, week from Monday, decade, month, quarter, half-year or year. An accumulation register has one period for the whole set of a recorder, exact to a second.
+- Intervals and rounding are counted in the time zone of the store: the zone of the machine by default; `WithTimeZone` changes it.
+- In `BalanceAndTurnoversAsync`, a combination that had a balance before the period but no movements in it gets the first interval.
+
+## Storage
+
+The schema `reg`, one table per register. The columns `period`, `recorder`, `line_number` and `movement` depend on the kind of the register; then come the fields in the order of their declaration. Column names are the snake_case form of the property names, and the column type is derived from the property type; both can be set in the field attribute.
+
+| Register | Primary key |
+|---|---|
+| Information register with independent write mode | The period and the dimensions: the key of a record |
+| Information register subordinate to a recorder, accumulation register | `recorder`, `line_number` |
+
+Periodic registers get an index on the dimensions and the period. `EnsureCreated` is safe to run again; for managed migrations take `store.Sql.CreateScript()`.
+
+## Differences from 1C
+
+- No totals table: balances are the sums of the movements over the whole history. On large volumes this is slower than the 1C:Enterprise platform; a totals table with recalculation is the first item of the roadmap.
+- Only registers: there are no catalogs and no documents. A recorder is a `Guid`, and the application stores the document behind it itself. There is no accounting register and no calculation register either.
+- A condition is only a lambda over the fields of the record. There is no query language, no joins and no conditions over the computed columns of a virtual table.
+- The virtual tables always group by all the dimensions.
+- `BalanceAndTurnoversAsync` is not split by recorder: only as a whole or by intervals.
+- Multi-tenancy is not built in: add the tenant id as a dimension of every register and name it in the conditions.
+- The ordinary .NET runtime only: the mapping of rows and the translation of conditions rely on reflection and expression trees; NativeAOT and trimming are not supported.
+
+## Testing
+
+```bash
+dotnet test
+```
+
+The unit tests need no database. The integration tests need a PostgreSQL server, in one of two ways:
+
+- Docker: Testcontainers starts `postgres:18`.
+- A server that already runs: set `INFOBASE_TEST_CONNECTION_STRING` (a CI service, an embedded instance). The tests create the schema `reg` in it, as they do with Testcontainers, so the server must be a disposable one.
+- With neither, the integration tests are skipped.
+
+The `NpgsqlVersion` property picks the Npgsql version for the tests, for example `dotnet test -p:NpgsqlVersion=11.0.0`.
+
+## Project Layout
+
+```
+src/Infobase/                     the library
+tests/Infobase.Tests/             unit tests: the model, the SQL, the translation of conditions, the rounding of periods
+tests/Infobase.IntegrationTests/  against a real PostgreSQL
+```
+
+## License
+
+[MIT](LICENSE)
+
+## Roadmap
+
+1. A totals table with a periodic recalculation of the balances.
+2. Conditions over the computed columns of a virtual table (`Income > 0`) and grouping by a subset of the dimensions.
+3. An extension for `Microsoft.Extensions.DependencyInjection`.
+4. Catalogs and documents: a recorder refers to a stored document, and a document is written together with the records it puts in the registers, in one transaction.
+5. Queries over the virtual tables, joined with catalogs and grouped as the application asks.

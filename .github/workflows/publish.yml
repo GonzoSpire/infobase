@@ -1,0 +1,51 @@
+name: Publish
+
+# The tag v<version> publishes that version to nuget.org by trusted publishing: the job proves
+# which repository and workflow it is, and nuget.org answers with a key that lives an hour.
+# The policy is on nuget.org (Trusted Publishing): owner GonzoSpire, repository infobase,
+# workflow file publish.yml. The nuget.org account is the NUGET_USER variable of the repository.
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+jobs:
+  # The tagged commit is tested before anything leaves, without the right to ask for the key.
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: 10.0.x
+      - run: dotnet restore
+      - run: dotnet build --no-restore --configuration Release
+      - run: dotnet test --no-build --configuration Release
+
+  publish:
+    needs: test
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write   # the proof for nuget.org; this job of this workflow only
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          # Source Link needs the history of the files.
+          fetch-depth: 0
+      - uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: 10.0.x
+      - name: Pack
+        run: |
+          dotnet pack src/Infobase/Infobase.csproj --configuration Release --output nupkg -p:Version="${GITHUB_REF_NAME#v}" -p:ContinuousIntegrationBuild=true
+      - name: NuGet login
+        uses: NuGet/login@8d196754b4036150537f80ac539e15c2f1028841   # v1.2.0
+        id: login
+        with:
+          user: ${{ vars.NUGET_USER }}
+      - name: Push to nuget.org
+        run: |
+          dotnet nuget push "nupkg/*.nupkg" --api-key "${{ steps.login.outputs.NUGET_API_KEY }}" --source https://api.nuget.org/v3/index.json

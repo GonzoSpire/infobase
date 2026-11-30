@@ -1,0 +1,121 @@
+using Npgsql;
+using Infobase.Tests.Samples;
+
+namespace Infobase.Tests;
+
+public sealed class RegisterSetTests
+{
+    private static readonly DateTimeOffset March15HalfPastTen = new(2026, 3, 15, 10, 30, 45, 678, TimeSpan.Zero);
+
+    private static InfobaseStore CreateStore() => new(options => options
+        .WithConnectionString("Host=localhost")
+        .Register<Price>()
+        .Register<DocumentPrice>()
+        .Register<Setting>()
+        .Register<StockMovement>());
+
+    // The session is never connected: a set is prepared and checked before the database is touched.
+    private static InfobaseSession OpenSession(InfobaseStore store) => new(new NpgsqlConnection("Host=localhost"), store);
+
+    [Fact]
+    public async Task A_set_of_a_recorder_gets_the_recorder_its_line_numbers_and_one_period()
+    {
+        await using var store = CreateStore();
+        await using var session = OpenSession(store);
+        var recorder = Guid.NewGuid();
+        var set = new RegisterSet<StockMovement> { Recorder = recorder, Period = March15HalfPastTen };
+        set.Records.Add(new StockMovement { Movement = MovementType.Income, Quantity = 3m, Period = DateTimeOffset.MinValue });
+        set.Records.Add(new StockMovement { Movement = MovementType.Expense, Quantity = 1m });
+
+        session.Prepare(store.Model.Get<StockMovement>(), set);
+
+        Assert.Equal(new[] { 1, 2 }, set.Records.Select(record => record.LineNumber).ToArray());
+        Assert.All(set.Records, record =>
+        {
+            Assert.Equal(recorder, record.Recorder);
+            Assert.Equal(RegisterPeriod.Normalize(RegisterPeriodicity.Second, March15HalfPastTen, store.TimeZone), record.Period);
+        });
+    }
+
+    [Fact]
+    public async Task A_register_subordinate_to_a_recorder_needs_the_recorder()
+    {
+        await using var store = CreateStore();
+        await using var session = OpenSession(store);
+
+        Assert.Contains("set Recorder of the set",
+            Assert.Throws<InvalidOperationException>(() => session.Prepare(store.Model.Get<StockMovement>(), new RegisterSet<StockMovement>())).Message);
+    }
+
+    [Fact]
+    public async Task A_register_with_independent_write_takes_no_recorder()
+    {
+        await using var store = CreateStore();
+        await using var session = OpenSession(store);
+
+        Assert.Contains("has independent write mode",
+            Assert.Throws<InvalidOperationException>(() => session.Prepare(store.Model.Get<Price>(), new RegisterSet<Price> { Recorder = Guid.NewGuid() })).Message);
+    }
+
+    [Fact]
+    public async Task The_period_of_a_record_is_rounded_to_the_periodicity_of_its_register()
+    {
+        await using var store = CreateStore();
+        await using var session = OpenSession(store);
+        var set = new RegisterSet<Price>();
+        set.Records.Add(new Price { Period = March15HalfPastTen, Nomenclature = Guid.NewGuid() });
+
+        session.Prepare(store.Model.Get<Price>(), set);
+
+        Assert.Equal(RegisterPeriod.Normalize(RegisterPeriodicity.Day, March15HalfPastTen, store.TimeZone), set.Records[0].Period);
+        Assert.Null(set.Records[0].Recorder);
+    }
+
+    [Fact]
+    public async Task Two_records_with_one_key_cannot_be_in_one_set()
+    {
+        await using var store = CreateStore();
+        await using var session = OpenSession(store);
+        var nomenclature = Guid.NewGuid();
+        var set = new RegisterSet<Price>();
+        set.Records.Add(new Price { Period = March15HalfPastTen, Nomenclature = nomenclature, Value = 1m });
+        // The same day at another time: the same key after rounding.
+        set.Records.Add(new Price { Period = March15HalfPastTen.AddHours(6), Nomenclature = nomenclature, Value = 2m });
+
+        Assert.Contains("more than one record with the period",
+            Assert.Throws<InvalidOperationException>(() => session.Prepare(store.Model.Get<Price>(), set)).Message);
+    }
+
+    [Fact]
+    public async Task A_register_without_periodicity_keeps_the_period_of_its_records_untouched()
+    {
+        await using var store = CreateStore();
+        await using var session = OpenSession(store);
+        var set = new RegisterSet<Setting>();
+        set.Records.Add(new Setting { Key = "currency", Value = "BYN", Period = March15HalfPastTen });
+
+        session.Prepare(store.Model.Get<Setting>(), set);
+
+        Assert.Equal(March15HalfPastTen, set.Records[0].Period);
+    }
+}
+
+public sealed class RegisterMomentTests
+{
+    [Fact]
+    public void A_date_without_time_is_a_boundary_as_in_1C()
+    {
+        RegisterMoment moment = new DateTimeOffset(2026, 3, 15, 0, 0, 0, TimeSpan.FromHours(3));
+
+        Assert.True(moment.IsBoundary);
+    }
+
+    [Fact]
+    public void A_date_with_time_is_a_moment()
+    {
+        RegisterMoment moment = new DateTimeOffset(2026, 3, 15, 0, 0, 1, TimeSpan.FromHours(3));
+
+        Assert.False(moment.IsBoundary);
+        Assert.True(RegisterMoment.At(moment.Value) == moment);
+    }
+}

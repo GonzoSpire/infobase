@@ -1,0 +1,2 @@
+# One line ending everywhere: the package is built on Linux in CI and on Windows locally.
+* text=auto eol=lf

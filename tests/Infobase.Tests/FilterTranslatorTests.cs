@@ -1,0 +1,171 @@
+using System.Linq.Expressions;
+using Infobase.Tests.Samples;
+
+namespace Infobase.Tests;
+
+public sealed class FilterTranslatorTests
+{
+    private static readonly DateTimeOffset NoonMarch15 = new(2026, 3, 15, 12, 0, 0, TimeSpan.Zero);
+
+    private static readonly DateTimeOffset January1 = new(2026, 1, 1, 0, 0, 0, TimeSpan.Zero);
+
+    private static readonly DateTimeOffset April1 = new(2026, 4, 1, 0, 0, 0, TimeSpan.Zero);
+
+    private static InfobaseStore CreateStore() => new(options => options
+        .WithConnectionString("Host=localhost")
+        .Register<Price>()
+        .Register<Setting>()
+        .Register<StockMovement>()
+        .Register<Sale>());
+
+    [Fact]
+    public void A_comparison_of_a_field_with_a_value_is_a_quoted_column_and_a_parameter()
+    {
+        using var store = CreateStore();
+        var nomenclature = Guid.NewGuid();
+
+        var statement = store.Sql.SliceLast<Price>(NoonMarch15, x => x.Nomenclature == nomenclature && x.Value > 10m);
+
+        Assert.Equal("""AND (("nomenclature" = @p1) AND ("value" > @p2))""", Condition(statement.Text));
+        Assert.Equal(new object?[] { nomenclature, 10m }, statement.Parameters.Skip(1).Select(parameter => parameter.Value).ToArray());
+    }
+
+    [Fact]
+    public void A_value_can_stand_on_the_left()
+    {
+        using var store = CreateStore();
+
+        Assert.Equal("""AND (@p1 <= "value")""", Condition(store.Sql.SliceLast<Price>(NoonMarch15, x => 10m <= x.Value).Text));
+    }
+
+    [Fact]
+    public void Not_and_Or_keep_their_priority()
+    {
+        using var store = CreateStore();
+
+        Assert.Equal("""AND (NOT (("value" > @p1)) OR ("note" IS NULL))""", Condition(store.Sql.SliceLast<Price>(NoonMarch15, x => !(x.Value > 10m) || x.Note == null).Text));
+    }
+
+    [Fact]
+    public void Arithmetic_on_a_resource_goes_to_SQL()
+    {
+        using var store = CreateStore();
+
+        Assert.Equal("""AND ((("value" + @p1) * @p2) >= @p3)""", Condition(store.Sql.SliceLast<Price>(NoonMarch15, x => (x.Value + 1m) * 2m >= 10m).Text));
+    }
+
+    [Fact]
+    public void A_comparison_with_null_tests_for_null()
+    {
+        using var store = CreateStore();
+        string? note = null;
+
+        Assert.Equal("""AND ("note" IS NULL)""", Condition(store.Sql.SliceLast<Price>(NoonMarch15, x => x.Note == null).Text));
+        Assert.Equal("""AND ("note" IS NOT NULL)""", Condition(store.Sql.SliceLast<Price>(NoonMarch15, x => null != x.Note).Text));
+        Assert.Equal("""AND ("note" IS NULL)""", Condition(store.Sql.SliceLast<Price>(NoonMarch15, x => x.Note == note).Text));
+    }
+
+    [Fact]
+    public void A_nullable_requisite_compares_with_a_value_and_with_null()
+    {
+        using var store = CreateStore();
+        var order = Guid.NewGuid();
+
+        Assert.Equal("""AND ("order" = @p3)""", Condition(store.Sql.Turnovers<Sale>(January1, April1, condition: x => x.Order == order).Text));
+        Assert.Equal("""AND ("order" IS NOT NULL)""", Condition(store.Sql.Turnovers<Sale>(January1, April1, condition: x => x.Order != null).Text));
+    }
+
+    [Fact]
+    public void Contains_of_a_list_or_an_array_becomes_IN()
+    {
+        using var store = CreateStore();
+        var first = Guid.NewGuid();
+        var second = Guid.NewGuid();
+        List<Guid> ids = [first, second];
+
+        Assert.Equal("""AND ("nomenclature" IN (@p1, @p2))""", Condition(store.Sql.SliceLast<Price>(NoonMarch15, x => ids.Contains(x.Nomenclature)).Text));
+        Assert.Equal("""AND ("nomenclature" IN (@p1, @p2))""", Condition(store.Sql.SliceLast<Price>(NoonMarch15, x => new[] { first, second }.Contains(x.Nomenclature)).Text));
+    }
+
+    [Fact]
+    public void Contains_of_an_empty_list_matches_nothing()
+    {
+        using var store = CreateStore();
+        var ids = new List<Guid>();
+
+        var statement = store.Sql.SliceLast<Price>(NoonMarch15, x => ids.Contains(x.Nomenclature));
+
+        Assert.Equal("""AND ("nomenclature" IN (@p1))""", Condition(statement.Text));
+        Assert.True(statement.Parameters[1].Value is DBNull);
+    }
+
+    [Fact]
+    public void String_methods_become_LIKE_with_the_wildcards_escaped()
+    {
+        using var store = CreateStore();
+
+        var contains = store.Sql.SliceLast<Price>(NoonMarch15, x => x.Note!.Contains("50%_off"));
+        var starts = store.Sql.SliceLast<Price>(NoonMarch15, x => x.Note!.StartsWith("ab"));
+        var ends = store.Sql.SliceLast<Price>(NoonMarch15, x => x.Note!.EndsWith("cd"));
+
+        Assert.Equal("""AND ("note" LIKE @p1 ESCAPE '\')""", Condition(contains.Text));
+        Assert.Equal(@"%50\%\_off%", contains.Parameters[1].Value);
+        Assert.Equal(@"ab%", starts.Parameters[1].Value);
+        Assert.Equal(@"%cd", ends.Parameters[1].Value);
+    }
+
+    [Fact]
+    public void Equals_compares_like_the_equality_operator()
+    {
+        using var store = CreateStore();
+        var nomenclature = Guid.NewGuid();
+
+        Assert.Equal("""AND ("nomenclature" = @p1)""", Condition(store.Sql.SliceLast<Price>(NoonMarch15, x => x.Nomenclature.Equals(nomenclature)).Text));
+        Assert.Equal("""AND ("nomenclature" = @p1)""", Condition(store.Sql.SliceLast<Price>(NoonMarch15, x => Equals(x.Nomenclature, nomenclature)).Text));
+    }
+
+    [Fact]
+    public void The_standard_fields_of_a_record_are_conditions_too()
+    {
+        using var store = CreateStore();
+        var recorder = Guid.NewGuid();
+
+        Assert.Equal("""AND ("period" >= @p1)""", Condition(store.Sql.SliceLast<Price>(NoonMarch15, x => x.Period >= January1).Text));
+        Assert.Equal("""AND (("recorder" = @p3) AND ("line_number" > @p4))""", Condition(store.Sql.Turnovers<StockMovement>(January1, April1, condition: x => x.Recorder == recorder && x.LineNumber > 2).Text));
+
+        var movement = store.Sql.Turnovers<StockMovement>(January1, April1, condition: x => x.Movement == MovementType.Income);
+        Assert.Equal("""AND ("movement" = @p3)""", Condition(movement.Text));
+        // The compiler compares the enumeration as an int: Convert(x.Movement, Int32) == 1.
+        Assert.Equal(1, movement.Parameters[3].Value);
+    }
+
+    [Fact]
+    public void A_standard_field_that_the_register_does_not_store_is_rejected()
+    {
+        using var store = CreateStore();
+
+        Assert.Throws<NotSupportedException>(() => store.Sql.SliceLast<Price>(NoonMarch15, x => x.Recorder == Guid.Empty));
+        Assert.Throws<NotSupportedException>(() => store.Sql.SliceLast<Price>(NoonMarch15, x => x.LineNumber > 1));
+        Assert.Throws<NotSupportedException>(() => store.Sql.DeleteByCondition(store.Model.Get<Setting>(), (Expression<Func<Setting, bool>>)(x => x.Period >= January1)));
+        Assert.Throws<NotSupportedException>(() => store.Sql.Turnovers<Sale>(January1, April1, condition: x => x.Movement == MovementType.Income));
+    }
+
+    [Fact]
+    public void What_the_translator_does_not_know_is_rejected_and_not_guessed()
+    {
+        using var store = CreateStore();
+
+        Assert.Throws<NotSupportedException>(() => store.Sql.SliceLast<Price>(NoonMarch15, x => x.Note!.Length > 2));
+        Assert.Throws<NotSupportedException>(() => store.Sql.SliceLast<Price>(NoonMarch15, x => (x.Value > 1m ? 1 : 2) == 1));
+        Assert.Throws<NotSupportedException>(() => store.Sql.SliceLast<Price>(NoonMarch15, x => x.Value.ToString() == "1"));
+        Assert.Throws<NotSupportedException>(() => store.Sql.SliceLast<Price>(NoonMarch15, x => Math.Round(x.Value) > 1m));
+    }
+
+    // The condition part of a statement: from the first AND to the end of its line.
+    private static string Condition(string text)
+    {
+        var start = text.IndexOf(" AND (", StringComparison.Ordinal) + 1;
+        Assert.True(start > 0, text);
+        return text[start..text.IndexOf('\n', start)];
+    }
+}

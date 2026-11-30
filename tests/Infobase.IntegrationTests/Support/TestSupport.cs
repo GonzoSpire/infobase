@@ -1,0 +1,59 @@
+using Infobase;
+using Infobase.Tests.Samples;
+
+namespace Infobase.IntegrationTests.Support;
+
+/// <summary>Sample registers written as sets, and moments on the wall clock of the time zone of the store.</summary>
+public static class TestSupport
+{
+    /// <summary>A moment of the time zone of the store, whatever the time zone of the machine is.</summary>
+    public static DateTimeOffset Local(this InfobaseStore store, int year, int month, int day, int hour = 0, int minute = 0, int second = 0)
+    {
+        var wallClock = new DateTime(year, month, day, hour, minute, second, DateTimeKind.Unspecified);
+        return new DateTimeOffset(wallClock, store.TimeZone.GetUtcOffset(wallClock));
+    }
+
+    public static Price Price(DateTimeOffset period, Guid nomenclature, Guid priceType, decimal value, string? note = null) =>
+        new() { Period = period, Nomenclature = nomenclature, PriceType = priceType, Value = value, Note = note };
+
+    public static RegisterSet<Price> Prices(params Price[] prices) => Set(prices);
+
+    public static RegisterSet<Setting> Settings(params Setting[] settings) => Set(settings);
+
+    public static RegisterSet<DocumentPrice> DocumentPrices(Guid recorder, params DocumentPrice[] records)
+    {
+        var set = Set(records);
+        set.Recorder = recorder;
+        return set;
+    }
+
+    public static RegisterSet<StockMovement> Stock(DateTimeOffset period, Guid recorder, params StockMovement[] records)
+    {
+        var set = Set(records);
+        set.Period = period;
+        set.Recorder = recorder;
+        return set;
+    }
+
+    public static RegisterSet<Sale> Sales(DateTimeOffset period, Guid recorder, params Sale[] sales)
+    {
+        var set = Set(sales);
+        set.Period = period;
+        set.Recorder = recorder;
+        return set;
+    }
+
+    public static StockMovement Income(Guid warehouse, Guid nomenclature, decimal quantity, decimal amount) =>
+        new() { Movement = MovementType.Income, Warehouse = warehouse, Nomenclature = nomenclature, Quantity = quantity, Amount = amount };
+
+    public static StockMovement Expense(Guid warehouse, Guid nomenclature, decimal quantity, decimal amount) =>
+        new() { Movement = MovementType.Expense, Warehouse = warehouse, Nomenclature = nomenclature, Quantity = quantity, Amount = amount };
+
+    private static RegisterSet<T> Set<T>(IEnumerable<T> records)
+        where T : InformationRecord
+    {
+        var set = new RegisterSet<T>();
+        set.Records.AddRange(records);
+        return set;
+    }
+}

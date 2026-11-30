@@ -1,0 +1,9 @@
+<Solution>
+  <Folder Name="/src/">
+    <Project Path="src/Infobase/Infobase.csproj" />
+  </Folder>
+  <Folder Name="/tests/">
+    <Project Path="tests/Infobase.Tests/Infobase.Tests.csproj" />
+    <Project Path="tests/Infobase.IntegrationTests/Infobase.IntegrationTests.csproj" />
+  </Folder>
+</Solution>
