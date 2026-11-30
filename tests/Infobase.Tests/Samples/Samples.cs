@@ -110,3 +110,28 @@ public sealed class Sale : AccumulationRecord
     [Requisite]
     public Guid? Order { get; set; }
 }
+
+/// <summary>A rate of a currency per day: an information register with names of columns of its own.</summary>
+[InformationRegister("rates", Periodicity = RegisterPeriodicity.Day)]
+public sealed class Rate : InformationRecord
+{
+    [Dimension(ColumnName = "currency_code")]
+    public string Currency { get; set; } = string.Empty;
+
+    [Resource(ColumnName = "rate")]
+    public decimal Value { get; set; }
+}
+
+/// <summary>Goods at dealers, with totals by day: a balance register with names of columns of its own.</summary>
+[AccumulationRegister("dealer_stock", TotalsPeriodicity = RegisterPeriodicity.Day)]
+public sealed class DealerStockMovement : AccumulationRecord
+{
+    [Dimension(ColumnName = "dealer")]
+    public Guid Warehouse { get; set; }
+
+    [Dimension(ColumnName = "goods")]
+    public Guid Nomenclature { get; set; }
+
+    [Resource(ColumnName = "qty")]
+    public decimal Quantity { get; set; }
+}

@@ -3,28 +3,45 @@ using System.Data;
 using System.Data.Common;
 using System.Linq.Expressions;
 using System.Reflection;
+using Infobase.Registers;
 
 namespace Infobase;
 
 /// <summary>
 /// Reads the rows of a query into objects: a column fills the property whose name is the
-/// PascalCase form of the column name. A property without a column keeps its default value.
+/// PascalCase form of the column name. Into a record class, a column of the register fills the
+/// field that stores it, whatever the name of its property: a custom <c>ColumnName</c> reads
+/// back. A property without a column keeps its default value.
 /// </summary>
 internal static class Materializer
 {
     private static readonly ConcurrentDictionary<Type, PropertyInfo[]> Properties = new();
 
-    public static async Task<List<TRow>> ReadAsync<TRow>(DbDataReader reader, CancellationToken cancellationToken)
+    // By record class: the columns of a register follow from the attributes of its class, whatever the store.
+    private static readonly ConcurrentDictionary<Type, Dictionary<string, PropertyInfo>> FieldColumns = new();
+
+    /// <summary>Reads every row of a reader into a new object.</summary>
+    /// <param name="reader">The rows to read.</param>
+    /// <param name="register">The register of the rows when they are records, or null for a class of the application.</param>
+    /// <param name="cancellationToken">Cancels the reading.</param>
+    public static async Task<List<TRow>> ReadAsync<TRow>(DbDataReader reader, RegisterDefinition? register, CancellationToken cancellationToken)
     {
         var properties = Properties.GetOrAdd(typeof(TRow), type =>
             type.GetProperties(BindingFlags.Public | BindingFlags.Instance)
                 .Where(property => property.GetMethod is { IsPublic: true } && property.SetMethod is { IsPublic: true })
                 .ToArray());
+        var fields = register is null
+            ? null
+            : FieldColumns.GetOrAdd(register.RecordType, _ => register.Fields.ToDictionary(field => field.ColumnName, field => field.Property, StringComparer.Ordinal));
         var columns = new List<(int Ordinal, Action<object, object?> Set, Func<DbDataReader, object?> Read)>();
         for (var ordinal = 0; ordinal < reader.FieldCount; ordinal++)
         {
             var name = reader.GetName(ordinal);
-            var property = properties.FirstOrDefault(candidate => Naming.SnakeCase(candidate.Name) == name);
+
+            // A column of the register goes to its field, whatever its property is called; any other column goes to the property of its name.
+            var property = fields is not null && fields.TryGetValue(name, out var field)
+                ? field
+                : properties.FirstOrDefault(candidate => Naming.SnakeCase(candidate.Name) == name);
             if (property is not null)
             {
                 columns.Add((ordinal, Setter(property), Reader(property.PropertyType, ordinal)));

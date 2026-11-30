@@ -44,14 +44,16 @@ public sealed class InfobaseModel
     /// <summary>The register of a record class.</summary>
     /// <exception cref="InvalidOperationException">The class is not a register of the model.</exception>
     public RegisterDefinition Get(Type recordType) =>
-        _byRecordType.TryGetValue(recordType, out var definition)
-            ? definition
-            : throw new InvalidOperationException(
-                $"'{recordType.FullName}' is not a register of this store. Add it with Register<T>() or RegisterFrom().");
+        Find(recordType) ?? throw new InvalidOperationException(
+            $"'{recordType.FullName}' is not a register of this store. Add it with Register<T>() or RegisterFrom().");
 
     /// <inheritdoc cref="Get(Type)" />
     public RegisterDefinition Get<T>()
         where T : InformationRecord => Get(typeof(T));
+
+    /// <summary>The register of a record class, or null when the class is not a register of the model.</summary>
+    internal RegisterDefinition? Find(Type recordType) =>
+        _byRecordType.TryGetValue(recordType, out var definition) ? definition : null;
 
     /// <summary>The register of a record class, checked to be of the given kind.</summary>
     internal RegisterDefinition Get(Type recordType, RegisterKind kind)

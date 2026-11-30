@@ -14,7 +14,8 @@ public sealed class CreateScriptTests
             .Register<Setting>()
             .Register<StockMovement>()
             .Register<MonthlyStockMovement>()
-            .Register<Sale>());
+            .Register<Sale>()
+            .Register<Rate>());
 
         Assert.Equal("""
             CREATE SCHEMA IF NOT EXISTS "reg";
@@ -84,6 +85,13 @@ public sealed class CreateScriptTests
                 CONSTRAINT "pk_sales" PRIMARY KEY ("recorder", "line_number")
             );
             CREATE INDEX IF NOT EXISTS "ix_sales_dims" ON "reg"."sales" ("warehouse", "period");
+            CREATE TABLE IF NOT EXISTS "reg"."rates" (
+                "period" timestamptz NOT NULL,
+                "currency_code" text NOT NULL,
+                "rate" numeric,
+                CONSTRAINT "pk_rates" PRIMARY KEY ("period", "currency_code")
+            );
+            CREATE INDEX IF NOT EXISTS "ix_rates_dims" ON "reg"."rates" ("currency_code", "period");
 
             """, store.Sql.CreateScript());
     }
