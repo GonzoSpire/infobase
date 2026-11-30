@@ -8,10 +8,15 @@ namespace Infobase;
 
 public sealed partial class InfobaseSession
 {
+    // The rows of the totals a write corrects go to PostgreSQL in batches, each well under its limit of parameters.
+    private const int TotalsRowsInAStatement = 1000;
+
     /// <summary>
     /// Writes a set of records. A register subordinate to a recorder loses the records of that
     /// recorder first; a register with independent write mode replaces the stored records with
-    /// the keys of the written ones, and those matching the filter of the set.
+    /// the keys of the written ones, and those matching the filter of the set. A register that
+    /// keeps totals gets them corrected by the difference between the records of the set and the
+    /// records they replace.
     /// </summary>
     public async Task WriteAsync<T>(RegisterSet<T> set, CancellationToken cancellationToken = default)
         where T : InformationRecord
@@ -20,32 +25,39 @@ public sealed partial class InfobaseSession
         var register = _store.Model.Get(typeof(T));
         Prepare(register, set);
 
-        if (Transaction is not null)
+        await RunInTransactionAsync(token => WriteCoreAsync(register, set, token), cancellationToken);
+    }
+
+    /// <summary>
+    /// Builds the totals of a register that keeps them, from its movements: the balance of every
+    /// combination of dimensions at the start of every interval from <paramref name="from"/>, or
+    /// from the beginning, to the interval after the current one. Run it once when a register
+    /// gets its totals, and when its movements were changed without the library: a write keeps
+    /// the totals correct, but cannot rebuild them. The writes of the register wait until it ends.
+    /// </summary>
+    /// <typeparam name="T">Record class of the register.</typeparam>
+    /// <param name="from">Start of the first interval to build; the totals of the earlier intervals stay.</param>
+    /// <param name="cancellationToken">Cancels the recalculation.</param>
+    /// <exception cref="InvalidOperationException">The register keeps no totals.</exception>
+    public async Task RecalculateTotalsAsync<T>(DateTimeOffset? from = null, CancellationToken cancellationToken = default)
+        where T : AccumulationRecord
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        var register = _store.Model.Get(typeof(T), RegisterKind.Accumulation);
+        if (!register.HasTotals)
         {
-            await WriteCoreAsync(register, set, cancellationToken);
-            return;
+            throw new InvalidOperationException(
+                $"The register '{register.Name}' keeps no totals: give it TotalsPeriodicity in its attribute to make it keep them.");
         }
 
-        await BeginTransactionAsync(IsolationLevel.ReadCommitted, cancellationToken);
-        try
+        await RunInTransactionAsync(async token =>
         {
-            await WriteCoreAsync(register, set, cancellationToken);
-            await CommitAsync(cancellationToken);
-        }
-        catch
-        {
-            // The failure that brought us here matters more than one that could happen while rolling back.
-            try
-            {
-                await RollbackAsync();
-            }
-            catch (Exception exception) when (exception is NpgsqlException or InvalidOperationException)
-            {
-                // The connection disposes with the session and rolls the transaction back itself.
-            }
-
-            throw;
-        }
+            RequireReadCommitted(register);
+            await ExecuteAsync(_store.Sql.LockTotals(register), token);
+            var periodicity = register.TotalsPeriodicity!.Value;
+            var start = from is null ? DateTimeOffset.MinValue : RegisterPeriod.Normalize(periodicity, from.Value, _store.TimeZone);
+            await BuildTotalsAsync(register, start, token);
+        }, cancellationToken);
     }
 
     /// <summary>The stored records of a register that match a condition, as they were written.</summary>
@@ -79,7 +91,9 @@ public sealed partial class InfobaseSession
 
     /// <summary>
     /// The balances of a balance register: for every combination of dimensions the resources
-    /// carry the sum of the incomes minus the expenses with a period not after the moment.
+    /// carry the sum of the incomes minus the expenses with a period not after the moment. When
+    /// the register keeps totals and the condition is over the dimensions alone, the balance is
+    /// read from the totals of the interval of the moment.
     /// </summary>
     public Task<IReadOnlyList<T>> BalanceAsync<T>(
         RegisterMoment moment,
@@ -110,7 +124,9 @@ public sealed partial class InfobaseSession
 
     /// <summary>
     /// The balances and the turnovers of a balance register for a period: the balance at the
-    /// start of every row, its income, expense, turnover and the balance at its end.
+    /// start of every row, its income, expense, turnover and the balance at its end. When the
+    /// register keeps totals and the condition is over the dimensions alone, the balance at the
+    /// start is read from them.
     /// </summary>
     /// <typeparam name="T">Record class of the register.</typeparam>
     /// <typeparam name="TRow">
@@ -156,6 +172,11 @@ public sealed partial class InfobaseSession
                 }
             }
 
+            if (register.HasTotals)
+            {
+                RequireDimensions(register, records);
+            }
+
             return;
         }
 
@@ -181,7 +202,40 @@ public sealed partial class InfobaseSession
         }
     }
 
+    /// <summary>
+    /// The totals are kept per combination of dimensions, and a combination with a NULL dimension
+    /// would have no row to correct: the database is not touched with such a record.
+    /// </summary>
+    private static void RequireDimensions(RegisterDefinition register, IReadOnlyList<InformationRecord> records)
+    {
+        for (var index = 0; index < records.Count; index++)
+        {
+            foreach (var field in register.Dimensions)
+            {
+                if (field.Property.GetValue(records[index]) is null)
+                {
+                    throw new InvalidOperationException(
+                        $"The register '{register.Name}' keeps totals, and a dimension of its records cannot be null: "
+                        + $"'{field.PropertyName}' of record {index + 1} is.");
+                }
+            }
+        }
+    }
+
     private async Task WriteCoreAsync<T>(RegisterDefinition register, RegisterSet<T> set, CancellationToken cancellationToken)
+        where T : InformationRecord
+    {
+        if (register.HasTotals)
+        {
+            await WriteWithTotalsAsync(register, set, cancellationToken);
+            return;
+        }
+
+        await WriteMovementsAsync(register, set, cancellationToken);
+    }
+
+    /// <summary>Writes the movements of a set: the records of its recorder or of its filter go, then the records of the set come.</summary>
+    private async Task WriteMovementsAsync<T>(RegisterDefinition register, RegisterSet<T> set, CancellationToken cancellationToken)
         where T : InformationRecord
     {
         if (register.HasRecorder)
@@ -197,6 +251,156 @@ public sealed partial class InfobaseSession
         {
             await ExecuteAsync(_store.Sql.Insert(register, set.Records, overwrite: !register.HasRecorder && set.Filter is null), cancellationToken);
         }
+    }
+
+    /// <summary>
+    /// Writes the set of a register that keeps totals. The totals table is locked before it is
+    /// read, so that a write never meets the opening of an interval halfway; the movements are
+    /// written as for every register; then the totals are corrected by what the write changed.
+    /// A register without any interval of totals gets them built by its first write.
+    /// </summary>
+    private async Task WriteWithTotalsAsync<T>(RegisterDefinition register, RegisterSet<T> set, CancellationToken cancellationToken)
+        where T : InformationRecord
+    {
+        RequireReadCommitted(register);
+
+        // Building the totals reads every movement, which wants the table to itself; a write that only corrects them lets other writes go on.
+        var build = await TotalsHorizonAsync(register, cancellationToken) is null;
+        await ExecuteAsync(build ? _store.Sql.LockTotals(register) : _store.Sql.LockTotalsForWrite(register), cancellationToken);
+        var horizon = await TotalsHorizonAsync(register, cancellationToken);
+        var hadMovements = false;
+        IReadOnlyList<T> stored = [];
+        if (horizon is null)
+        {
+            // Until an interval of totals exists there is nothing to correct. A register that never had
+            // movements gets its totals from its first write; any other waits for a recalculation.
+            hadMovements = await HasMovementsAsync(register, cancellationToken);
+        }
+        else
+        {
+            horizon = await OpenTotalsAsync(register, horizon.Value, cancellationToken);
+            var recorder = set.Recorder!.Value;
+            stored = await RecordsAsync<T>(x => x.Recorder == recorder, cancellationToken);
+        }
+
+        await WriteMovementsAsync(register, set, cancellationToken);
+
+        if (horizon is not null)
+        {
+            var rows = TotalsDiff.Rows(register, _store.TimeZone, stored, set.Records, horizon.Value);
+
+            // PostgreSQL takes 65535 parameters in a statement, and a write dated far back has a row per interval.
+            foreach (var batch in rows.Chunk(TotalsRowsInAStatement))
+            {
+                await ExecuteAsync(_store.Sql.InsertTotals(register, batch), cancellationToken);
+                await ExecuteAsync(_store.Sql.DeleteZeroTotals(register, batch, horizon.Value), cancellationToken);
+            }
+        }
+        else if (build && !hadMovements)
+        {
+            await BuildTotalsAsync(register, DateTimeOffset.MinValue, cancellationToken);
+        }
+    }
+
+    /// <summary>Builds the totals of a register from the start of an interval on: what is there goes first.</summary>
+    private async Task BuildTotalsAsync(RegisterDefinition register, DateTimeOffset from, CancellationToken cancellationToken)
+    {
+        await ExecuteAsync(_store.Sql.DeleteTotals(register, from), cancellationToken);
+        await ExecuteAsync(_store.Sql.BuildTotals(register, from, AfterCurrentInterval(register)), cancellationToken);
+    }
+
+    /// <summary>
+    /// Runs an action in the transaction of the session or, without one, in a transaction of its
+    /// own that it commits; when that one fails, it is rolled back and the failure is thrown.
+    /// </summary>
+    private async Task RunInTransactionAsync(Func<CancellationToken, Task> action, CancellationToken cancellationToken)
+    {
+        if (Transaction is not null)
+        {
+            await action(cancellationToken);
+            return;
+        }
+
+        await BeginTransactionAsync(IsolationLevel.ReadCommitted, cancellationToken);
+        try
+        {
+            await action(cancellationToken);
+            await CommitAsync(cancellationToken);
+        }
+        catch
+        {
+            // The failure that brought us here matters more than one that could happen while rolling back.
+            try
+            {
+                await RollbackAsync();
+            }
+            catch (Exception exception) when (exception is NpgsqlException or InvalidOperationException)
+            {
+                // The connection disposes with the session and rolls the transaction back itself.
+            }
+
+            throw;
+        }
+    }
+
+    /// <summary>
+    /// The totals are corrected from what a write reads of them. Under Repeatable Read a write
+    /// would not see an interval opened while it ran, so a register that keeps totals is written
+    /// and recalculated in Read Committed alone.
+    /// </summary>
+    private void RequireReadCommitted(RegisterDefinition register)
+    {
+        if (Transaction is { IsolationLevel: not (IsolationLevel.ReadCommitted or IsolationLevel.ReadUncommitted) })
+        {
+            throw new InvalidOperationException(
+                $"The register '{register.Name}' keeps totals, which a write corrects from what it reads: "
+                + "write it and recalculate it in a transaction of the isolation level ReadCommitted.");
+        }
+    }
+
+    /// <summary>The horizon of the totals of a register: the latest start of an interval they cover, or null when there are none.</summary>
+    private async Task<DateTimeOffset?> TotalsHorizonAsync(RegisterDefinition register, CancellationToken cancellationToken)
+    {
+        await using var command = _store.Sql.TotalsHorizon(register).ToCommand(Connection, Transaction);
+        var value = await command.ExecuteScalarAsync(cancellationToken);
+        // Npgsql answers a timestamptz as a DateTime in UTC, or as a DateTimeOffset when the data source is set to.
+        return value switch
+        {
+            null or DBNull => null,
+            DateTime time => new DateTimeOffset(DateTime.SpecifyKind(time, DateTimeKind.Utc)),
+            DateTimeOffset moment => moment,
+            _ => throw new NotSupportedException($"The horizon of the totals of '{register.Name}' came as '{value.GetType().Name}'."),
+        };
+    }
+
+    private async Task<bool> HasMovementsAsync(RegisterDefinition register, CancellationToken cancellationToken)
+    {
+        await using var command = _store.Sql.HasMovements(register).ToCommand(Connection, Transaction);
+        return (bool)(await command.ExecuteScalarAsync(cancellationToken))!;
+    }
+
+    /// <summary>
+    /// Opens the intervals of the totals of a register up to the one after the current: the first
+    /// write after the start of an interval brings every combination over to it.
+    /// </summary>
+    private async Task<DateTimeOffset> OpenTotalsAsync(RegisterDefinition register, DateTimeOffset horizon, CancellationToken cancellationToken)
+    {
+        var target = AfterCurrentInterval(register);
+        while (horizon < target)
+        {
+            var next = RegisterPeriod.Next(register.TotalsPeriodicity!.Value, horizon, _store.TimeZone);
+            await ExecuteAsync(_store.Sql.OpenTotals(register, horizon, next), cancellationToken);
+            horizon = next;
+        }
+
+        return horizon;
+    }
+
+    /// <summary>The start of the interval that follows the current one: the horizon the totals are kept to.</summary>
+    private DateTimeOffset AfterCurrentInterval(RegisterDefinition register)
+    {
+        var periodicity = register.TotalsPeriodicity!.Value;
+        return RegisterPeriod.Next(periodicity, RegisterPeriod.Normalize(periodicity, DateTimeOffset.UtcNow, _store.TimeZone), _store.TimeZone);
     }
 
     private async Task ExecuteAsync(SqlStatement statement, CancellationToken cancellationToken)

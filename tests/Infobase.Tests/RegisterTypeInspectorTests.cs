@@ -111,6 +111,45 @@ public sealed class RegisterTypeInspectorTests
     [Fact]
     public void A_field_without_a_setter_is_rejected() => Assert.Contains("public getter and setter", Error(typeof(GetOnly)));
 
+    [Fact]
+    public void A_balance_register_can_keep_totals_by_month()
+    {
+        var definition = RegisterTypeInspector.Inspect(typeof(MonthlyStockMovement));
+
+        Assert.Equal(RegisterPeriodicity.Month, definition.TotalsPeriodicity);
+        Assert.True(definition.HasTotals);
+        Assert.Equal("\"reg\".\"monthly_stock_totals\"", definition.QuotedTotalsTableName);
+    }
+
+    [Fact]
+    public void A_register_without_totals_periodicity_keeps_none()
+    {
+        var definition = RegisterTypeInspector.Inspect(typeof(StockMovement));
+
+        Assert.Null(definition.TotalsPeriodicity);
+        Assert.False(definition.HasTotals);
+    }
+
+    [Fact]
+    public void A_turnover_register_cannot_keep_totals() =>
+        Assert.Contains("only a balance register keeps totals", Error(typeof(TotalsOnTurnover)));
+
+    [Fact]
+    public void Totals_cannot_be_kept_by_second() =>
+        Assert.Contains("cannot be kept by Second", Error(typeof(TotalsBySecond)));
+
+    [Fact]
+    public void A_register_that_keeps_totals_cannot_have_a_nullable_dimension() =>
+        Assert.Contains("nullable dimension 'Batch'", Error(typeof(TotalsWithNullableDimension)));
+
+    [Fact]
+    public void A_register_that_keeps_totals_needs_numeric_resources() =>
+        Assert.Contains("resource 'Note' of the type 'String': a register that keeps totals needs numeric resources", Error(typeof(TotalsWithText)));
+
+    [Fact]
+    public void A_register_with_a_name_too_long_cannot_keep_totals() =>
+        Assert.Contains("has more than 50 characters", Error(typeof(TotalsWithLongName)));
+
     private static string Error(Type type) =>
         Assert.Throws<InvalidOperationException>(() => RegisterTypeInspector.Inspect(type)).Message;
 
@@ -205,5 +244,55 @@ public sealed class RegisterTypeInspectorTests
     {
         [Dimension]
         public Guid Id { get; } = Guid.NewGuid();
+    }
+
+    [AccumulationRegister("turnover_totals", Kind = AccumulationRegisterKind.Turnover, TotalsPeriodicity = RegisterPeriodicity.Month)]
+    private sealed class TotalsOnTurnover : AccumulationRecord
+    {
+        [Dimension]
+        public Guid Warehouse { get; set; }
+
+        [Resource]
+        public decimal Quantity { get; set; }
+    }
+
+    [AccumulationRegister("totals_by_second", TotalsPeriodicity = RegisterPeriodicity.Second)]
+    private sealed class TotalsBySecond : AccumulationRecord
+    {
+        [Dimension]
+        public Guid Warehouse { get; set; }
+
+        [Resource]
+        public decimal Quantity { get; set; }
+    }
+
+    [AccumulationRegister("nullable_dimension", TotalsPeriodicity = RegisterPeriodicity.Day)]
+    private sealed class TotalsWithNullableDimension : AccumulationRecord
+    {
+        [Dimension]
+        public Guid? Batch { get; set; }
+
+        [Resource]
+        public decimal Quantity { get; set; }
+    }
+
+    [AccumulationRegister("text_resource", TotalsPeriodicity = RegisterPeriodicity.Year)]
+    private sealed class TotalsWithText : AccumulationRecord
+    {
+        [Dimension]
+        public Guid Warehouse { get; set; }
+
+        [Resource]
+        public string Note { get; set; } = string.Empty;
+    }
+
+    [AccumulationRegister("movements_of_goods_of_every_warehouse_of_the_company", TotalsPeriodicity = RegisterPeriodicity.Month)]
+    private sealed class TotalsWithLongName : AccumulationRecord
+    {
+        [Dimension]
+        public Guid Warehouse { get; set; }
+
+        [Resource]
+        public decimal Quantity { get; set; }
     }
 }

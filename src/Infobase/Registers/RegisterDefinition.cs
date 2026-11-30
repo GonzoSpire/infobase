@@ -11,6 +11,7 @@ public sealed class RegisterDefinition
         AccumulationRegisterKind? accumulationKind,
         RegisterPeriodicity periodicity,
         RegisterWriteMode writeMode,
+        RegisterPeriodicity? totalsPeriodicity,
         IReadOnlyList<RegisterField> dimensions,
         IReadOnlyList<RegisterField> resources,
         IReadOnlyList<RegisterField> requisites)
@@ -20,6 +21,7 @@ public sealed class RegisterDefinition
         AccumulationKind = accumulationKind;
         Periodicity = periodicity;
         WriteMode = writeMode;
+        TotalsPeriodicity = totalsPeriodicity;
         Dimensions = dimensions;
         Resources = resources;
         Requisites = requisites;
@@ -50,6 +52,15 @@ public sealed class RegisterDefinition
     /// <summary>Write mode. An accumulation register is always subordinate to a recorder.</summary>
     public RegisterWriteMode WriteMode { get; }
 
+    /// <summary>
+    /// Periodicity of the intervals of the totals table, or null when the register keeps no
+    /// totals. Only a balance register can keep them.
+    /// </summary>
+    public RegisterPeriodicity? TotalsPeriodicity { get; }
+
+    /// <summary>Whether the register keeps a totals table.</summary>
+    public bool HasTotals => TotalsPeriodicity is not null;
+
     /// <summary>Whether the table has a period column.</summary>
     public bool IsPeriodic => Kind == RegisterKind.Accumulation || Periodicity != RegisterPeriodicity.NonPeriodic;
 
@@ -79,4 +90,10 @@ public sealed class RegisterDefinition
 
     /// <summary>The table quoted for SQL, for example <c>"reg"."prices"</c>.</summary>
     public string QuotedTableName => $"{Naming.Quote("reg")}.{Naming.Quote(Name)}";
+
+    /// <summary>
+    /// The totals table quoted for SQL, for example <c>"reg"."stock_totals"</c>. Only for a
+    /// register that keeps totals.
+    /// </summary>
+    public string QuotedTotalsTableName => $"{Naming.Quote("reg")}.{Naming.Quote(Name + "_totals")}";
 }

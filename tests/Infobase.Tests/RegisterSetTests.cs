@@ -13,7 +13,8 @@ public sealed class RegisterSetTests
         .Register<Price>()
         .Register<DocumentPrice>()
         .Register<Setting>()
-        .Register<StockMovement>());
+        .Register<StockMovement>()
+        .Register<BatchStockMovement>());
 
     // The session is never connected: a set is prepared and checked before the database is touched.
     private static InfobaseSession OpenSession(InfobaseStore store) => new(new NpgsqlConnection("Host=localhost"), store);
@@ -98,6 +99,20 @@ public sealed class RegisterSetTests
         session.Prepare(store.Model.Get<Setting>(), set);
 
         Assert.Equal(March15HalfPastTen, set.Records[0].Period);
+    }
+
+    [Fact]
+    public async Task A_record_with_a_null_dimension_cannot_be_written_to_a_register_that_keeps_totals()
+    {
+        await using var store = CreateStore();
+        await using var session = OpenSession(store);
+        var set = new RegisterSet<BatchStockMovement> { Recorder = Guid.NewGuid(), Period = March15HalfPastTen };
+        set.Records.Add(new BatchStockMovement { Store = "central", Movement = MovementType.Income, Quantity = 3m });
+        set.Records.Add(new BatchStockMovement { Store = null!, Movement = MovementType.Income, Quantity = 1m });
+
+        var error = Assert.Throws<InvalidOperationException>(() => session.Prepare(store.Model.Get<BatchStockMovement>(), set));
+
+        Assert.Contains("keeps totals, and a dimension of its records cannot be null: 'Store' of record 2 is", error.Message);
     }
 }
 

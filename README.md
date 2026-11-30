@@ -6,7 +6,7 @@
 
 Infobase is the kernel of a business application on .NET and PostgreSQL, with the semantics of 1C:Enterprise. In 1C:Enterprise an infobase is the data of an application together with the description of its objects; this library is what holds both for a .NET application.
 
-Today it holds the registers: dimensions, resources, recorders, record sets and the virtual tables — slices, balances and turnovers. Catalogs and documents are on the [roadmap](#roadmap), and nothing of them is in the code yet. The library builds the SQL itself on top of Npgsql; EF Core and Dapper are not needed.
+Today it holds the registers: dimensions, resources, recorders, record sets and the virtual tables — slices, balances and turnovers — and the totals tables of the balance registers. Catalogs and documents are on the [roadmap](#roadmap), and nothing of them is in the code yet. The library builds the SQL itself on top of Npgsql; EF Core and Dapper are not needed.
 
 This project is not affiliated with, sponsored by or endorsed by the company behind 1C:Enterprise. "1С" and "1С:Предприятие" are trademarks of their owner and are mentioned here only to describe the semantics.
 
@@ -16,6 +16,7 @@ The first public version, 0.1.0. It holds the registers and nothing else yet: ca
 
 - Information registers: periodic and not, with independent write mode and subordinate to a recorder; the virtual tables SliceLast and SliceFirst.
 - Accumulation registers: balance and turnover; the virtual tables Balance, Turnovers and BalanceAndTurnovers.
+- Totals: a balance register keeps the balance of every combination per interval, a write corrects them by its difference, and `RecalculateTotalsAsync` builds them.
 - Record sets: replacing by key, replacing the records of a recorder, deleting by the filter of the set, transactions.
 - Conditions of the virtual tables are typed lambdas that become SQL with parameters.
 - Schema: a creation script and `EnsureCreated`.
@@ -120,9 +121,18 @@ SqlStatement statement = store.Sql.Balance<StockMovement>(moment, x => x.Warehou
 
 Supported field types: `Guid`, `string`, `bool`, `short`, `int`, `long`, `float`, `double`, `decimal`, `DateTimeOffset`, `DateTime`, `DateOnly`, and their nullable versions.
 
+A balance register can keep totals, so that a balance is not a sum over the whole history. Build them once, when the register gets its totals; from then on every write corrects them.
+
+```csharp
+[AccumulationRegister("stock", TotalsPeriodicity = RegisterPeriodicity.Month)]
+public sealed class StockMovement : AccumulationRecord { /* as above */ }
+
+await session.RecalculateTotalsAsync<StockMovement>();
+```
+
 ## Documentation
 
-The [Wiki](https://github.com/GonzoSpire/infobase/wiki) is the reference of the registers: [how a record class is declared and checked](https://github.com/GonzoSpire/infobase/wiki/Registers), [record sets](https://github.com/GonzoSpire/infobase/wiki/Record-Sets), [every virtual table and the rows it answers](https://github.com/GonzoSpire/infobase/wiki/Virtual-Tables), [time and periodicity](https://github.com/GonzoSpire/infobase/wiki/Time-and-Periodicity), [conditions](https://github.com/GonzoSpire/infobase/wiki/Conditions) and [storage](https://github.com/GonzoSpire/infobase/wiki/Storage). This README stays the overview.
+The [Wiki](https://github.com/GonzoSpire/infobase/wiki) is the reference of the registers: [how a record class is declared and checked](https://github.com/GonzoSpire/infobase/wiki/Registers), [record sets](https://github.com/GonzoSpire/infobase/wiki/Record-Sets), [every virtual table and the rows it answers](https://github.com/GonzoSpire/infobase/wiki/Virtual-Tables), [time and periodicity](https://github.com/GonzoSpire/infobase/wiki/Time-and-Periodicity), [conditions](https://github.com/GonzoSpire/infobase/wiki/Conditions), [totals](https://github.com/GonzoSpire/infobase/wiki/Totals) and [storage](https://github.com/GonzoSpire/infobase/wiki/Storage). This README stays the overview.
 
 ## Semantics
 
@@ -137,7 +147,7 @@ The virtual tables:
 | Table | What it answers |
 |---|---|
 | `SliceLastAsync`, `SliceFirstAsync` | One record per combination of dimensions: the last one before the moment, or the first one from it |
-| `BalanceAsync` | The sum of the incomes minus the expenses up to the moment, per combination of dimensions |
+| `BalanceAsync` | The sum of the incomes minus the expenses up to the moment, per combination of dimensions; from the totals when the register keeps them |
 | `TurnoversAsync` | The income and the expense (the turnover, for a turnover register) of a period: as a whole, per recorder, or per interval |
 | `BalanceAndTurnoversAsync` | The balance at the start, the income, the expense, the turnover and the balance at the end of every interval |
 
@@ -149,6 +159,19 @@ More rules:
 - Intervals and rounding are counted in the time zone of the store: the zone of the machine by default; `WithTimeZone` changes it.
 - In `BalanceAndTurnoversAsync`, a combination that had a balance before the period but no movements in it gets the first interval.
 
+## Totals
+
+`TotalsPeriodicity` of the attribute of a balance register, from `Day` to `Year`, gives it a totals table. For every combination of dimensions, `reg.stock_totals` holds the balance at the start of every interval. `BalanceAsync` reads it instead of summing the whole history: the totals of the interval of the moment and the movements since the start of the interval.
+
+- `RecalculateTotalsAsync<T>()` builds the totals from the movements. Run it once when a register with movements gets its totals, and when its movements were changed without the library. `from` keeps the totals of the earlier intervals. It reads every movement, so run it as a job: the writes of the register wait until it ends.
+- A write corrects the totals itself, by the difference between its records and the records of the recorder it replaces. The totals are current right after a write, also one dated in the past.
+- The first write after the start of an interval opens the new interval for every combination. A register that never had movements gets its totals from its first write.
+- A write and a recalculation run in `ReadCommitted` alone: in a transaction of another isolation level, the write of a register with totals is refused.
+- A condition over the dimensions alone is answered from the totals: it selects whole combinations. Any other condition sums the movements.
+- A register that keeps totals needs numeric resources, dimensions that are never null, and a name of at most 50 characters.
+
+Without `TotalsPeriodicity` nothing changes: no table, and a write is what it was.
+
 ## Storage
 
 The schema `reg`, one table per register. The columns `period`, `recorder`, `line_number` and `movement` depend on the kind of the register; then come the fields in the order of their declaration. Column names are the snake_case form of the property names, and the column type is derived from the property type; both can be set in the field attribute.
@@ -158,11 +181,11 @@ The schema `reg`, one table per register. The columns `period`, `recorder`, `lin
 | Information register with independent write mode | The period and the dimensions: the key of a record |
 | Information register subordinate to a recorder, accumulation register | `recorder`, `line_number` |
 
-Periodic registers get an index on the dimensions and the period. `EnsureCreated` is safe to run again; for managed migrations take `store.Sql.CreateScript()`.
+Periodic registers get an index on the dimensions and the period. A register with totals gets its table `reg.<name>_totals` and an index `ix_<name>_period` on the period of its records. `EnsureCreated` is safe to run again; for managed migrations take `store.Sql.CreateScript()`.
 
 ## Differences from 1C
 
-- No totals table: balances are the sums of the movements over the whole history. On large volumes this is slower than the 1C:Enterprise platform; a totals table with recalculation is the first item of the roadmap.
+- Totals are opt-in, per register, and only a balance register keeps them: `TotalsPeriodicity` of the attribute. There are no splitters of the totals, and the recalculation is run by the application, never by the library on its own.
 - Only registers: there are no catalogs and no documents. A recorder is a `Guid`, and the application stores the document behind it itself. There is no accounting register and no calculation register either.
 - A condition is only a lambda over the fields of the record. There is no query language, no joins and no conditions over the computed columns of a virtual table.
 - The virtual tables always group by all the dimensions.
@@ -202,8 +225,7 @@ The [Wiki](#documentation) is a repository of its own, `infobase.wiki`.
 
 ## Roadmap
 
-1. A totals table with a periodic recalculation of the balances.
-2. Conditions over the computed columns of a virtual table (`Income > 0`) and grouping by a subset of the dimensions.
-3. An extension for `Microsoft.Extensions.DependencyInjection`.
-4. Catalogs and documents: a recorder refers to a stored document, and a document is written together with the records it puts in the registers, in one transaction.
-5. Queries over the virtual tables, joined with catalogs and grouped as the application asks.
+1. Conditions over the computed columns of a virtual table (`Income > 0`) and grouping by a subset of the dimensions.
+2. An extension for `Microsoft.Extensions.DependencyInjection`.
+3. Catalogs and documents: a recorder refers to a stored document, and a document is written together with the records it puts in the registers, in one transaction.
+4. Queries over the virtual tables, joined with catalogs and grouped as the application asks.

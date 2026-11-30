@@ -15,6 +15,17 @@ internal static class FilterTranslator
     public static void Append(SqlText sql, RegisterDefinition register, LambdaExpression filter) =>
         new Visitor(sql, register, filter.Parameters[0]).Visit(filter.Body);
 
+    /// <summary>
+    /// Whether a condition speaks of the dimensions of the record alone. Such a condition selects
+    /// whole combinations of dimensions, so the totals of a register answer it as well as its records.
+    /// </summary>
+    internal static bool IsOverDimensions(RegisterDefinition register, LambdaExpression filter)
+    {
+        var detector = new DimensionDetector(register, filter.Parameters[0]);
+        detector.Visit(filter.Body);
+        return detector.OnlyDimensions;
+    }
+
     private sealed class Visitor(SqlText sql, RegisterDefinition register, ParameterExpression parameter) : ExpressionVisitor
     {
         private SqlText Sql { get; } = sql;
@@ -266,6 +277,22 @@ internal static class FilterTranslator
 
         private static object? Evaluate(Expression expression) =>
             expression is ConstantExpression constant ? constant.Value : Expression.Lambda(expression).Compile().DynamicInvoke();
+    }
+
+    private sealed class DimensionDetector(RegisterDefinition register, ParameterExpression parameter) : ExpressionVisitor
+    {
+        public bool OnlyDimensions { get; private set; } = true;
+
+        protected override Expression VisitMember(MemberExpression node)
+        {
+            // A member of the record that is not a dimension: a resource, a requisite or a standard column.
+            if (node.Expression == parameter && !register.Dimensions.Any(field => field.PropertyName == node.Member.Name))
+            {
+                OnlyDimensions = false;
+            }
+
+            return base.VisitMember(node);
+        }
     }
 
     private sealed class ParameterDetector(ParameterExpression parameter) : ExpressionVisitor

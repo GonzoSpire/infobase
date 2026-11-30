@@ -44,6 +44,46 @@ public static class TestSupport
         return set;
     }
 
+    public static RegisterSet<MonthlyStockMovement> MonthlyStock(DateTimeOffset period, Guid recorder, params MonthlyStockMovement[] records)
+    {
+        var set = Set(records);
+        set.Period = period;
+        set.Recorder = recorder;
+        return set;
+    }
+
+    public static RegisterSet<BatchStockMovement> BatchStock(DateTimeOffset period, Guid recorder, params BatchStockMovement[] records)
+    {
+        var set = Set(records);
+        set.Period = period;
+        set.Recorder = recorder;
+        return set;
+    }
+
+    public static RegisterSet<TillMovement> Till(DateTimeOffset period, Guid recorder, params TillMovement[] records)
+    {
+        var set = Set(records);
+        set.Period = period;
+        set.Recorder = recorder;
+        return set;
+    }
+
+    public static TillMovement TillIncome(decimal amount) => new() { Movement = MovementType.Income, Amount = amount };
+
+    public static TillMovement TillExpense(decimal amount) => new() { Movement = MovementType.Expense, Amount = amount };
+
+    public static MonthlyStockMovement MonthlyIncome(Guid warehouse, Guid nomenclature, decimal quantity, decimal amount) =>
+        new() { Movement = MovementType.Income, Warehouse = warehouse, Nomenclature = nomenclature, Quantity = quantity, Amount = amount };
+
+    public static MonthlyStockMovement MonthlyExpense(Guid warehouse, Guid nomenclature, decimal quantity, decimal amount) =>
+        new() { Movement = MovementType.Expense, Warehouse = warehouse, Nomenclature = nomenclature, Quantity = quantity, Amount = amount };
+
+    public static BatchStockMovement BatchIncome(string store, Guid nomenclature, decimal quantity) =>
+        new() { Movement = MovementType.Income, Store = store, Nomenclature = nomenclature, Quantity = quantity };
+
+    public static BatchStockMovement BatchExpense(string store, Guid nomenclature, decimal quantity) =>
+        new() { Movement = MovementType.Expense, Store = store, Nomenclature = nomenclature, Quantity = quantity };
+
     public static StockMovement Income(Guid warehouse, Guid nomenclature, decimal quantity, decimal amount) =>
         new() { Movement = MovementType.Income, Warehouse = warehouse, Nomenclature = nomenclature, Quantity = quantity, Amount = amount };
 

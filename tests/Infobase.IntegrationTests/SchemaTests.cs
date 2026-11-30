@@ -22,7 +22,13 @@ public sealed class SchemaTests(PostgresFixture fixture)
         var tables = await session.QueryAsync<TableNameRow>(
             new SqlStatement("SELECT table_name FROM information_schema.tables WHERE table_schema = 'reg' ORDER BY table_name", []), Ct);
 
-        Assert.Equal(new[] { "document_prices", "prices", "sales", "settings", "stock" }, tables.Select(table => table.TableName).ToArray());
+        Assert.Equal(
+            new[]
+            {
+                "batch_stock", "batch_stock_totals", "document_prices", "monthly_stock", "monthly_stock_totals", "prices", "sales", "settings", "stock",
+                "till", "till_totals",
+            },
+            tables.Select(table => table.TableName).ToArray());
     }
 
     [Fact]
@@ -41,8 +47,10 @@ public sealed class SchemaTests(PostgresFixture fixture)
         Assert.Equal(
             new[]
             {
-                "ix_document_prices_dims", "ix_prices_dims", "ix_sales_dims", "ix_stock_dims", "pk_document_prices", "pk_prices",
-                "pk_sales", "pk_settings", "pk_stock",
+                "ix_batch_stock_dims", "ix_batch_stock_period", "ix_document_prices_dims", "ix_monthly_stock_dims", "ix_monthly_stock_period",
+                "ix_prices_dims", "ix_sales_dims", "ix_stock_dims", "ix_till_period", "pk_batch_stock", "pk_batch_stock_totals",
+                "pk_document_prices", "pk_monthly_stock", "pk_monthly_stock_totals", "pk_prices", "pk_sales", "pk_settings", "pk_stock",
+                "pk_till", "pk_till_totals",
             },
             indexes.Select(index => index.IndexName).ToArray());
     }

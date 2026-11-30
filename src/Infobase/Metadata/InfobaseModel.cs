@@ -21,6 +21,19 @@ public sealed class InfobaseModel
             throw new InvalidOperationException($"The register name '{repeatedName}' is used by more than one record class.");
         }
 
+        // The totals table of a register is named after it, which another register may be named after too.
+        foreach (var definition in definitions.Where(definition => definition.HasTotals))
+        {
+            var table = definition.Name + "_totals";
+            var other = definitions.FirstOrDefault(candidate => candidate.Name == table);
+            if (other is not null)
+            {
+                throw new InvalidOperationException(
+                    $"The totals table of '{definition.Name}' is named '{table}', "
+                    + $"which is the name of the register '{other.RecordType.FullName}'.");
+            }
+        }
+
         _byRecordType = definitions.ToDictionary(definition => definition.RecordType);
         Registers = [.. definitions];
     }

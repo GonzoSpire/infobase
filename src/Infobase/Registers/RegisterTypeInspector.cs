@@ -13,6 +13,10 @@ public static class RegisterTypeInspector
 
     private static readonly HashSet<string> StandardColumns = ["period", "recorder", "line_number", "movement"];
 
+    private static readonly HashSet<Type> NumericResources = [typeof(short), typeof(int), typeof(long), typeof(float), typeof(double), typeof(decimal)];
+
+    private const int MaxNameWithTotals = 50;
+
     /// <exception cref="InvalidOperationException">The class is not a register that can be stored.</exception>
     public static RegisterDefinition Inspect(Type type)
     {
@@ -99,7 +103,64 @@ public static class RegisterTypeInspector
                 + "Add a [Dimension] or a periodicity.");
         }
 
-        return new RegisterDefinition(type, name, accumulation?.Kind, periodicity, writeMode, dimensions, resources, requisites);
+        // NonPeriodic is the default of the attribute: such a register keeps no totals.
+        var keepsTotals = accumulation is { TotalsPeriodicity: not RegisterPeriodicity.NonPeriodic };
+        if (keepsTotals)
+        {
+            CheckTotals(type, name, accumulation!, dimensions, resources);
+        }
+
+        return new RegisterDefinition(
+            type, name, accumulation?.Kind, periodicity, writeMode,
+            keepsTotals ? accumulation!.TotalsPeriodicity : null, dimensions, resources, requisites);
+    }
+
+    /// <summary>
+    /// A register that keeps totals is a balance register with intervals of a day at the shortest,
+    /// numeric resources, no nullable dimension and a name short enough for its totals table.
+    /// </summary>
+    private static void CheckTotals(
+        Type type,
+        string name,
+        AccumulationRegisterAttribute register,
+        List<RegisterField> dimensions,
+        List<RegisterField> resources)
+    {
+        if (register.Kind != AccumulationRegisterKind.Balance)
+        {
+            throw new InvalidOperationException(
+                $"'{type.FullName}' is a turnover register and keeps no totals: only a balance register keeps totals.");
+        }
+
+        if (register.TotalsPeriodicity == RegisterPeriodicity.Second)
+        {
+            throw new InvalidOperationException(
+                $"The totals of '{type.FullName}' cannot be kept by Second: the intervals of a totals table run from Day to Year.");
+        }
+
+        // The name gives its totals table and its indexes theirs, and PostgreSQL cuts an identifier at 63 bytes.
+        if (name.Length > MaxNameWithTotals)
+        {
+            throw new InvalidOperationException(
+                $"The register name '{name}' of '{type.FullName}' has more than {MaxNameWithTotals} characters: "
+                + "a register that keeps totals names its totals table and its indexes too.");
+        }
+
+        var nullable = dimensions.FirstOrDefault(field => Nullable.GetUnderlyingType(field.ClrType) is not null);
+        if (nullable is not null)
+        {
+            throw new InvalidOperationException(
+                $"'{type.FullName}' keeps totals and has the nullable dimension '{nullable.PropertyName}': "
+                + "the totals are kept per combination of dimensions, and NULL is no value of a combination.");
+        }
+
+        var notNumber = resources.FirstOrDefault(field => !NumericResources.Contains(field.ClrType));
+        if (notNumber is not null)
+        {
+            throw new InvalidOperationException(
+                $"'{type.FullName}' keeps totals and has the resource '{notNumber.PropertyName}' of the type "
+                + $"'{notNumber.ClrType.Name}': a register that keeps totals needs numeric resources.");
+        }
     }
 
     private static RegisterField CreateField(PropertyInfo property, bool keyDimension)
