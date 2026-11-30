@@ -1,4 +1,4 @@
-namespace Infobase;
+namespace Infobase.Registers;
 
 /// <summary>
 /// Base class of a record of an information register. The period, the recorder and the line

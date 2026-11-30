@@ -1,4 +1,5 @@
 using Npgsql;
+using Infobase.Registers;
 using Infobase.Tests.Samples;
 
 namespace Infobase.Tests;

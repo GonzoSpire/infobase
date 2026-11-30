@@ -1,4 +1,4 @@
-namespace Infobase;
+namespace Infobase.Registers;
 
 /// <summary>Rounding of record periods to the periodicity of their register.</summary>
 public static class RegisterPeriod

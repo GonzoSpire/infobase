@@ -1,6 +1,6 @@
 using System.Linq.Expressions;
 
-namespace Infobase;
+namespace Infobase.Registers;
 
 /// <summary>A set of records of one register written in one call, like a record set of 1C:Enterprise.</summary>
 /// <typeparam name="T">Record class of the register.</typeparam>

@@ -1,3 +1,5 @@
+using Infobase.Registers;
+
 namespace Infobase.Metadata;
 
 /// <summary>The registers of a store: their record classes, tables and fields.</summary>

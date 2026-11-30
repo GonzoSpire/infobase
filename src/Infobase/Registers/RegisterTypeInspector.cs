@@ -1,7 +1,7 @@
 using System.Reflection;
 using System.Text.RegularExpressions;
 
-namespace Infobase.Metadata;
+namespace Infobase.Registers;
 
 /// <summary>
 /// Reads the attributes of a record class into a <see cref="RegisterDefinition"/> and checks

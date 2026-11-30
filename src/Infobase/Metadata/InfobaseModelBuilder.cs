@@ -1,4 +1,5 @@
 using System.Reflection;
+using Infobase.Registers;
 
 namespace Infobase.Metadata;
 

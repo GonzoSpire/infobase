@@ -1,4 +1,5 @@
 using Infobase;
+using Infobase.Registers;
 using Infobase.Tests.Samples;
 
 namespace Infobase.IntegrationTests.Support;

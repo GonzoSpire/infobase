@@ -1,4 +1,4 @@
-using Infobase;
+using Infobase.Registers;
 
 namespace Infobase.Tests.Samples;
 

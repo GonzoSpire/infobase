@@ -1,4 +1,4 @@
-namespace Infobase.Metadata;
+namespace Infobase.Registers;
 
 /// <summary>
 /// One register of a model: its record class, its table, its fields and the rules of its records.

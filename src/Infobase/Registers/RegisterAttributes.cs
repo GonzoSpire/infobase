@@ -1,4 +1,4 @@
-namespace Infobase;
+namespace Infobase.Registers;
 
 /// <summary>Marks a record class as an information register and names its table.</summary>
 [AttributeUsage(AttributeTargets.Class, Inherited = false)]

@@ -1,4 +1,5 @@
 using System.Linq.Expressions;
+using Infobase.Registers;
 using Infobase.Tests.Samples;
 
 namespace Infobase.Tests;
