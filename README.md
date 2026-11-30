@@ -34,6 +34,7 @@ A register is a record class with attributes: dimensions form the key of a recor
 
 ```csharp
 using Infobase;
+using Infobase.Registers;
 
 // An information register: a price holds for a day, and anyone may write it.
 [InformationRegister("prices", Periodicity = RegisterPeriodicity.Day)]
@@ -119,6 +120,10 @@ SqlStatement statement = store.Sql.Balance<StockMovement>(moment, x => x.Warehou
 
 Supported field types: `Guid`, `string`, `bool`, `short`, `int`, `long`, `float`, `double`, `decimal`, `DateTimeOffset`, `DateTime`, `DateOnly`, and their nullable versions.
 
+## Documentation
+
+The [Wiki](https://github.com/GonzoSpire/infobase/wiki) is the reference of the registers: [how a record class is declared and checked](https://github.com/GonzoSpire/infobase/wiki/Registers), [record sets](https://github.com/GonzoSpire/infobase/wiki/Record-Sets), [every virtual table and the rows it answers](https://github.com/GonzoSpire/infobase/wiki/Virtual-Tables), [time and periodicity](https://github.com/GonzoSpire/infobase/wiki/Time-and-Periodicity), [conditions](https://github.com/GonzoSpire/infobase/wiki/Conditions) and [storage](https://github.com/GonzoSpire/infobase/wiki/Storage). This README stays the overview.
+
 ## Semantics
 
 Period boundaries are read as in 1C:
@@ -182,10 +187,14 @@ The `NpgsqlVersion` property picks the Npgsql version for the tests, for example
 ## Project Layout
 
 ```
-src/Infobase/                     the library
+src/Infobase/                     the library: what every kind of object shares, and one folder per area
+src/Infobase/Metadata/            the model of the store
+src/Infobase/Registers/           the registers
 tests/Infobase.Tests/             unit tests: the model, the SQL, the translation of conditions, the rounding of periods
 tests/Infobase.IntegrationTests/  against a real PostgreSQL
 ```
+
+The [Wiki](#documentation) is a repository of its own, `infobase.wiki`.
 
 ## License
 

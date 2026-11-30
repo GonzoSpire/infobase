@@ -1,6 +1,6 @@
 using System.Reflection;
 
-namespace Infobase.Metadata;
+namespace Infobase.Registers;
 
 /// <summary>A field of a record of a register, mapped to a column of the table of the register.</summary>
 public sealed class RegisterField

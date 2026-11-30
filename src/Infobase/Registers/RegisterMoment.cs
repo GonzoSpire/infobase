@@ -1,4 +1,4 @@
-namespace Infobase;
+namespace Infobase.Registers;
 
 /// <summary>
 /// The moment on which a slice or a balance is built. A record with a period exactly equal to

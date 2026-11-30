@@ -1,5 +1,6 @@
 using System.Linq.Expressions;
 using Infobase.IntegrationTests.Support;
+using Infobase.Registers;
 using Infobase.Tests.Samples;
 using Xunit;
 

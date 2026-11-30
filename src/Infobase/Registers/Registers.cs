@@ -1,4 +1,4 @@
-namespace Infobase;
+namespace Infobase.Registers;
 
 /// <summary>Kind of a register: what it stores and how its records are written.</summary>
 public enum RegisterKind

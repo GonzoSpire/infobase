@@ -1,6 +1,6 @@
 using System.Collections;
 using System.Linq.Expressions;
-using Infobase.Metadata;
+using Infobase.Registers;
 
 namespace Infobase;
 
