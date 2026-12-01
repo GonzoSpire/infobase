@@ -3,8 +3,9 @@ using Infobase.Metadata;
 namespace Infobase;
 
 /// <summary>
-/// SQL of the registers of a store: their tables, their record sets and their virtual tables.
-/// The statements are public, so an application can run them its own way (Dapper, EF Core).
+/// SQL of the registers and the catalogs of a store: their tables, the record sets and the
+/// virtual tables of the registers, and the elements of the catalogs. The statements are public,
+/// so an application can run them its own way (Dapper, EF Core).
 /// </summary>
 public sealed partial class InfobaseSqlBuilder
 {
@@ -19,8 +20,12 @@ public sealed partial class InfobaseSqlBuilder
         _timeZoneId = ToIanaId(timeZone);
     }
 
-    /// <summary>Creates the schema <c>reg</c> and the table and the index of every register. Safe to run again.</summary>
-    public string CreateScript() => RegisterScript();
+    /// <summary>
+    /// Creates the schema <c>reg</c> and the table and the indexes of every register, and the
+    /// schema <c>cat</c> and those of every catalog. The part of the catalogs comes only when the
+    /// model has one. Safe to run again.
+    /// </summary>
+    public string CreateScript() => RegisterScript() + CatalogScript();
 
     private static string ToIanaId(TimeZoneInfo timeZone)
     {

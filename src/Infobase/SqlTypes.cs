@@ -1,9 +1,9 @@
 namespace Infobase;
 
-/// <summary>PostgreSQL types of the columns of the register tables.</summary>
+/// <summary>PostgreSQL types of the columns of the tables of the registers and of the catalogs.</summary>
 internal static class SqlTypes
 {
-    /// <summary>The PostgreSQL type for the type of a property of a record.</summary>
+    /// <summary>The PostgreSQL type for the type of a property of a record or of an element.</summary>
     public static string FromClr(Type type)
     {
         var t = Nullable.GetUnderlyingType(type) ?? type;
@@ -19,7 +19,7 @@ internal static class SqlTypes
             : t == typeof(DateTimeOffset) || t == typeof(DateTime) ? "timestamptz"
             : t == typeof(DateOnly) ? "date"
             : throw new NotSupportedException(
-                $"The type '{type.Name}' is not supported for a field of a register. Use Guid, string, bool, "
+                $"The type '{type.Name}' is not supported for a field of a record or of an element. Use Guid, string, bool, "
                 + "short, int, long, float, double, decimal, DateTimeOffset, DateTime or DateOnly.");
     }
 }

@@ -1,3 +1,4 @@
+using Infobase.Catalogs;
 using Npgsql;
 using Infobase.Registers;
 using Infobase.Tests.Samples;
@@ -85,6 +86,108 @@ public sealed class InfobaseModelTests
 
         Assert.Contains("exactly one of a connection string or a data source",
             Assert.Throws<InvalidOperationException>(() => new InfobaseStore(configure)).Message);
+    }
+
+    [Fact]
+    public void The_model_knows_its_catalogs_by_element_class_and_an_owned_catalog_knows_its_owner()
+    {
+        using var store = CreateCatalogStore();
+
+        Assert.Equal(new[] { "nomenclature", "units", "packages", "partners" }, store.Model.Catalogs.Select(catalog => catalog.Name).ToArray());
+        Assert.Same(store.Model.GetCatalog(typeof(Partner)), store.Model.GetCatalog<Partner>());
+        Assert.Equal("\"cat\".\"partners\"", store.Model.GetCatalog<Partner>().QuotedTableName);
+        Assert.Same(store.Model.GetCatalog<Nomenclature>(), store.Model.GetCatalog<Unit>().Owner);
+        Assert.Same(store.Model.GetCatalog<Unit>(), store.Model.GetCatalog<Package>().Owner);
+    }
+
+    [Fact]
+    public void A_class_that_is_not_a_catalog_is_rejected()
+    {
+        using var store = CreateCatalogStore();
+
+        Assert.Contains("is not a catalog of this store",
+            Assert.Throws<InvalidOperationException>(() => store.Model.GetCatalog(typeof(string))).Message);
+        Assert.Contains("is not a register of this store",
+            Assert.Throws<InvalidOperationException>(() => store.Model.Get(typeof(Partner))).Message);
+    }
+
+    [Fact]
+    public void A_catalog_name_used_twice_is_rejected()
+    {
+        var error = Assert.Throws<InvalidOperationException>(() => CreateCatalogStore(options => options.Catalog<Partners>()));
+
+        Assert.Contains("'partners' is used by more than one element class", error.Message);
+    }
+
+    [Fact]
+    public void An_element_class_registered_twice_is_rejected()
+    {
+        var error = Assert.Throws<InvalidOperationException>(() => CreateCatalogStore(options => options.Catalog(typeof(Partner))));
+
+        Assert.Contains("is registered more than once", error.Message);
+    }
+
+    [Fact]
+    public void An_owner_that_is_not_a_catalog_of_the_store_is_rejected()
+    {
+        var error = Assert.Throws<InvalidOperationException>(() => new InfobaseStore(options => options
+            .WithConnectionString("Host=localhost")
+            .Catalog<Package>()));
+
+        Assert.Contains("of the catalog 'packages' is not a catalog of this store", error.Message);
+    }
+
+    [Fact]
+    public void An_owner_that_is_owned_in_a_circle_is_rejected()
+    {
+        var error = Assert.Throws<InvalidOperationException>(() => new InfobaseStore(options => options
+            .WithConnectionString("Host=localhost")
+            .Catalog<FirstInCircle>()
+            .Catalog<SecondInCircle>()));
+
+        Assert.Contains("is owned by 'second_in_circle' in a circle", error.Message);
+    }
+
+    [Fact]
+    public void A_catalog_and_a_register_may_share_a_name()
+    {
+        using var store = new InfobaseStore(options => options
+            .WithConnectionString("Host=localhost")
+            .Register<Price>()
+            .Catalog<NamedPrices>());
+
+        Assert.Equal("\"reg\".\"prices\"", store.Model.Get<Price>().QuotedTableName);
+        Assert.Equal("\"cat\".\"prices\"", store.Model.GetCatalog<NamedPrices>().QuotedTableName);
+    }
+
+    private static InfobaseStore CreateCatalogStore(Action<InfobaseStoreOptions>? add = null) => new(options =>
+    {
+        options.WithConnectionString("Host=localhost")
+            .Catalog<Nomenclature>()
+            .Catalog<Unit>()
+            .Catalog<Package>()
+            .Catalog<Partner>();
+        add?.Invoke(options);
+    });
+
+    [Catalog("partners")]
+    private sealed class Partners : CatalogElement
+    {
+    }
+
+    [Catalog("first_in_circle", Owner = typeof(SecondInCircle))]
+    private sealed class FirstInCircle : CatalogElement
+    {
+    }
+
+    [Catalog("second_in_circle", Owner = typeof(FirstInCircle))]
+    private sealed class SecondInCircle : CatalogElement
+    {
+    }
+
+    [Catalog("prices")]
+    private sealed class NamedPrices : CatalogElement
+    {
     }
 
     [InformationRegister("prices")]

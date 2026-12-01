@@ -1,5 +1,6 @@
 using System.Reflection;
 using System.Text.RegularExpressions;
+using Infobase.Catalogs;
 
 namespace Infobase.Registers;
 
@@ -26,6 +27,14 @@ public static class RegisterTypeInspector
         {
             throw new InvalidOperationException(
                 $"'{type.FullName}' has both [InformationRegister] and [AccumulationRegister]; a register is one of them.");
+        }
+
+        // A class is one of them: an element class of a catalog or a record class of a register.
+        if (type.IsDefined(typeof(CatalogAttribute), inherit: false) && (information is not null || accumulation is not null))
+        {
+            throw new InvalidOperationException(
+                $"'{type.FullName}' has both [Catalog] and {(information is not null ? "[InformationRegister]" : "[AccumulationRegister]")}; "
+                + "a class is one of them, an element class or a record class.");
         }
 
         if (information is null && accumulation is null)
@@ -66,7 +75,7 @@ public static class RegisterTypeInspector
 
         // The dimensions of a register with independent write mode are part of the key of every record.
         var fields = type.GetProperties(BindingFlags.Public | BindingFlags.Instance)
-            .Where(property => property.IsDefined(typeof(RegisterFieldAttribute), inherit: false))
+            .Where(property => property.IsDefined(typeof(FieldAttribute), inherit: false))
             .OrderBy(property => property.MetadataToken)
             .Select(property => CreateField(property, keyDimension: writeMode == RegisterWriteMode.Independent))
             .ToList();
@@ -165,28 +174,18 @@ public static class RegisterTypeInspector
 
     private static RegisterField CreateField(PropertyInfo property, bool keyDimension)
     {
-        if (property.GetMethod is not { IsPublic: true } || property.SetMethod is not { IsPublic: true })
+        var column = MappedColumn.Of(property, StandardColumns, "every register table");
+        var kind = column.Attribute switch
         {
-            throw new InvalidOperationException(
-                $"The field '{property.Name}' must be a public property with a public getter and setter.");
-        }
+            RegisterFieldAttribute { Kind: var declared } => declared,
+            RequisiteAttribute => RegisterFieldKind.Requisite,
+            _ => throw new NotSupportedException(
+                $"The field '{property.Name}' is marked with '{column.Attribute.GetType().Name}': "
+                + "a field of a record is a dimension, a resource or a requisite."),
+        };
 
-        var attribute = property.GetCustomAttribute<RegisterFieldAttribute>(inherit: false)!;
-        var columnName = attribute.ColumnName ?? Naming.SnakeCase(property.Name);
-        if (StandardColumns.Contains(columnName))
-        {
-            throw new InvalidOperationException(
-                $"The field '{property.Name}' maps to the column '{columnName}', which every register table uses for its own columns.");
-        }
-
-        var type = property.PropertyType;
-        var isKey = keyDimension && attribute.Kind == RegisterFieldKind.Dimension;
-        return new RegisterField(
-            attribute.Kind,
-            property,
-            columnName,
-            attribute.SqlType ?? SqlTypes.FromClr(type),
-            // A dimension of a key cannot be NULL: the primary key of the table rejects it.
-            !isKey && (Nullable.GetUnderlyingType(type) is not null || !type.IsValueType));
+        // A dimension of a key cannot be NULL: the primary key of the table rejects it.
+        var isKey = keyDimension && kind == RegisterFieldKind.Dimension;
+        return new RegisterField(kind, column.Property, column.ColumnName, column.SqlType, !isKey && column.IsNullable);
     }
 }

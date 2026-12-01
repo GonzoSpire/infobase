@@ -7,8 +7,8 @@
     <AssemblyName>Infobase</AssemblyName>
     <Version>0.1.0</Version>
     <Authors>siarhei.hanich</Authors>
-    <Description>The kernel of a business application on .NET and PostgreSQL, with the semantics of 1C:Enterprise. Today: information and accumulation registers with dimensions, resources, recorders and virtual tables (slices, balances, turnovers).</Description>
-    <PackageTags>infobase;register;information-register;accumulation-register;balance;turnover;postgresql;npgsql;erp</PackageTags>
+    <Description>The kernel of a business application on .NET and PostgreSQL, with the semantics of 1C:Enterprise. Today: information and accumulation registers with dimensions, resources, recorders and virtual tables (slices, balances, turnovers), and catalogs with hierarchy, owners and codes.</Description>
+    <PackageTags>infobase;register;information-register;accumulation-register;balance;turnover;catalog;hierarchy;postgresql;npgsql;erp</PackageTags>
     <PackageLicenseExpression>MIT</PackageLicenseExpression>
     <PackageReadmeFile>README.md</PackageReadmeFile>
     <PackageProjectUrl>https://github.com/GonzoSpire/infobase</PackageProjectUrl>

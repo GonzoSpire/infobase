@@ -1,15 +1,24 @@
+using Infobase.Metadata;
 using Npgsql;
 
 namespace Infobase;
 
-/// <summary>Settings of a <see cref="InfobaseStore"/>: the database, the time zone and the registers.</summary>
+/// <summary>
+/// Settings of a <see cref="InfobaseStore"/>: the database, the time zone, the registers and the
+/// catalogs.
+/// </summary>
 public sealed partial class InfobaseStoreOptions
 {
+    private readonly InfobaseModelBuilder _model = new();
+
     internal string? ConnectionString { get; private set; }
 
     internal NpgsqlDataSource? DataSource { get; private set; }
 
     internal TimeZoneInfo TimeZone { get; private set; } = TimeZoneInfo.Local;
+
+    /// <summary>Collects the registers and the catalogs of the store.</summary>
+    internal InfobaseModelBuilder Model => _model;
 
     /// <summary>The connection string of the PostgreSQL database with the tables of the registers.</summary>
     public InfobaseStoreOptions WithConnectionString(string connectionString)

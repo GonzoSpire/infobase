@@ -1,0 +1,629 @@
+using System.Linq.Expressions;
+using Infobase.Catalogs;
+
+namespace Infobase;
+
+public sealed partial class InfobaseSqlBuilder
+{
+    // A cycle made without the library would never end a recursive query: the traversal stops at a repeated id instead.
+    // PostgreSQL parses the clause with its path column named; "trail" is apart from any column of the queries.
+    private const string Visited = " CYCLE \"id\" SET \"visited\" TO true DEFAULT false USING \"trail\"\n";
+
+    /// <summary>The schema of the catalogs and the table and the indexes of every catalog.</summary>
+    private string CatalogScript()
+    {
+        if (_model.Catalogs.Count == 0)
+        {
+            return string.Empty;
+        }
+
+        var sql = new SqlText();
+        sql.AppendLine("CREATE SCHEMA IF NOT EXISTS \"cat\";");
+        foreach (var catalog in _model.Catalogs)
+        {
+            sql.AppendLine(CreateCatalogTable(catalog));
+            if (catalog.IsHierarchical)
+            {
+                sql.AppendLine(CreateParentIndex(catalog));
+            }
+
+            if (catalog.IsOwned)
+            {
+                sql.AppendLine(CreateOwnerIndex(catalog));
+            }
+
+            if (catalog.HasCode && catalog.CodeSeries != CodeSeries.None)
+            {
+                sql.AppendLine(CreateCodeIndex(catalog));
+            }
+        }
+
+        return sql.Build().Text;
+    }
+
+    private static string CreateCatalogTable(CatalogDefinition catalog)
+    {
+        var columns = new List<string> { "    \"id\" uuid NOT NULL" };
+        if (catalog.HasCode)
+        {
+            columns.Add($"    \"code\" varchar({catalog.CodeLength})");
+        }
+
+        if (catalog.HasDescription)
+        {
+            columns.Add($"    \"description\" varchar({catalog.DescriptionLength})");
+        }
+
+        if (catalog.IsHierarchical)
+        {
+            columns.Add("    \"parent\" uuid");
+        }
+
+        if (catalog.HasGroups)
+        {
+            columns.Add("    \"is_group\" boolean NOT NULL");
+        }
+
+        if (catalog.IsOwned)
+        {
+            columns.Add("    \"owner\" uuid");
+        }
+
+        columns.Add("    \"deletion_mark\" boolean NOT NULL");
+        columns.AddRange(catalog.Requisites.Select(field => $"    {field.QuotedColumnName} {field.SqlType}"));
+        columns.Add($"    CONSTRAINT {Naming.Quote("pk_" + catalog.Name)} PRIMARY KEY (\"id\")");
+        return $"CREATE TABLE IF NOT EXISTS {catalog.QuotedTableName} (\n{string.Join(",\n", columns)}\n);";
+    }
+
+    // The parent column serves the children of a parent, and the check that a group has none.
+    private static string CreateParentIndex(CatalogDefinition catalog) =>
+        $"CREATE INDEX IF NOT EXISTS {Naming.Quote("ix_" + catalog.Name + "_parent")} ON {catalog.QuotedTableName} (\"parent\");";
+
+    private static string CreateOwnerIndex(CatalogDefinition catalog) =>
+        $"CREATE INDEX IF NOT EXISTS {Naming.Quote("ix_" + catalog.Name + "_owner")} ON {catalog.QuotedTableName} (\"owner\");";
+
+    // A NULL is no value to a unique index unless told so, and the elements of the root of a hierarchy have no parent.
+    private static string CreateCodeIndex(CatalogDefinition catalog) =>
+        $"CREATE UNIQUE INDEX IF NOT EXISTS {Naming.Quote("ux_" + catalog.Name + "_code")} ON {catalog.QuotedTableName} ({QuoteColumns(CodeKey(catalog))}) NULLS NOT DISTINCT;";
+
+    /// <summary>The columns a code is unique by: the code, and what the series of the catalog puts in front of it.</summary>
+    private static List<string> CodeKey(CatalogDefinition catalog) => catalog.CodeSeries switch
+    {
+        CodeSeries.WithinOwner => ["owner", "code"],
+        CodeSeries.WithinParent => ["parent", "code"],
+        _ => ["code"],
+    };
+
+    /// <summary>The element of a catalog with the id, with every column the catalog stores.</summary>
+    public SqlStatement Get<T>(Guid id)
+        where T : CatalogElement
+    {
+        var catalog = _model.GetCatalog(typeof(T));
+        var sql = new SqlText();
+        sql.Append($"SELECT {QuoteColumns(catalog.Columns)}\nFROM {catalog.QuotedTableName}\nWHERE \"id\" = {sql.Param(id)}");
+        return sql.Build();
+    }
+
+    /// <summary>
+    /// The first element of a catalog with the code, in the order of the catalog. The series of
+    /// the catalog says what tells an element from another with the same code: an owner, or a
+    /// parent, where the elements of the root share one series.
+    /// </summary>
+    /// <param name="code">The code of the element.</param>
+    /// <param name="owner">
+    /// The owner of the element: the series WithinOwner needs it, and any owned catalog takes it
+    /// to narrow the search.
+    /// </param>
+    /// <param name="parent">
+    /// The parent of the element: the series WithinParent takes null for the root, and any
+    /// hierarchical catalog takes it to narrow the search.
+    /// </param>
+    /// <exception cref="InvalidOperationException">
+    /// The catalog has no code, the series needs a scope that is not given, or a scope is given
+    /// that the catalog does not store.
+    /// </exception>
+    public SqlStatement FindByCode<T>(string code, Guid? owner = null, Guid? parent = null)
+        where T : CatalogElement
+    {
+        var catalog = _model.GetCatalog(typeof(T));
+        if (!catalog.HasCode)
+        {
+            throw new InvalidOperationException(
+                $"The catalog '{catalog.Name}' has no code: give it CodeLength to find its elements by code.");
+        }
+
+        CheckScope(catalog, owner, parent);
+        if (catalog.CodeSeries == CodeSeries.WithinOwner && owner is null)
+        {
+            throw new InvalidOperationException(
+                $"The codes of the catalog '{catalog.Name}' are unique within an owner: give the owner of the element to find.");
+        }
+
+        var sql = new SqlText();
+        sql.Append($"SELECT {QuoteColumns(catalog.Columns)}\nFROM {catalog.QuotedTableName}\nWHERE \"code\" = {sql.Param(code)}");
+        if (owner is not null)
+        {
+            sql.Append($" AND \"owner\" = {sql.Param(owner)}");
+        }
+
+        if (catalog.IsHierarchical && (parent is not null || catalog.CodeSeries == CodeSeries.WithinParent))
+        {
+            sql.Append(parent is null ? " AND \"parent\" IS NULL" : $" AND \"parent\" = {sql.Param(parent)}");
+        }
+
+        sql.Append($"\nORDER BY {Order(catalog)}\nLIMIT 1");
+        return sql.Build();
+    }
+
+    /// <summary>
+    /// The first element of a catalog with the description, in the order of the catalog: a
+    /// description is not checked for uniqueness.
+    /// </summary>
+    /// <exception cref="InvalidOperationException">The catalog has no description.</exception>
+    public SqlStatement FindByDescription<T>(string description)
+        where T : CatalogElement
+    {
+        var catalog = _model.GetCatalog(typeof(T));
+        if (!catalog.HasDescription)
+        {
+            throw new InvalidOperationException(
+                $"The catalog '{catalog.Name}' has no description: give it DescriptionLength to find its elements by description.");
+        }
+
+        var sql = new SqlText();
+        sql.Append($"SELECT {QuoteColumns(catalog.Columns)}\nFROM {catalog.QuotedTableName}\nWHERE \"description\" = {sql.Param(description)}")
+            .Append($"\nORDER BY {Order(catalog)}\nLIMIT 1");
+        return sql.Build();
+    }
+
+    /// <summary>
+    /// The stored elements of a catalog that match a condition, in the order of the catalog;
+    /// only those that match it, when there is one. A marked element is among them.
+    /// </summary>
+    public SqlStatement Select<T>(Expression<Func<T, bool>>? condition = null)
+        where T : CatalogElement
+    {
+        var catalog = _model.GetCatalog(typeof(T));
+        var sql = new SqlText();
+        sql.Append($"SELECT {QuoteColumns(catalog.Columns)}\nFROM {catalog.QuotedTableName}");
+        if (condition is not null)
+        {
+            sql.Append("\nWHERE ");
+            FilterTranslator.Append(sql, catalog, condition);
+        }
+
+        sql.Append($"\nORDER BY {Order(catalog)}");
+        return sql.Build();
+    }
+
+    /// <summary>
+    /// The elements and groups directly under a parent, in the order of the catalog; without a
+    /// parent, those of the root.
+    /// </summary>
+    /// <exception cref="InvalidOperationException">The catalog is not hierarchical.</exception>
+    public SqlStatement SelectByParent<T>(Guid? parent = null)
+        where T : CatalogElement
+    {
+        var catalog = Hierarchical(typeof(T), nameof(SelectByParent));
+        var sql = new SqlText();
+        sql.Append($"SELECT {QuoteColumns(catalog.Columns)}\nFROM {catalog.QuotedTableName}\nWHERE ");
+        if (parent is null)
+        {
+            sql.Append("\"parent\" IS NULL");
+        }
+        else
+        {
+            sql.Append($"\"parent\" = {sql.Param(parent)}");
+        }
+
+        sql.Append($"\nORDER BY {Order(catalog)}");
+        return sql.Build();
+    }
+
+    /// <summary>The elements and groups of one owner, in the order of the catalog.</summary>
+    /// <exception cref="InvalidOperationException">The catalog has no owner.</exception>
+    public SqlStatement SelectByOwner<T>(Guid owner)
+        where T : CatalogElement
+    {
+        var catalog = Owned(typeof(T), nameof(SelectByOwner));
+        var sql = new SqlText();
+        sql.Append($"SELECT {QuoteColumns(catalog.Columns)}\nFROM {catalog.QuotedTableName}\nWHERE \"owner\" = {sql.Param(owner)}")
+            .Append($"\nORDER BY {Order(catalog)}");
+        return sql.Build();
+    }
+
+    /// <summary>
+    /// Every element and group under a parent, on every level, without the parent itself; in the
+    /// order of the catalog, in depth first, so that a parent comes before its children. Without
+    /// a parent, everything in the catalog, and the elements of the root come first.
+    /// </summary>
+    /// <exception cref="InvalidOperationException">The catalog is not hierarchical.</exception>
+    public SqlStatement SelectInHierarchy<T>(Guid? parent = null)
+        where T : CatalogElement
+    {
+        var catalog = Hierarchical(typeof(T), nameof(SelectInHierarchy));
+        var table = catalog.QuotedTableName;
+        var columns = QuoteColumns(catalog.Columns);
+        var qualified = string.Join(", ", catalog.Columns.Select(column => $"{Naming.Quote("element")}.{Naming.Quote(column)}"));
+        var path = Path(catalog);
+
+        var sql = new SqlText();
+        sql.Append($"WITH RECURSIVE \"tree\" AS (\n    SELECT {columns}, {path.Base} AS \"path\"\n    FROM {table}\n    WHERE ");
+        if (parent is null)
+        {
+            sql.Append("\"parent\" IS NULL");
+        }
+        else
+        {
+            sql.Append($"\"parent\" = {sql.Param(parent)}");
+        }
+
+        sql.Append($"\n    UNION ALL\n    SELECT {qualified}, \"tree\".\"path\" || {path.Step}\n    FROM {table} \"element\"\n")
+            .Append($"        JOIN \"tree\" ON \"element\".\"parent\" = \"tree\".\"id\"\n){Visited}")
+            .Append($"SELECT {columns}\nFROM \"tree\"\nWHERE NOT \"visited\"\nORDER BY \"path\"");
+        return sql.Build();
+    }
+
+    // The path orders the tree in depth first: a child follows its parent, and siblings follow the order of the catalog.
+    private static (string Base, string Step) Path(CatalogDefinition catalog)
+    {
+        var key = catalog.HasCode ? "\"code\"" : catalog.HasDescription ? "\"description\"" : null;
+        return key is null
+            ? ("ARRAY[\"id\"::text]", "ARRAY[\"element\".\"id\"::text]")
+            : ($"ARRAY[{key}, \"id\"::text]", $"ARRAY[\"element\".{key}, \"element\".\"id\"::text]");
+    }
+
+    /// <summary>
+    /// Inserts an element. Its parent and its owner are checked by the statement itself: nothing
+    /// is written, and no row is answered, when the parent is missing, is no group where only a
+    /// group can stand above, is the element itself or below it, or when the owner is missing.
+    /// An element is never inserted marked.
+    /// </summary>
+    internal SqlStatement Insert(CatalogDefinition catalog, CatalogElement element)
+    {
+        var sql = new SqlText();
+        var parameters = new Dictionary<string, string>(StringComparer.Ordinal);
+        foreach (var column in catalog.Columns)
+        {
+            if (column != "deletion_mark")
+            {
+                parameters.Add(column, sql.Param(Stored(catalog, element, column)));
+            }
+        }
+
+        var values = string.Join(", ", catalog.Columns.Select(column => column == "deletion_mark" ? "false" : parameters[column]));
+        var insert = $"INSERT INTO {catalog.QuotedTableName} ({QuoteColumns(catalog.Columns)})";
+        var checks = ReferenceChecks(catalog, element, parameters);
+        if (checks.Count == 0)
+        {
+            sql.Append($"{insert}\nVALUES\n    ({values})");
+            return sql.Build();
+        }
+
+        if (NeedsAncestors(catalog, element))
+        {
+            sql.Append(Above(catalog, parameters["parent"]));
+        }
+
+        sql.Append($"{insert}\nSELECT {values}\nWHERE {string.Join("\n  AND ", checks)}");
+        return sql.Build();
+    }
+
+    /// <summary>
+    /// Updates a stored element: its code, its description, its parent, its owner and its
+    /// requisites. Its kind and its deletion mark stay. No row is answered when it is not stored,
+    /// when its kind would change, or for the reasons an insert answers none.
+    /// </summary>
+    /// <exception cref="NotSupportedException">The catalog stores nothing an update could change.</exception>
+    internal SqlStatement Update(CatalogDefinition catalog, CatalogElement element)
+    {
+        var set = catalog.Columns.Where(column => column != "id" && column != "is_group" && column != "deletion_mark").ToList();
+        if (set.Count == 0)
+        {
+            throw new NotSupportedException(
+                $"The catalog '{catalog.Name}' stores no code, no description, no parent, no owner and no requisite: "
+                + "an element of it has nothing to update.");
+        }
+
+        var sql = new SqlText();
+        var parameters = new Dictionary<string, string>(StringComparer.Ordinal);
+        var assignments = new List<string>();
+        foreach (var column in set)
+        {
+            var parameter = sql.Param(Stored(catalog, element, column));
+            parameters.Add(column, parameter);
+            assignments.Add($"{Naming.Quote(column)} = {parameter}");
+        }
+
+        parameters.Add("id", sql.Param(element.Id));
+        var conditions = new List<string> { $"\"stored\".\"id\" = {parameters["id"]}" };
+        if (catalog.HasGroups)
+        {
+            // The kind of a stored element cannot change: a group stays a group, an element an element.
+            conditions.Add($"\"stored\".\"is_group\" = {sql.Param(element.IsGroup)}");
+        }
+
+        conditions.AddRange(ReferenceChecks(catalog, element, parameters));
+        if (NeedsAncestors(catalog, element))
+        {
+            sql.Append(Above(catalog, parameters["parent"]));
+        }
+
+        sql.Append($"UPDATE {catalog.QuotedTableName} AS \"stored\"\nSET {string.Join(", ", assignments)}\nWHERE {string.Join("\n  AND ", conditions)}");
+        return sql.Build();
+    }
+
+    /// <summary>The value a column of its table stores for an element.</summary>
+    private static object? Stored(CatalogDefinition catalog, CatalogElement element, string column) => column switch
+    {
+        "id" => element.Id,
+        "code" => element.Code,
+        "description" => element.Description,
+        "parent" => element.Parent,
+        "is_group" => element.IsGroup,
+        "owner" => element.Owner,
+        "deletion_mark" => element.DeletionMark,
+        _ => catalog.Requisites.First(field => field.ColumnName == column).Property.GetValue(element),
+    };
+
+    /// <summary>Whether a write has to look at the ancestors of the new parent of an element.</summary>
+    private static bool NeedsAncestors(CatalogDefinition catalog, CatalogElement element) =>
+        catalog.IsHierarchical && element.Parent is not null;
+
+    /// <summary>
+    /// The conditions of a write that check the parent and the owner of an element: they stand in
+    /// the statement itself, so nothing is written when one of them fails.
+    /// </summary>
+    private static List<string> ReferenceChecks(CatalogDefinition catalog, CatalogElement element, IReadOnlyDictionary<string, string> parameters)
+    {
+        var checks = new List<string>();
+        var table = catalog.QuotedTableName;
+        if (NeedsAncestors(catalog, element))
+        {
+            var parent = parameters["parent"];
+            checks.Add(catalog.HasGroups
+                ? $"EXISTS (SELECT 1 FROM {table} WHERE \"id\" = {parent} AND \"is_group\")"
+                : $"EXISTS (SELECT 1 FROM {table} WHERE \"id\" = {parent})");
+            checks.Add($"NOT EXISTS (SELECT 1 FROM \"above\" WHERE \"id\" = {parameters["id"]})");
+        }
+
+        if (catalog.IsOwned)
+        {
+            checks.Add($"EXISTS (SELECT 1 FROM {catalog.Owner!.QuotedTableName} WHERE \"id\" = {parameters["owner"]})");
+        }
+
+        return checks;
+    }
+
+    // The ancestors of a parent, the parent first: an element is neither its own parent nor below itself.
+    private static string Above(CatalogDefinition catalog, string parent) =>
+        $"WITH RECURSIVE \"above\" AS (\n    SELECT \"id\", \"parent\" FROM {catalog.QuotedTableName} WHERE \"id\" = {parent}\n"
+        + $"    UNION ALL\n    SELECT \"element\".\"id\", \"element\".\"parent\" FROM {catalog.QuotedTableName} \"element\"\n"
+        + $"        JOIN \"above\" ON \"element\".\"id\" = \"above\".\"parent\"\n){Visited}";
+
+    /// <summary>
+    /// Deletes an element with nothing under it: in a hierarchy, an element with elements or
+    /// groups under it answers no row, as in 1C:Enterprise. The elements of the catalogs it owns
+    /// go with an owner, by <see cref="DeleteOwned"/>.
+    /// </summary>
+    internal SqlStatement Delete(CatalogDefinition catalog, Guid id)
+    {
+        var sql = new SqlText();
+        var table = catalog.QuotedTableName;
+        var parameter = sql.Param(id);
+        sql.Append($"DELETE FROM {table} WHERE \"id\" = {parameter}");
+        if (catalog.IsHierarchical)
+        {
+            sql.Append($"\n    AND NOT EXISTS (SELECT 1 FROM {table} \"child\" WHERE \"child\".\"parent\" = {parameter})");
+        }
+
+        return sql.Build();
+    }
+
+    /// <summary>
+    /// Deletes the elements of every catalog the catalog owns, of those they own, and so on: an
+    /// owner takes them with it. One statement per catalog. The element has nothing under it
+    /// when these run, as the delete answered a row, so its id alone is the source.
+    /// </summary>
+    internal IReadOnlyList<SqlStatement> DeleteOwned(CatalogDefinition catalog, Guid id) =>
+        OwnedUnder(catalog).Select(owned =>
+        {
+            var sql = new SqlText();
+            sql.Append($"DELETE FROM {owned.QuotedTableName} WHERE {OwnedBy(owned, catalog, IdsOf(catalog, sql.Param(id), wholeTree: false))}");
+            return sql.Build();
+        }).ToList();
+
+    /// <summary>
+    /// Sets or clears the deletion mark of an element, of everything under it in a hierarchy, and
+    /// of the elements of the catalogs owned by the element and by everything under it, and of
+    /// those they own. The first statement answers no row when the element is not stored.
+    /// </summary>
+    internal IReadOnlyList<SqlStatement> SetDeletionMark(CatalogDefinition catalog, Guid id, bool mark)
+    {
+        var statements = new List<SqlStatement>
+        {
+            Mark(catalog, sql => $"SELECT \"id\" FROM {catalog.QuotedTableName} WHERE \"id\" = {sql.Param(id)}", mark),
+        };
+
+        // Everything under the element gets the mark, and so do the elements of the catalogs it owns.
+        statements.AddRange(OwnedUnder(catalog).Select(owned =>
+            Mark(owned, sql => $"SELECT \"id\" FROM {owned.QuotedTableName} WHERE {OwnedBy(owned, catalog, IdsOf(catalog, sql.Param(id), wholeTree: true))}", mark)));
+        return statements;
+    }
+
+    // Marks the elements of a select of ids and, in a hierarchy, everything under them.
+    private static SqlStatement Mark(CatalogDefinition catalog, Func<SqlText, string> ids, bool mark)
+    {
+        var sql = new SqlText();
+        var table = catalog.QuotedTableName;
+        var selected = ids(sql);
+        if (!catalog.IsHierarchical)
+        {
+            sql.Append($"UPDATE {table} SET \"deletion_mark\" = {sql.Param(mark)}\nWHERE \"id\" IN {Nested(selected, 1)}");
+            return sql.Build();
+        }
+
+        sql.Append($"WITH RECURSIVE \"tree\" AS (\n    {selected}\n    UNION ALL\n")
+            .Append($"    SELECT \"element\".\"id\" FROM {table} \"element\" JOIN \"tree\" ON \"element\".\"parent\" = \"tree\".\"id\"\n){Visited}")
+            .Append($"UPDATE {table} SET \"deletion_mark\" = {sql.Param(mark)}\nWHERE \"id\" IN (SELECT \"id\" FROM \"tree\" WHERE NOT \"visited\")");
+        return sql.Build();
+    }
+
+    /// <summary>
+    /// The catalogs a catalog owns, and those they own, and so on: the deepest first, as a
+    /// delete needs them, before the elements that own theirs are gone.
+    /// </summary>
+    private IEnumerable<CatalogDefinition> OwnedUnder(CatalogDefinition catalog) =>
+        _model.Catalogs.Where(candidate => candidate.Owner == catalog)
+            .SelectMany(owned => OwnedUnder(owned).Append(owned));
+
+    /// <summary>
+    /// The condition that an element of <paramref name="owned"/> is owned, from
+    /// <paramref name="root"/> down, by one of the elements of a source: the element a cascade
+    /// starts from, or it and everything under it.
+    /// </summary>
+    private static string OwnedBy(CatalogDefinition owned, CatalogDefinition root, (string Sql, bool One) source)
+    {
+        // The catalogs between the root and the owner of the catalog, the owner of the catalog first.
+        var owners = new List<CatalogDefinition>();
+        for (var above = owned.Owner!; above != root; above = above.Owner!)
+        {
+            owners.Add(above);
+        }
+
+        string? ids = null;
+        for (var index = owners.Count - 1; index >= 0; index--)
+        {
+            ids = $"SELECT \"id\" FROM {owners[index].QuotedTableName} WHERE {Owned(ids)}";
+        }
+
+        return Owned(ids);
+
+        // The elements owned by the ids of the level above: by the source when there is none.
+        string Owned(string? above) => above is null
+            ? source.One ? $"\"owner\" = {source.Sql}" : $"\"owner\" IN {Nested(source.Sql, 1)}"
+            : $"\"owner\" IN {Nested(above, 1)}";
+    }
+
+    /// <summary>
+    /// The ids of a catalog a cascade starts from: the element alone, which a delete needs, as
+    /// the element is gone by then; or the element and everything under it, which a mark needs.
+    /// </summary>
+    private static (string Sql, bool One) IdsOf(CatalogDefinition root, string id, bool wholeTree)
+    {
+        if (!wholeTree || !root.IsHierarchical)
+        {
+            return (id, true);
+        }
+
+        var table = root.QuotedTableName;
+        return (
+            $"WITH RECURSIVE \"owners\" AS (\n    SELECT \"id\" FROM {table} WHERE \"id\" = {id}\n"
+            + $"    UNION ALL\n    SELECT \"element\".\"id\" FROM {table} \"element\" JOIN \"owners\" ON \"element\".\"parent\" = \"owners\".\"id\"\n){Visited}"
+            + $"SELECT \"id\" FROM \"owners\" WHERE NOT \"visited\"",
+            false);
+    }
+
+    // A select as the only item in parentheses, each of its lines indented by the level it sits at.
+    private static string Nested(string select, int level)
+    {
+        var indent = new string(' ', level * 4);
+        return $"(\n{indent}{select.Replace("\n", "\n" + indent)}\n{new string(' ', (level - 1) * 4)})";
+    }
+
+    /// <summary>
+    /// What made an insert or an update of an element answer no row: whether the element is
+    /// stored and of what kind, and whether its parent and its owner exist and can stand above it.
+    /// </summary>
+    internal SqlStatement Refusals(CatalogDefinition catalog, CatalogElement element)
+    {
+        var sql = new SqlText();
+        var table = catalog.QuotedTableName;
+        var id = sql.Param(element.Id);
+        var columns = new List<string> { $"EXISTS (SELECT 1 FROM {table} WHERE \"id\" = {id}) AS \"stored\"" };
+        if (catalog.HasGroups)
+        {
+            columns.Add($"COALESCE((SELECT \"is_group\" FROM {table} WHERE \"id\" = {id}), false) AS \"stored_is_group\"");
+        }
+
+        if (NeedsAncestors(catalog, element))
+        {
+            var parent = sql.Param(element.Parent);
+            columns.Add($"EXISTS (SELECT 1 FROM {table} WHERE \"id\" = {parent}) AS \"parent_exists\"");
+            if (catalog.HasGroups)
+            {
+                columns.Add($"COALESCE((SELECT \"is_group\" FROM {table} WHERE \"id\" = {parent}), false) AS \"parent_is_group\"");
+            }
+
+            columns.Add($"EXISTS ({Above(catalog, parent).TrimEnd()} SELECT 1 FROM \"above\" WHERE \"id\" = {id}) AS \"cycle\"");
+        }
+
+        if (catalog.IsOwned)
+        {
+            columns.Add($"EXISTS (SELECT 1 FROM {catalog.Owner!.QuotedTableName} WHERE \"id\" = {sql.Param(element.Owner)}) AS \"owner_exists\"");
+        }
+
+        sql.Append("SELECT ").Append(string.Join(", ", columns));
+        return sql.Build();
+    }
+
+    /// <summary>What made a delete answer no row: whether the element is stored, and whether it has children.</summary>
+    internal SqlStatement DeleteRefusals(CatalogDefinition catalog, Guid id)
+    {
+        var sql = new SqlText();
+        var table = catalog.QuotedTableName;
+        var parameter = sql.Param(id);
+        var columns = new List<string> { $"EXISTS (SELECT 1 FROM {table} WHERE \"id\" = {parameter}) AS \"stored\"" };
+        if (catalog.IsHierarchical)
+        {
+            columns.Add($"EXISTS (SELECT 1 FROM {table} \"child\" WHERE \"child\".\"parent\" = {parameter}) AS \"has_children\"");
+        }
+
+        sql.Append("SELECT ").Append(string.Join(", ", columns));
+        return sql.Build();
+    }
+
+    /// <summary>
+    /// Whether a scope given to a search is one the catalog stores: an owner for an owned
+    /// catalog, a parent for a hierarchical one.
+    /// </summary>
+    private static void CheckScope(CatalogDefinition catalog, Guid? owner, Guid? parent)
+    {
+        if (owner is not null && !catalog.IsOwned)
+        {
+            throw new InvalidOperationException($"The catalog '{catalog.Name}' has no owner: its elements cannot be found by one.");
+        }
+
+        if (parent is not null && !catalog.IsHierarchical)
+        {
+            throw new InvalidOperationException($"The catalog '{catalog.Name}' is not hierarchical: its elements have no parent.");
+        }
+    }
+
+    private CatalogDefinition Hierarchical(Type elementType, string operation)
+    {
+        var catalog = _model.GetCatalog(elementType);
+        if (!catalog.IsHierarchical)
+        {
+            throw new InvalidOperationException(
+                $"'{elementType.FullName}' is not hierarchical, so it has no parents: {operation} needs a hierarchical catalog.");
+        }
+
+        return catalog;
+    }
+
+    private CatalogDefinition Owned(Type elementType, string operation)
+    {
+        var catalog = _model.GetCatalog(elementType);
+        if (!catalog.IsOwned)
+        {
+            throw new InvalidOperationException($"'{elementType.FullName}' has no owner: {operation} needs an owned catalog.");
+        }
+
+        return catalog;
+    }
+
+    // The order of the rows of a catalog: by code, else by description, else by id; the id ends a tie.
+    private static string Order(CatalogDefinition catalog) =>
+        catalog.HasCode ? "\"code\", \"id\"" : catalog.HasDescription ? "\"description\", \"id\"" : "\"id\"";
+}

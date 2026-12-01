@@ -1,21 +1,39 @@
 using System.Collections;
 using System.Linq.Expressions;
+using Infobase.Catalogs;
 using Infobase.Registers;
 
 namespace Infobase;
 
 /// <summary>
-/// Translates a condition over the fields of a record into SQL: comparisons, AND, OR, NOT,
-/// arithmetic, comparisons with null, <c>Contains</c> of a list or an array, <c>Contains</c>,
-/// <c>StartsWith</c> and <c>EndsWith</c> of a string and <c>Equals</c>. Values become parameters.
-/// A condition over the columns a statement answers is translated the same way, and a grouping
-/// of a virtual table becomes the dimensions it names.
+/// Translates a condition over the fields of a record, or of an element, into SQL: comparisons,
+/// AND, OR, NOT, arithmetic, comparisons with null, <c>Contains</c> of a list or an array,
+/// <c>Contains</c>, <c>StartsWith</c> and <c>EndsWith</c> of a string and <c>Equals</c>. Values
+/// become parameters. A condition over the columns a statement answers is translated the same
+/// way, and a grouping of a virtual table becomes the dimensions it names.
 /// </summary>
 internal static class FilterTranslator
 {
-    /// <summary>Appends the condition in parentheses to the SQL.</summary>
+    private const string RecordExample = "x => x.Warehouse == id";
+
+    private const string ElementExample = "x => x.Description == name";
+
+    /// <summary>Appends the condition over the fields of a record to the SQL, in parentheses.</summary>
     public static void Append(SqlText sql, RegisterDefinition register, LambdaExpression filter) =>
-        new Visitor(sql, filter.Parameters[0], propertyName => Naming.Quote(StoredColumn(register, propertyName))).Visit(filter.Body);
+        Append(sql, propertyName => Naming.Quote(StoredColumn(register, propertyName)), "a register", "record", RecordExample, filter);
+
+    /// <summary>Appends the condition over the fields of an element to the SQL, in parentheses.</summary>
+    internal static void Append(SqlText sql, CatalogDefinition catalog, LambdaExpression filter) =>
+        Append(sql, propertyName => Naming.Quote(StoredColumn(catalog, propertyName)), "a catalog", "element", ElementExample, filter);
+
+    private static void Append(
+        SqlText sql,
+        Func<string, string> column,
+        string of,
+        string noun,
+        string example,
+        LambdaExpression filter) =>
+        new Visitor(sql, filter.Parameters[0], column, of, noun, example).Visit(filter.Body);
 
     /// <summary>
     /// Appends a condition over the columns a statement answers, in parentheses. A property of a
@@ -36,7 +54,8 @@ internal static class FilterTranslator
         IReadOnlyList<(string Column, string Expression)> columns,
         string of,
         LambdaExpression condition) =>
-        new Visitor(sql, condition.Parameters[0], propertyName => OutputColumn(register, row, columns, of, propertyName)).Visit(condition.Body);
+        new Visitor(sql, condition.Parameters[0], propertyName => OutputColumn(register, row, columns, of, propertyName),
+            "a register", "record", RecordExample).Visit(condition.Body);
 
     /// <summary>
     /// Whether a condition speaks of the dimensions of the record alone. Such a condition selects
@@ -103,6 +122,22 @@ internal static class FilterTranslator
                     $"'{propertyName}' is not a stored field of the register '{register.Name}' and cannot be used in its condition."),
         };
 
+    /// <summary>The column that stores a property of an element: a standard one, or a requisite.</summary>
+    private static string StoredColumn(CatalogDefinition catalog, string propertyName) =>
+        propertyName switch
+        {
+            nameof(CatalogElement.Id) => "id",
+            nameof(CatalogElement.Code) when catalog.HasCode => "code",
+            nameof(CatalogElement.Description) when catalog.HasDescription => "description",
+            nameof(CatalogElement.Parent) when catalog.IsHierarchical => "parent",
+            nameof(CatalogElement.IsGroup) when catalog.HasGroups => "is_group",
+            nameof(CatalogElement.Owner) when catalog.IsOwned => "owner",
+            nameof(CatalogElement.DeletionMark) => "deletion_mark",
+            _ => catalog.Requisites.FirstOrDefault(field => field.PropertyName == propertyName)?.ColumnName
+                ?? throw new NotSupportedException(
+                    $"'{propertyName}' is not a stored field of the catalog '{catalog.Name}' and cannot be used in its condition."),
+        };
+
     /// <summary>
     /// The expression of a column of a statement as a property names it. A record class speaks of
     /// the columns of its register, whatever its properties are called; a row class, of the column
@@ -136,13 +171,26 @@ internal static class FilterTranslator
             ? conversion.Operand
             : expression;
 
-    private sealed class Visitor(SqlText sql, ParameterExpression parameter, Func<string, string> column) : ExpressionVisitor
+    // What a condition speaks of stands in its messages: a record of a register, or an element of a catalog.
+    private sealed class Visitor(
+        SqlText sql,
+        ParameterExpression parameter,
+        Func<string, string> column,
+        string of,
+        string noun,
+        string example) : ExpressionVisitor
     {
         private SqlText Sql { get; } = sql;
 
         private ParameterExpression Parameter { get; } = parameter;
 
         private Func<string, string> Column { get; } = column;
+
+        private string Of { get; } = of;
+
+        private string Noun { get; } = noun;
+
+        private string Example { get; } = example;
 
         protected override Expression VisitBinary(BinaryExpression node)
         {
@@ -173,7 +221,7 @@ internal static class FilterTranslator
                 case ExpressionType.Divide:
                     return Write(node, node.Left, " / ", node.Right);
                 default:
-                    throw new NotSupportedException($"The operator {node.NodeType} is not supported in a condition of a register: {node}.");
+                    throw new NotSupportedException($"The operator {node.NodeType} is not supported in a condition of {Of}: {node}.");
             }
         }
 
@@ -201,7 +249,7 @@ internal static class FilterTranslator
 
                     return base.VisitUnary(node);
                 default:
-                    throw new NotSupportedException($"The operator {node.NodeType} is not supported in a condition of a register: {node}.");
+                    throw new NotSupportedException($"The operator {node.NodeType} is not supported in a condition of {Of}: {node}.");
             }
         }
 
@@ -213,7 +261,7 @@ internal static class FilterTranslator
             }
             else if (ReferencesParameter(node))
             {
-                throw new NotSupportedException($"Only the fields of the record itself can be used in a condition of a register: {node}.");
+                throw new NotSupportedException($"Only the fields of the {Noun} itself can be used in a condition of {Of}: {node}.");
             }
             else
             {
@@ -238,7 +286,7 @@ internal static class FilterTranslator
                 var item = node.Object is null ? node.Arguments[1] : node.Arguments[0];
                 if (!ReferencesParameter(item))
                 {
-                    throw new NotSupportedException($"Contains needs a field of the record as its item: {node}.");
+                    throw new NotSupportedException($"Contains needs a field of the {Noun} as its item: {node}.");
                 }
 
                 // An empty list matches nothing, as NULL in IN never does.
@@ -265,20 +313,20 @@ internal static class FilterTranslator
                 return Compare(node, left, " = ", right);
             }
 
-            throw new NotSupportedException($"The method '{node.Method.Name}' is not supported in a condition of a register: {node}.");
+            throw new NotSupportedException($"The method '{node.Method.Name}' is not supported in a condition of {Of}: {node}.");
         }
 
         protected override Expression VisitParameter(ParameterExpression node) =>
-            throw new NotSupportedException($"The record itself is not a condition: compare its fields, like x => x.Warehouse == id.");
+            throw new NotSupportedException($"The {Noun} itself is not a condition: compare its fields, like {Example}.");
 
         protected override Expression VisitConditional(ConditionalExpression node) =>
-            throw new NotSupportedException($"A conditional operator is not supported in a condition of a register: {node}.");
+            throw new NotSupportedException($"A conditional operator is not supported in a condition of {Of}: {node}.");
 
         protected override Expression VisitNew(NewExpression node) =>
-            throw new NotSupportedException($"An object constructor is not supported in a condition of a register: {node}.");
+            throw new NotSupportedException($"An object constructor is not supported in a condition of {Of}: {node}.");
 
         protected override Expression VisitNewArray(NewArrayExpression node) =>
-            throw new NotSupportedException($"An array constructor is not supported in a condition of a register: {node}.");
+            throw new NotSupportedException($"An array constructor is not supported in a condition of {Of}: {node}.");
 
         private Expression Write(Expression node, Expression left, string op, Expression right)
         {

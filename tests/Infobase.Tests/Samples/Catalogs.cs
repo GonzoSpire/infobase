@@ -1,0 +1,63 @@
+using Infobase.Catalogs;
+
+namespace Infobase.Tests.Samples;
+
+/// <summary>Goods in groups and elements, with a code of 11 characters.</summary>
+[Catalog("nomenclature", Hierarchy = CatalogHierarchy.GroupsAndElements, CodeLength = 11)]
+public sealed class Nomenclature : CatalogElement
+{
+    [Requisite]
+    public string? Article { get; set; }
+
+    [Requisite]
+    public Guid DefaultUnit { get; set; }
+
+    [Requisite]
+    public bool Service { get; set; }
+}
+
+/// <summary>Units of goods: owned by the nomenclature, with a code of 5 characters unique within the owner.</summary>
+[Catalog("units", Owner = typeof(Nomenclature), CodeLength = 5, CodeSeries = CodeSeries.WithinOwner)]
+public sealed class Unit : CatalogElement
+{
+    [Requisite]
+    public decimal Factor { get; set; }
+}
+
+/// <summary>Packages of a unit: owned by the units, two levels under the nomenclature.</summary>
+[Catalog("packages", Owner = typeof(Unit))]
+public sealed class Package : CatalogElement
+{
+    [Requisite]
+    public int Pieces { get; set; }
+}
+
+/// <summary>Jobs in a hierarchy of elements: an element can be the parent of another, and a code is unique within the parent.</summary>
+[Catalog("jobs", Hierarchy = CatalogHierarchy.Elements, CodeLength = 8, CodeSeries = CodeSeries.WithinParent)]
+public sealed class Job : CatalogElement
+{
+    [Requisite]
+    public DateOnly? Due { get; set; }
+}
+
+/// <summary>Countries: a flat catalog with a description alone.</summary>
+[Catalog("countries")]
+public sealed class Country : CatalogElement
+{
+}
+
+/// <summary>Partners: a flat catalog with a code and a requisite stored under a name of its own.</summary>
+[Catalog("partners", CodeLength = 9)]
+public sealed class Partner : CatalogElement
+{
+    [Requisite(ColumnName = "manager_id")]
+    public Guid Lead { get; set; }
+}
+
+/// <summary>Contracts of partners: owned by the partners and in groups and elements, with a code unique within the owner.</summary>
+[Catalog("contracts", Owner = typeof(Partner), Hierarchy = CatalogHierarchy.GroupsAndElements, CodeLength = 7, CodeSeries = CodeSeries.WithinOwner)]
+public sealed class Contract : CatalogElement
+{
+    [Requisite]
+    public DateOnly Signed { get; set; }
+}

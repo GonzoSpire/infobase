@@ -1,13 +1,15 @@
+using Infobase.Catalogs;
 using Infobase.Registers;
 
 namespace Infobase.Metadata;
 
-/// <summary>The registers of a store: their record classes, tables and fields.</summary>
+/// <summary>The registers and the catalogs of a store: their classes, tables and fields.</summary>
 public sealed class InfobaseModel
 {
     private readonly Dictionary<Type, RegisterDefinition> _byRecordType;
+    private readonly Dictionary<Type, CatalogDefinition> _byElementType;
 
-    internal InfobaseModel(IReadOnlyCollection<RegisterDefinition> definitions)
+    internal InfobaseModel(IReadOnlyCollection<RegisterDefinition> definitions, IReadOnlyCollection<CatalogDefinition> catalogs)
     {
         var repeatedType = definitions.GroupBy(definition => definition.RecordType).FirstOrDefault(group => group.Count() > 1)?.Key;
         if (repeatedType is not null)
@@ -34,12 +36,67 @@ public sealed class InfobaseModel
             }
         }
 
+        // A catalog and a register may share a name: they live in two schemas. Two catalogs may not.
+        var repeatedElement = catalogs.GroupBy(catalog => catalog.ElementType).FirstOrDefault(group => group.Count() > 1)?.Key;
+        if (repeatedElement is not null)
+        {
+            throw new InvalidOperationException($"'{repeatedElement.FullName}' is registered more than once.");
+        }
+
+        var repeatedCatalog = catalogs.GroupBy(catalog => catalog.Name).FirstOrDefault(group => group.Count() > 1)?.Key;
+        if (repeatedCatalog is not null)
+        {
+            throw new InvalidOperationException($"The catalog name '{repeatedCatalog}' is used by more than one element class.");
+        }
+
         _byRecordType = definitions.ToDictionary(definition => definition.RecordType);
+        _byElementType = catalogs.ToDictionary(catalog => catalog.ElementType);
         Registers = [.. definitions];
+        Catalogs = [.. catalogs];
+
+        // The owner is a catalog of the model, which is known only here.
+        foreach (var catalog in catalogs)
+        {
+            if (catalog.OwnerType is not { } ownerType)
+            {
+                continue;
+            }
+
+            if (!_byElementType.TryGetValue(ownerType, out var owner))
+            {
+                throw new InvalidOperationException(
+                    $"The owner '{ownerType.FullName}' of the catalog '{catalog.Name}' is not a catalog of this store. "
+                    + "Add it with Catalog<T>() or CatalogFrom().");
+            }
+
+            catalog.Owner = owner;
+        }
+
+        foreach (var catalog in catalogs.Where(catalog => catalog.Owner is not null))
+        {
+            var owners = new HashSet<Type> { catalog.ElementType };
+            for (var above = catalog.Owner!; ; above = above.Owner!)
+            {
+                if (!owners.Add(above.ElementType))
+                {
+                    throw new InvalidOperationException(
+                        $"The catalog '{catalog.Name}' is owned by '{catalog.Owner!.Name}' in a circle: "
+                        + "a catalog is not owned by the catalog it owns.");
+                }
+
+                if (above.Owner is null)
+                {
+                    break;
+                }
+            }
+        }
     }
 
     /// <summary>Every register of the model.</summary>
     public IReadOnlyCollection<RegisterDefinition> Registers { get; }
+
+    /// <summary>Every catalog of the model.</summary>
+    public IReadOnlyCollection<CatalogDefinition> Catalogs { get; }
 
     /// <summary>The register of a record class.</summary>
     /// <exception cref="InvalidOperationException">The class is not a register of the model.</exception>
@@ -51,9 +108,33 @@ public sealed class InfobaseModel
     public RegisterDefinition Get<T>()
         where T : InformationRecord => Get(typeof(T));
 
+    /// <summary>The catalog of an element class.</summary>
+    /// <exception cref="InvalidOperationException">The class is not a catalog of the model.</exception>
+    public CatalogDefinition GetCatalog(Type elementType) =>
+        FindCatalog(elementType) ?? throw new InvalidOperationException(
+            $"'{elementType.FullName}' is not a catalog of this store. Add it with Catalog<T>() or CatalogFrom().");
+
+    /// <inheritdoc cref="GetCatalog(Type)" />
+    public CatalogDefinition GetCatalog<T>()
+        where T : CatalogElement => GetCatalog(typeof(T));
+
     /// <summary>The register of a record class, or null when the class is not a register of the model.</summary>
     internal RegisterDefinition? Find(Type recordType) =>
         _byRecordType.TryGetValue(recordType, out var definition) ? definition : null;
+
+    /// <summary>The catalog of an element class, or null when the class is not a catalog of the model.</summary>
+    internal CatalogDefinition? FindCatalog(Type elementType) =>
+        _byElementType.TryGetValue(elementType, out var definition) ? definition : null;
+
+    /// <summary>
+    /// The class of the model behind a type of rows: its register when it is a record class, its
+    /// catalog when it is an element class, or null for a class of the application.
+    /// </summary>
+    internal IMappedType? Mapped(Type type)
+    {
+        var register = Find(type);
+        return register is not null ? register : FindCatalog(type);
+    }
 
     /// <summary>The register of a record class, checked to be of the given kind.</summary>
     internal RegisterDefinition Get(Type recordType, RegisterKind kind)

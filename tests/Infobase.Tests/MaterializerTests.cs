@@ -118,4 +118,26 @@ public sealed class MaterializerTests
 
         Assert.Contains("has no property that matches a column of the query: currency_code, rate", error.Message);
     }
+
+    [Fact]
+    public async Task Into_an_element_a_column_goes_to_the_requisite_that_stores_it_however_its_property_is_called()
+    {
+        var table = new DataTable();
+        table.Columns.Add("id", typeof(Guid));
+        table.Columns.Add("manager_id", typeof(Guid));
+        table.Columns.Add("code", typeof(string));
+        var id = Guid.NewGuid();
+        var lead = Guid.NewGuid();
+        table.Rows.Add(id, lead, "A");
+        using var store = new InfobaseStore(options => options
+            .WithConnectionString("Host=localhost")
+            .Catalog<Partner>());
+
+        var rows = await Materializer.ReadAsync<Partner>(table.CreateDataReader(), store.Model.GetCatalog<Partner>(), Ct);
+
+        var element = Assert.Single(rows);
+        Assert.Equal(id, element.Id);
+        Assert.Equal(lead, element.Lead);
+        Assert.Equal("A", element.Code);
+    }
 }

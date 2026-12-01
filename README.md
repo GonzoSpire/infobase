@@ -6,19 +6,21 @@
 
 Infobase is the kernel of a business application on .NET and PostgreSQL, with the semantics of 1C:Enterprise. In 1C:Enterprise an infobase is the data of an application together with the description of its objects; this library is what holds both for a .NET application.
 
-Today it holds the registers: dimensions, resources, recorders, record sets and the virtual tables — slices, balances and turnovers — and the totals tables of the balance registers. Catalogs and documents are on the [roadmap](#roadmap), and nothing of them is in the code yet. The library builds the SQL itself on top of Npgsql; EF Core and Dapper are not needed.
+Today it holds the registers — dimensions, resources, recorders, record sets and the virtual tables: slices, balances and turnovers — and the catalogs, with their groups and the catalogs owned by another. Documents are on the [roadmap](#roadmap), and nothing of them is in the code. The library builds the SQL itself on top of Npgsql; EF Core and Dapper are not needed.
 
 This project is not affiliated with, sponsored by or endorsed by the company behind 1C:Enterprise. "1С" and "1С:Предприятие" are trademarks of their owner and are mentioned here only to describe the semantics.
 
 ## Status
 
-The first public version, 0.1.0. It holds the registers and nothing else yet: catalogs and documents are planned, and no code speaks of them. Everything the version has is implemented and covered by tests against a real PostgreSQL 18 with Npgsql 10 and 11. What is missing relative to the 1C:Enterprise platform is listed in [Differences from 1C](#differences-from-1c).
+The first public version, 0.1.0. It holds the registers and the catalogs; documents are planned, and no code speaks of them. Everything the version has is implemented and covered by tests against a real PostgreSQL 18 with Npgsql 10 and 11. What is missing relative to the 1C:Enterprise platform is listed in [Differences from 1C](#differences-from-1c).
 
 - Information registers: periodic and not, with independent write mode and subordinate to a recorder; the virtual tables SliceLast and SliceFirst.
 - Accumulation registers: balance and turnover; the virtual tables Balance, Turnovers and BalanceAndTurnovers.
 - Totals: a balance register keeps the balance of every combination per interval, a write corrects them by its difference, and `RecalculateTotalsAsync` builds them.
 - Record sets: replacing by key, replacing the records of a recorder, deleting by the filter of the set, transactions.
 - Conditions of the virtual tables are typed lambdas that become SQL with parameters: over the records before they are summed, and over the rows after it. A virtual table groups by all the dimensions, or by those a grouping names.
+- Catalogs: flat, hierarchical (groups and elements, or elements alone) and owned by another catalog; a code unique by its series; the deletion mark.
+- Elements: inserted, updated, deleted and marked, with the parent and the owner checked by the library; read by id, code, description, owner, parent, hierarchy and condition.
 - Schema: a creation script and `EnsureCreated`.
 
 ## Install
@@ -35,6 +37,7 @@ A register is a record class with attributes: dimensions form the key of a recor
 
 ```csharp
 using Infobase;
+using Infobase.Catalogs;
 using Infobase.Registers;
 
 // An information register: a price holds for a day, and anyone may write it.
@@ -56,6 +59,21 @@ public sealed class StockMovement : AccumulationRecord
     [Resource] public decimal Quantity { get; set; }
     [Resource] public decimal Amount { get; set; }
 }
+
+// A catalog in groups and elements: only a group can be a parent. The code is a string of at most 11 characters.
+[Catalog("nomenclature", Hierarchy = CatalogHierarchy.GroupsAndElements, CodeLength = 11)]
+public sealed class Nomenclature : CatalogElement
+{
+    [Requisite] public Guid DefaultUnit { get; set; }
+    [Requisite] public bool Service { get; set; }
+}
+
+// A catalog owned by another: every unit has a nomenclature as its owner, and codes are unique within the owner.
+[Catalog("units", Owner = typeof(Nomenclature), CodeLength = 5, CodeSeries = CodeSeries.WithinOwner)]
+public sealed class Unit : CatalogElement
+{
+    [Requisite] public decimal Factor { get; set; }
+}
 ```
 
 The store is one object for the whole application. A session is a connection through which records are written and read.
@@ -64,9 +82,11 @@ The store is one object for the whole application. A session is a connection thr
 await using var store = new InfobaseStore(options => options
     .WithConnectionString(connectionString)
     .Register<Price>()
-    .Register<StockMovement>());
+    .Register<StockMovement>()
+    .Catalog<Nomenclature>()
+    .Catalog<Unit>());
 
-await store.EnsureCreatedAsync();   // the schema reg and its tables, where they do not exist yet
+await store.EnsureCreatedAsync();   // the schemas reg and cat and their tables, where they do not exist yet
 await using var session = await store.OpenSessionAsync();
 ```
 
@@ -121,6 +141,28 @@ public sealed class StockTurnoverRow
 }
 ```
 
+Elements of a catalog are written one at a time. An element without an id gets one when it is inserted; an update writes a stored element. The library checks the parent and the owner, so nothing is written under a missing group or to a missing owner.
+
+```csharp
+var lenses = new Nomenclature { Code = "00000000001", Description = "Lenses", IsGroup = true };
+await session.InsertAsync(lenses);                                      // lenses.Id is set
+var lens = new Nomenclature { Code = "00000000002", Description = "Lens 50mm", Parent = lenses.Id };
+await session.InsertAsync(lens);
+await session.InsertAsync(new Unit { Code = "00001", Description = "pcs", Owner = lens.Id, Factor = 1m });
+
+// Read by code within its owner, as children of a group, as the whole tree, or by a condition.
+var pcs = await session.FindByCodeAsync<Unit>("00001", owner: lens.Id);
+var children = await session.SelectByParentAsync<Nomenclature>(lenses.Id);
+var tree = await session.SelectInHierarchyAsync<Nomenclature>(lenses.Id);
+var services = await session.SelectAsync<Nomenclature>(x => x.Service);
+
+// Mark, update and delete: the mark reaches everything under the group.
+await session.SetDeletionMarkAsync<Nomenclature>(lenses.Id);
+lens.Description = "Lens 50mm f/1.8";
+await session.UpdateAsync(lens);
+await session.DeleteAsync<Nomenclature>(lens.Id);
+```
+
 Only the SQL is needed, for Dapper or EF Core? It is public:
 
 ```csharp
@@ -141,7 +183,7 @@ await session.RecalculateTotalsAsync<StockMovement>();
 
 ## Documentation
 
-The [Wiki](https://github.com/GonzoSpire/infobase/wiki) is the reference of the registers: [how a record class is declared and checked](https://github.com/GonzoSpire/infobase/wiki/Registers), [record sets](https://github.com/GonzoSpire/infobase/wiki/Record-Sets), [every virtual table and the rows it answers](https://github.com/GonzoSpire/infobase/wiki/Virtual-Tables), [time and periodicity](https://github.com/GonzoSpire/infobase/wiki/Time-and-Periodicity), [conditions](https://github.com/GonzoSpire/infobase/wiki/Conditions), [totals](https://github.com/GonzoSpire/infobase/wiki/Totals) and [storage](https://github.com/GonzoSpire/infobase/wiki/Storage). This README stays the overview.
+The [Wiki](https://github.com/GonzoSpire/infobase/wiki) is the reference of the registers and the catalogs: [how a record class is declared and checked](https://github.com/GonzoSpire/infobase/wiki/Registers), [record sets](https://github.com/GonzoSpire/infobase/wiki/Record-Sets), [every virtual table and the rows it answers](https://github.com/GonzoSpire/infobase/wiki/Virtual-Tables), [time and periodicity](https://github.com/GonzoSpire/infobase/wiki/Time-and-Periodicity), [conditions](https://github.com/GonzoSpire/infobase/wiki/Conditions), [totals](https://github.com/GonzoSpire/infobase/wiki/Totals), [catalogs: hierarchy, owners, codes and elements](https://github.com/GonzoSpire/infobase/wiki/Catalogs) and [storage](https://github.com/GonzoSpire/infobase/wiki/Storage). This README stays the overview.
 
 ## Semantics
 
@@ -170,6 +212,21 @@ More rules:
 - Intervals and rounding are counted in the time zone of the store: the zone of the machine by default; `WithTimeZone` changes it.
 - In `BalanceAndTurnoversAsync`, a combination that had a balance before the period but no movements in it gets the first interval.
 
+## Catalogs
+
+A catalog is an element class marked with `[Catalog]`. Its standard attributes are `Id`, `Code`, `Description`, `Parent`, `IsGroup`, `Owner` and `DeletionMark`; which of them it stores follows from the attribute of the catalog.
+
+- `Hierarchy`: `None` (flat), `GroupsAndElements` (only a group can be a parent) or `Elements` (an element can be the parent of another; there are no groups).
+- `Owner`: the element class of the catalog that owns this one. Every element and group of an owned catalog has an owner.
+- `CodeLength` (0: no code) and `DescriptionLength` (150 by default). A catalog with a code refuses an empty code; a longer code or description is refused before the database is touched.
+- `CodeSeries`: where codes are unique. `WholeCatalog` by default, `WithinOwner`, `WithinParent` (the elements of the root share one series), or `None` to turn the check off.
+- `InsertAsync` gives an element without an id one; `UpdateAsync` writes a stored element and refuses one that is not stored. The kind of a stored element, a group or an element, cannot change.
+- The library checks the parent and the owner inside the statement: nothing is written under a missing parent, under an element where only a group can stand, under the element itself or below it, or with a missing owner. The tables have no foreign keys: the application's own SQL is not protected.
+- `SetDeletionMarkAsync` marks an element, everything under it in a hierarchy, and the elements of the catalogs owned by it and by everything under it, as in 1C. A marked element is read like any other.
+- `DeleteAsync` deletes an element only when nothing is under it, a group too; an owner takes the elements of its owned catalogs with it.
+- Readers answer in the order of the catalog: by code, else by description, else by id. `SelectInHierarchyAsync` answers in depth first, a parent before its children.
+- A standard attribute the catalog does not store is left out of a write, as `Period` of a register without periodicity.
+
 ## Totals
 
 `TotalsPeriodicity` of the attribute of a balance register, from `Day` to `Year`, gives it a totals table. For every combination of dimensions, `reg.stock_totals` holds the balance at the start of every interval. `BalanceAsync` reads it instead of summing the whole history: the totals of the interval of the moment and the movements since the start of the interval.
@@ -194,10 +251,14 @@ The schema `reg`, one table per register. The columns `period`, `recorder`, `lin
 
 Periodic registers with dimensions get an index `ix_<name>_dims` on the dimensions and the period. PostgreSQL gives an identifier 63 bytes, so keep the name of such a register to 55 characters: with a longer one the server cuts the name of the index. A register with totals gets its table `reg.<name>_totals` and an index `ix_<name>_period` on the period of its records, and refuses a name longer than 50 characters. `EnsureCreated` is safe to run again; for managed migrations take `store.Sql.CreateScript()`.
 
+The catalogs are in the schema `cat`, one table per catalog, named after it. The columns `id`, `deletion_mark` and the requisites are always there; `code` (`varchar(CodeLength)`), `description` (`varchar(DescriptionLength)`), `parent`, `is_group` and `owner` come when the catalog has them. The primary key is `id`. A hierarchical catalog gets `ix_<name>_parent`, an owned one `ix_<name>_owner`, and one with a code series the unique index `ux_<name>_code`. A catalog name has at most 53 characters, so that every index name fits in 63 bytes. The part of the script that creates the catalogs comes only when the model has one.
+
 ## Differences from 1C
 
 - Totals are opt-in, per register, and only a balance register keeps them: `TotalsPeriodicity` of the attribute. There are no splitters of the totals, and the recalculation is run by the application, never by the library on its own.
-- Only registers: there are no catalogs and no documents. A recorder is a `Guid`, and the application stores the document behind it itself. There is no accounting register and no calculation register either.
+- No documents: a recorder is a `Guid`, and the application stores the document behind it itself. There is no accounting register and no calculation register either.
+- A catalog has no predefined elements, no tabular sections and no autonumbering of codes: the application gives the codes. A code is a string of variable length; there is no numeric code and no fixed length. A catalog has one owner, and elements are written one at a time.
+- The parent and the owner of an element are checked by the library alone: the tables have no foreign keys, and the application's own SQL can write what the library refuses. Nothing checks the references to an element from a register or from another element: a dimension is a `Guid`, and a deleted element leaves them as they are. In 1C:Enterprise the deletion of marked objects checks where an object is used.
 - A condition is a lambda over the fields of the record, and a `having` a lambda over the columns of a virtual table. There is no query language and no joins.
 - A virtual table groups by all the dimensions, or by those a `grouping` names; 1C:Enterprise needs a query over the virtual table for a part of them.
 - `BalanceAndTurnoversAsync` is not split by recorder: only as a whole or by intervals.
@@ -224,6 +285,7 @@ The `NpgsqlVersion` property picks the Npgsql version for the tests, for example
 src/Infobase/                     the library: what every kind of object shares, and one folder per area
 src/Infobase/Metadata/            the model of the store
 src/Infobase/Registers/           the registers
+src/Infobase/Catalogs/            the catalogs
 tests/Infobase.Tests/             unit tests: the model, the SQL, the translation of conditions, the rounding of periods
 tests/Infobase.IntegrationTests/  against a real PostgreSQL
 ```
@@ -237,5 +299,6 @@ The [Wiki](#documentation) is a repository of its own, `infobase.wiki`.
 ## Roadmap
 
 1. An extension for `Microsoft.Extensions.DependencyInjection`.
-2. Catalogs and documents: a recorder refers to a stored document, and a document is written together with the records it puts in the registers, in one transaction.
-3. Queries over the virtual tables, joined with catalogs and grouped as the application asks.
+2. Documents: a recorder refers to a stored document, and a document is written together with the records it puts in the registers, in one transaction.
+3. The rest of the catalogs: predefined elements, tabular sections, the autonumbering of codes and the writing of many elements at once.
+4. Queries over the virtual tables, joined with catalogs and grouped as the application asks.

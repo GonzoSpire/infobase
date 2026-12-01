@@ -1,0 +1,734 @@
+using Infobase.Catalogs;
+using Infobase.Tests.Samples;
+
+namespace Infobase.Tests;
+
+public sealed class CatalogSqlBuilderTests
+{
+    private static readonly Guid Id = Guid.Parse("11111111-1111-1111-1111-111111111111");
+
+    private static readonly Guid Parent = Guid.Parse("22222222-2222-2222-2222-222222222222");
+
+    private static readonly Guid Owner = Guid.Parse("33333333-3333-3333-3333-333333333333");
+
+    private const string NomenclatureColumns = "\"id\", \"code\", \"description\", \"parent\", \"is_group\", \"deletion_mark\", \"article\", \"default_unit\", \"service\"";
+
+    private const string Above = """
+        WITH RECURSIVE "above" AS (
+            SELECT "id", "parent" FROM "cat"."nomenclature" WHERE "id" = @p3
+            UNION ALL
+            SELECT "element"."id", "element"."parent" FROM "cat"."nomenclature" "element"
+                JOIN "above" ON "element"."id" = "above"."parent"
+        ) CYCLE "id" SET "visited" TO true DEFAULT false USING "trail"
+        """;
+
+    private static InfobaseStore CreateStore() => new(options => options
+        .WithConnectionString("Host=localhost")
+        .Catalog<Nomenclature>()
+        .Catalog<Unit>()
+        .Catalog<Package>()
+        .Catalog<Job>()
+        .Catalog<Country>()
+        .Catalog<Partner>()
+        .Catalog<Contract>()
+        .Catalog<Bare>()
+        .Catalog<Label>());
+
+    private static Nomenclature Lens() => new()
+    {
+        Id = Id,
+        Code = "00000000001",
+        Description = "Lens",
+        Parent = Parent,
+        Article = "A-1",
+        DefaultUnit = Owner,
+        Service = true,
+    };
+
+    [Fact]
+    public void An_element_is_read_by_its_id()
+    {
+        using var store = CreateStore();
+
+        var statement = store.Sql.Get<Nomenclature>(Id);
+
+        Assert.Equal($"""
+            SELECT {NomenclatureColumns}
+            FROM "cat"."nomenclature"
+            WHERE "id" = @p0
+            """, statement.Text);
+        Assert.Equal(new object?[] { Id }, statement.Parameters.Select(parameter => parameter.Value).ToArray());
+    }
+
+    [Fact]
+    public void A_code_is_found_within_its_owner()
+    {
+        using var store = CreateStore();
+
+        var statement = store.Sql.FindByCode<Unit>("00001", Owner);
+
+        Assert.Equal("""
+            SELECT "id", "code", "description", "owner", "deletion_mark", "factor"
+            FROM "cat"."units"
+            WHERE "code" = @p0 AND "owner" = @p1
+            ORDER BY "code", "id"
+            LIMIT 1
+            """, statement.Text);
+        Assert.Equal(new object?[] { "00001", Owner }, statement.Parameters.Select(parameter => parameter.Value).ToArray());
+    }
+
+    [Fact]
+    public void A_code_of_the_series_within_a_parent_is_found_within_the_parent_and_null_is_the_root()
+    {
+        using var store = CreateStore();
+
+        Assert.Contains("WHERE \"code\" = @p0 AND \"parent\" = @p1", store.Sql.FindByCode<Job>("A", parent: Parent).Text);
+        Assert.Contains("WHERE \"code\" = @p0 AND \"parent\" IS NULL", store.Sql.FindByCode<Job>("A").Text);
+    }
+
+    [Fact]
+    public void A_code_of_the_series_of_the_whole_catalog_is_found_by_the_code_alone()
+    {
+        using var store = CreateStore();
+
+        Assert.Contains("WHERE \"code\" = @p0\n", store.Sql.FindByCode<Nomenclature>("00000000001").Text);
+        Assert.Contains("WHERE \"code\" = @p0 AND \"parent\" = @p1", store.Sql.FindByCode<Nomenclature>("00000000001", parent: Parent).Text);
+    }
+
+    [Fact]
+    public void A_description_is_found_by_it_alone()
+    {
+        using var store = CreateStore();
+
+        Assert.Equal("""
+            SELECT "id", "description", "deletion_mark"
+            FROM "cat"."countries"
+            WHERE "description" = @p0
+            ORDER BY "description", "id"
+            LIMIT 1
+            """, store.Sql.FindByDescription<Country>("Belarus").Text);
+    }
+
+    [Fact]
+    public void A_search_needs_a_catalog_with_a_code_or_a_description()
+    {
+        using var store = CreateStore();
+
+        Assert.Contains("has no code",
+            Assert.Throws<InvalidOperationException>(() => store.Sql.FindByCode<Country>("A")).Message);
+        Assert.Contains("has no description",
+            Assert.Throws<InvalidOperationException>(() => store.Sql.FindByDescription<Bare>("Lens")).Message);
+    }
+
+    [Fact]
+    public void The_series_within_an_owner_needs_the_owner_to_find_a_code()
+    {
+        using var store = CreateStore();
+
+        Assert.Contains("unique within an owner",
+            Assert.Throws<InvalidOperationException>(() => store.Sql.FindByCode<Unit>("00001")).Message);
+    }
+
+    [Fact]
+    public void A_scope_the_catalog_does_not_store_is_rejected()
+    {
+        using var store = CreateStore();
+
+        Assert.Contains("has no owner",
+            Assert.Throws<InvalidOperationException>(() => store.Sql.FindByCode<Nomenclature>("00000000001", Owner)).Message);
+        Assert.Contains("is not hierarchical",
+            Assert.Throws<InvalidOperationException>(() => store.Sql.FindByCode<Unit>("00001", parent: Parent)).Message);
+    }
+
+    [Fact]
+    public void The_elements_of_a_catalog_are_selected_with_a_condition_and_in_its_order()
+    {
+        using var store = CreateStore();
+
+        var statement = store.Sql.Select<Partner>(x => x.Code == "A" && x.Lead == Owner);
+
+        Assert.Equal("""
+            SELECT "id", "code", "description", "deletion_mark", "manager_id"
+            FROM "cat"."partners"
+            WHERE (("code" = @p0) AND ("manager_id" = @p1))
+            ORDER BY "code", "id"
+            """, statement.Text);
+        Assert.Equal(new object?[] { "A", Owner }, statement.Parameters.Select(parameter => parameter.Value).ToArray());
+    }
+
+    [Fact]
+    public void Without_a_condition_every_element_is_selected_and_a_catalog_without_a_code_is_ordered_by_its_description()
+    {
+        using var store = CreateStore();
+
+        Assert.Equal("""
+            SELECT "id", "description", "deletion_mark"
+            FROM "cat"."countries"
+            ORDER BY "description", "id"
+            """, store.Sql.Select<Country>().Text);
+    }
+
+    [Fact]
+    public void The_children_of_a_parent_are_selected_directly_and_null_is_the_root()
+    {
+        using var store = CreateStore();
+
+        Assert.Equal($"""
+            SELECT {NomenclatureColumns}
+            FROM "cat"."nomenclature"
+            WHERE "parent" = @p0
+            ORDER BY "code", "id"
+            """, store.Sql.SelectByParent<Nomenclature>(Parent).Text);
+        Assert.Contains("WHERE \"parent\" IS NULL", store.Sql.SelectByParent<Nomenclature>().Text);
+    }
+
+    [Fact]
+    public void The_elements_of_an_owner_are_selected_by_it()
+    {
+        using var store = CreateStore();
+
+        var statement = store.Sql.SelectByOwner<Package>(Owner);
+
+        Assert.Equal("""
+            SELECT "id", "description", "owner", "deletion_mark", "pieces"
+            FROM "cat"."packages"
+            WHERE "owner" = @p0
+            ORDER BY "description", "id"
+            """, statement.Text);
+    }
+
+    [Fact]
+    public void A_flat_catalog_has_no_parents_and_an_unowned_one_has_no_owner()
+    {
+        using var store = CreateStore();
+
+        Assert.Contains("is not hierarchical",
+            Assert.Throws<InvalidOperationException>(() => store.Sql.SelectByParent<Country>()).Message);
+        Assert.Contains("is not hierarchical",
+            Assert.Throws<InvalidOperationException>(() => store.Sql.SelectInHierarchy<Unit>(Parent)).Message);
+        Assert.Contains("has no owner",
+            Assert.Throws<InvalidOperationException>(() => store.Sql.SelectByOwner<Country>(Owner)).Message);
+    }
+
+    [Fact]
+    public void The_hierarchy_under_a_parent_is_read_in_depth_first_order()
+    {
+        using var store = CreateStore();
+
+        var statement = store.Sql.SelectInHierarchy<Nomenclature>(Parent);
+
+        Assert.Equal($"""
+            WITH RECURSIVE "tree" AS (
+                SELECT {NomenclatureColumns}, ARRAY["code", "id"::text] AS "path"
+                FROM "cat"."nomenclature"
+                WHERE "parent" = @p0
+                UNION ALL
+                SELECT "element"."id", "element"."code", "element"."description", "element"."parent", "element"."is_group", "element"."deletion_mark", "element"."article", "element"."default_unit", "element"."service", "tree"."path" || ARRAY["element"."code", "element"."id"::text]
+                FROM "cat"."nomenclature" "element"
+                    JOIN "tree" ON "element"."parent" = "tree"."id"
+            ) CYCLE "id" SET "visited" TO true DEFAULT false USING "trail"
+            SELECT {NomenclatureColumns}
+            FROM "tree"
+            WHERE NOT "visited"
+            ORDER BY "path"
+            """, statement.Text);
+    }
+
+    [Fact]
+    public void The_whole_hierarchy_is_read_from_the_root_and_a_catalog_without_a_code_is_ordered_by_its_description()
+    {
+        using var store = CreateStore();
+
+        var statement = store.Sql.SelectInHierarchy<Job>();
+
+        Assert.Contains("WHERE \"parent\" IS NULL", statement.Text);
+        Assert.Contains("ARRAY[\"code\", \"id\"::text] AS \"path\"", statement.Text);
+        Assert.Empty(statement.Parameters);
+    }
+
+    [Fact]
+    public void An_element_at_the_root_is_inserted_by_a_plain_insert()
+    {
+        using var store = CreateStore();
+        var element = new Country { Id = Id, Description = "Belarus", DeletionMark = true };
+
+        var statement = store.Sql.Insert(store.Model.GetCatalog<Country>(), element);
+
+        Assert.Equal("""
+            INSERT INTO "cat"."countries" ("id", "description", "deletion_mark")
+            VALUES
+                (@p0, @p1, false)
+            """, statement.Text);
+        // The mark is set by SetDeletionMarkAsync alone: an element is never inserted marked.
+        Assert.Equal(new object?[] { Id, "Belarus" }, statement.Parameters.Select(parameter => parameter.Value).ToArray());
+    }
+
+    [Fact]
+    public void An_insert_under_a_parent_checks_the_parent_and_the_ancestors()
+    {
+        using var store = CreateStore();
+
+        var statement = store.Sql.Insert(store.Model.GetCatalog<Nomenclature>(), Lens());
+
+        Assert.Equal($"""
+            {Above}
+            INSERT INTO "cat"."nomenclature" ({NomenclatureColumns})
+            SELECT @p0, @p1, @p2, @p3, @p4, false, @p5, @p6, @p7
+            WHERE EXISTS (SELECT 1 FROM "cat"."nomenclature" WHERE "id" = @p3 AND "is_group")
+              AND NOT EXISTS (SELECT 1 FROM "above" WHERE "id" = @p0)
+            """, statement.Text);
+        Assert.Equal(
+            new object?[] { Id, "00000000001", "Lens", Parent, false, "A-1", Owner, true },
+            statement.Parameters.Select(parameter => parameter.Value).ToArray());
+    }
+
+    [Fact]
+    public void An_insert_into_a_hierarchy_of_elements_checks_the_parent_without_the_kind()
+    {
+        using var store = CreateStore();
+        var element = new Job { Id = Id, Code = "A", Parent = Parent };
+
+        Assert.Equal("""
+            WITH RECURSIVE "above" AS (
+                SELECT "id", "parent" FROM "cat"."jobs" WHERE "id" = @p3
+                UNION ALL
+                SELECT "element"."id", "element"."parent" FROM "cat"."jobs" "element"
+                    JOIN "above" ON "element"."id" = "above"."parent"
+            ) CYCLE "id" SET "visited" TO true DEFAULT false USING "trail"
+            INSERT INTO "cat"."jobs" ("id", "code", "description", "parent", "deletion_mark", "due")
+            SELECT @p0, @p1, @p2, @p3, false, @p4
+            WHERE EXISTS (SELECT 1 FROM "cat"."jobs" WHERE "id" = @p3)
+              AND NOT EXISTS (SELECT 1 FROM "above" WHERE "id" = @p0)
+            """, store.Sql.Insert(store.Model.GetCatalog<Job>(), element).Text);
+    }
+
+    [Fact]
+    public void An_insert_into_an_owned_catalog_checks_the_owner()
+    {
+        using var store = CreateStore();
+        var element = new Unit { Id = Id, Code = "00001", Description = "pcs", Owner = Owner, Factor = 1m };
+
+        var statement = store.Sql.Insert(store.Model.GetCatalog<Unit>(), element);
+
+        Assert.Equal("""
+            INSERT INTO "cat"."units" ("id", "code", "description", "owner", "deletion_mark", "factor")
+            SELECT @p0, @p1, @p2, @p3, false, @p4
+            WHERE EXISTS (SELECT 1 FROM "cat"."nomenclature" WHERE "id" = @p3)
+            """, statement.Text);
+    }
+
+    [Fact]
+    public void An_update_leaves_the_kind_and_the_mark_alone_and_checks_what_an_insert_checks()
+    {
+        using var store = CreateStore();
+        var element = Lens();
+        element.IsGroup = true;
+
+        var statement = store.Sql.Update(store.Model.GetCatalog<Nomenclature>(), element);
+
+        Assert.Equal($"""
+            {Above.Replace("@p3", "@p2")}
+            UPDATE "cat"."nomenclature" AS "stored"
+            SET "code" = @p0, "description" = @p1, "parent" = @p2, "article" = @p3, "default_unit" = @p4, "service" = @p5
+            WHERE "stored"."id" = @p6
+              AND "stored"."is_group" = @p7
+              AND EXISTS (SELECT 1 FROM "cat"."nomenclature" WHERE "id" = @p2 AND "is_group")
+              AND NOT EXISTS (SELECT 1 FROM "above" WHERE "id" = @p6)
+            """, statement.Text);
+        Assert.Equal(
+            new object?[] { "00000000001", "Lens", Parent, "A-1", Owner, true, Id, true },
+            statement.Parameters.Select(parameter => parameter.Value).ToArray());
+    }
+
+    [Fact]
+    public void An_update_of_an_owned_element_checks_the_owner_and_one_of_a_flat_catalog_sets_the_description_alone()
+    {
+        using var store = CreateStore();
+
+        Assert.Equal("""
+            UPDATE "cat"."units" AS "stored"
+            SET "code" = @p0, "description" = @p1, "owner" = @p2, "factor" = @p3
+            WHERE "stored"."id" = @p4
+              AND EXISTS (SELECT 1 FROM "cat"."nomenclature" WHERE "id" = @p2)
+            """, store.Sql.Update(store.Model.GetCatalog<Unit>(), new Unit { Id = Id, Code = "1", Owner = Owner }).Text);
+        Assert.Equal("""
+            UPDATE "cat"."countries" AS "stored"
+            SET "description" = @p0
+            WHERE "stored"."id" = @p1
+            """, store.Sql.Update(store.Model.GetCatalog<Country>(), new Country { Id = Id }).Text);
+    }
+
+    [Fact]
+    public void A_catalog_with_nothing_to_change_cannot_be_updated()
+    {
+        using var store = new InfobaseStore(options => options
+            .WithConnectionString("Host=localhost")
+            .Catalog<Bare>());
+
+        Assert.Contains("has nothing to update",
+            Assert.Throws<NotSupportedException>(() => store.Sql.Update(store.Model.GetCatalog<Bare>(), new Bare { Id = Id })).Message);
+    }
+
+    [Fact]
+    public void A_group_with_children_is_not_deleted_and_a_flat_catalog_deletes_by_the_id_alone()
+    {
+        using var store = CreateStore();
+
+        Assert.Equal("""
+            DELETE FROM "cat"."nomenclature" WHERE "id" = @p0
+                AND NOT EXISTS (SELECT 1 FROM "cat"."nomenclature" "child" WHERE "child"."parent" = @p0)
+            """, store.Sql.Delete(store.Model.GetCatalog<Nomenclature>(), Id).Text);
+        Assert.Equal("DELETE FROM \"cat\".\"countries\" WHERE \"id\" = @p0", store.Sql.Delete(store.Model.GetCatalog<Country>(), Id).Text);
+    }
+
+    [Fact]
+    public void A_deleted_owner_takes_the_elements_of_every_catalog_under_it_three_levels_down()
+    {
+        using var store = CreateStore();
+
+        var statements = store.Sql.DeleteOwned(store.Model.GetCatalog<Nomenclature>(), Id);
+
+        Assert.Equal(
+        [
+            """
+            DELETE FROM "cat"."labels" WHERE "owner" IN (
+                SELECT "id" FROM "cat"."packages" WHERE "owner" IN (
+                    SELECT "id" FROM "cat"."units" WHERE "owner" = @p0
+                )
+            )
+            """,
+            """
+            DELETE FROM "cat"."packages" WHERE "owner" IN (
+                SELECT "id" FROM "cat"."units" WHERE "owner" = @p0
+            )
+            """,
+            """
+            DELETE FROM "cat"."units" WHERE "owner" = @p0
+            """,
+        ], statements.Select(statement => statement.Text).ToArray());
+    }
+
+    [Fact]
+    public void A_deleted_partner_takes_its_contracts_a_catalog_that_is_owned_and_hierarchical()
+    {
+        using var store = CreateStore();
+
+        Assert.Equal(
+            """
+            DELETE FROM "cat"."contracts" WHERE "owner" = @p0
+            """,
+            Assert.Single(store.Sql.DeleteOwned(store.Model.GetCatalog<Partner>(), Id)).Text);
+    }
+
+    [Fact]
+    public void A_mark_reaches_what_is_under_an_element_in_a_hierarchy()
+    {
+        using var store = CreateStore();
+
+        Assert.Equal("""
+            WITH RECURSIVE "tree" AS (
+                SELECT "id" FROM "cat"."nomenclature" WHERE "id" = @p0
+                UNION ALL
+                SELECT "element"."id" FROM "cat"."nomenclature" "element" JOIN "tree" ON "element"."parent" = "tree"."id"
+            ) CYCLE "id" SET "visited" TO true DEFAULT false USING "trail"
+            UPDATE "cat"."nomenclature" SET "deletion_mark" = @p1
+            WHERE "id" IN (SELECT "id" FROM "tree" WHERE NOT "visited")
+            """, store.Sql.SetDeletionMark(store.Model.GetCatalog<Nomenclature>(), Id, mark: true)[0].Text);
+    }
+
+    [Fact]
+    public void A_mark_reaches_the_elements_of_the_owned_catalogs_three_levels_down()
+    {
+        using var store = CreateStore();
+
+        var statements = store.Sql.SetDeletionMark(store.Model.GetCatalog<Nomenclature>(), Id, mark: false);
+
+        Assert.Equal(
+        [
+            """
+            UPDATE "cat"."labels" SET "deletion_mark" = @p1
+            WHERE "id" IN (
+                SELECT "id" FROM "cat"."labels" WHERE "owner" IN (
+                    SELECT "id" FROM "cat"."packages" WHERE "owner" IN (
+                        SELECT "id" FROM "cat"."units" WHERE "owner" IN (
+                            WITH RECURSIVE "owners" AS (
+                                SELECT "id" FROM "cat"."nomenclature" WHERE "id" = @p0
+                                UNION ALL
+                                SELECT "element"."id" FROM "cat"."nomenclature" "element" JOIN "owners" ON "element"."parent" = "owners"."id"
+                            ) CYCLE "id" SET "visited" TO true DEFAULT false USING "trail"
+                            SELECT "id" FROM "owners" WHERE NOT "visited"
+                        )
+                    )
+                )
+            )
+            """,
+            """
+            UPDATE "cat"."packages" SET "deletion_mark" = @p1
+            WHERE "id" IN (
+                SELECT "id" FROM "cat"."packages" WHERE "owner" IN (
+                    SELECT "id" FROM "cat"."units" WHERE "owner" IN (
+                        WITH RECURSIVE "owners" AS (
+                            SELECT "id" FROM "cat"."nomenclature" WHERE "id" = @p0
+                            UNION ALL
+                            SELECT "element"."id" FROM "cat"."nomenclature" "element" JOIN "owners" ON "element"."parent" = "owners"."id"
+                        ) CYCLE "id" SET "visited" TO true DEFAULT false USING "trail"
+                        SELECT "id" FROM "owners" WHERE NOT "visited"
+                    )
+                )
+            )
+            """,
+            """
+            UPDATE "cat"."units" SET "deletion_mark" = @p1
+            WHERE "id" IN (
+                SELECT "id" FROM "cat"."units" WHERE "owner" IN (
+                    WITH RECURSIVE "owners" AS (
+                        SELECT "id" FROM "cat"."nomenclature" WHERE "id" = @p0
+                        UNION ALL
+                        SELECT "element"."id" FROM "cat"."nomenclature" "element" JOIN "owners" ON "element"."parent" = "owners"."id"
+                    ) CYCLE "id" SET "visited" TO true DEFAULT false USING "trail"
+                    SELECT "id" FROM "owners" WHERE NOT "visited"
+                )
+            )
+            """,
+        ], statements.Skip(1).Select(statement => statement.Text).ToArray());
+    }
+
+    [Fact]
+    public void The_mark_of_an_owned_element_starts_from_the_element_alone_as_the_catalog_is_flat()
+    {
+        using var store = CreateStore();
+
+        var statements = store.Sql.SetDeletionMark(store.Model.GetCatalog<Unit>(), Id, mark: true);
+
+        Assert.Equal(
+        [
+            """
+            UPDATE "cat"."units" SET "deletion_mark" = @p1
+            WHERE "id" IN (
+                SELECT "id" FROM "cat"."units" WHERE "id" = @p0
+            )
+            """,
+            """
+            UPDATE "cat"."labels" SET "deletion_mark" = @p1
+            WHERE "id" IN (
+                SELECT "id" FROM "cat"."labels" WHERE "owner" IN (
+                    SELECT "id" FROM "cat"."packages" WHERE "owner" = @p0
+                )
+            )
+            """,
+            """
+            UPDATE "cat"."packages" SET "deletion_mark" = @p1
+            WHERE "id" IN (
+                SELECT "id" FROM "cat"."packages" WHERE "owner" = @p0
+            )
+            """,
+        ], statements.Select(statement => statement.Text).ToArray());
+    }
+
+    [Fact]
+    public void The_reasons_of_a_refused_write_and_of_a_refused_delete_are_read_back()
+    {
+        using var store = CreateStore();
+        var element = new Unit { Id = Id, Owner = Owner };
+
+        Assert.Equal("""
+            SELECT EXISTS (SELECT 1 FROM "cat"."units" WHERE "id" = @p0) AS "stored", EXISTS (SELECT 1 FROM "cat"."nomenclature" WHERE "id" = @p1) AS "owner_exists"
+            """, store.Sql.Refusals(store.Model.GetCatalog<Unit>(), element).Text);
+        Assert.Equal(
+            "SELECT EXISTS (SELECT 1 FROM \"cat\".\"nomenclature\" WHERE \"id\" = @p0) AS \"stored\", "
+            + "EXISTS (SELECT 1 FROM \"cat\".\"nomenclature\" \"child\" WHERE \"child\".\"parent\" = @p0) AS \"has_children\"",
+            store.Sql.DeleteRefusals(store.Model.GetCatalog<Nomenclature>(), Id).Text);
+    }
+
+    [Fact]
+    public void The_refusals_of_a_write_under_a_parent_name_the_parent_its_kind_and_the_ancestors()
+    {
+        using var store = CreateStore();
+
+        var statement = store.Sql.Refusals(store.Model.GetCatalog<Nomenclature>(), Lens());
+
+        Assert.Contains("AS \"stored\", COALESCE((SELECT \"is_group\" FROM \"cat\".\"nomenclature\" WHERE \"id\" = @p0), false) AS \"stored_is_group\"", statement.Text);
+        Assert.Contains("EXISTS (SELECT 1 FROM \"cat\".\"nomenclature\" WHERE \"id\" = @p1) AS \"parent_exists\"", statement.Text);
+        Assert.Contains("AS \"parent_is_group\"", statement.Text);
+        Assert.Contains("EXISTS (WITH RECURSIVE \"above\" AS (", statement.Text);
+        Assert.Contains("SELECT 1 FROM \"above\" WHERE \"id\" = @p0) AS \"cycle\"", statement.Text);
+    }
+
+    [Fact]
+    public void An_insert_into_a_catalog_that_is_hierarchical_and_owned_checks_the_parent_and_the_owner_together()
+    {
+        using var store = CreateStore();
+        var element = new Contract { Id = Id, Code = "C-00001", Description = "Supply", Parent = Parent, Owner = Owner, Signed = new DateOnly(2026, 1, 2) };
+
+        var statement = store.Sql.Insert(store.Model.GetCatalog<Contract>(), element);
+
+        Assert.Equal("""
+            WITH RECURSIVE "above" AS (
+                SELECT "id", "parent" FROM "cat"."contracts" WHERE "id" = @p3
+                UNION ALL
+                SELECT "element"."id", "element"."parent" FROM "cat"."contracts" "element"
+                    JOIN "above" ON "element"."id" = "above"."parent"
+            ) CYCLE "id" SET "visited" TO true DEFAULT false USING "trail"
+            INSERT INTO "cat"."contracts" ("id", "code", "description", "parent", "is_group", "owner", "deletion_mark", "signed")
+            SELECT @p0, @p1, @p2, @p3, @p4, @p5, false, @p6
+            WHERE EXISTS (SELECT 1 FROM "cat"."contracts" WHERE "id" = @p3 AND "is_group")
+              AND NOT EXISTS (SELECT 1 FROM "above" WHERE "id" = @p0)
+              AND EXISTS (SELECT 1 FROM "cat"."partners" WHERE "id" = @p5)
+            """, statement.Text);
+        Assert.Equal(
+            new object?[] { Id, "C-00001", "Supply", Parent, false, Owner, new DateOnly(2026, 1, 2) },
+            statement.Parameters.Select(parameter => parameter.Value).ToArray());
+    }
+
+    [Fact]
+    public void An_update_of_an_element_with_a_parent_and_an_owner_checks_both()
+    {
+        using var store = CreateStore();
+        var element = new Contract { Id = Id, Code = "C-00001", Parent = Parent, Owner = Owner };
+
+        var statement = store.Sql.Update(store.Model.GetCatalog<Contract>(), element);
+
+        Assert.Equal("""
+            WITH RECURSIVE "above" AS (
+                SELECT "id", "parent" FROM "cat"."contracts" WHERE "id" = @p2
+                UNION ALL
+                SELECT "element"."id", "element"."parent" FROM "cat"."contracts" "element"
+                    JOIN "above" ON "element"."id" = "above"."parent"
+            ) CYCLE "id" SET "visited" TO true DEFAULT false USING "trail"
+            UPDATE "cat"."contracts" AS "stored"
+            SET "code" = @p0, "description" = @p1, "parent" = @p2, "owner" = @p3, "signed" = @p4
+            WHERE "stored"."id" = @p5
+              AND "stored"."is_group" = @p6
+              AND EXISTS (SELECT 1 FROM "cat"."contracts" WHERE "id" = @p2 AND "is_group")
+              AND NOT EXISTS (SELECT 1 FROM "above" WHERE "id" = @p5)
+              AND EXISTS (SELECT 1 FROM "cat"."partners" WHERE "id" = @p3)
+            """, statement.Text);
+    }
+
+    [Fact]
+    public void The_refusals_of_a_write_into_a_catalog_that_is_hierarchical_and_owned_name_every_check()
+    {
+        using var store = CreateStore();
+        var element = new Contract { Id = Id, Parent = Parent, Owner = Owner };
+
+        var statement = store.Sql.Refusals(store.Model.GetCatalog<Contract>(), element);
+
+        Assert.StartsWith(
+            "SELECT EXISTS (SELECT 1 FROM \"cat\".\"contracts\" WHERE \"id\" = @p0) AS \"stored\", "
+            + "COALESCE((SELECT \"is_group\" FROM \"cat\".\"contracts\" WHERE \"id\" = @p0), false) AS \"stored_is_group\", "
+            + "EXISTS (SELECT 1 FROM \"cat\".\"contracts\" WHERE \"id\" = @p1) AS \"parent_exists\", "
+            + "COALESCE((SELECT \"is_group\" FROM \"cat\".\"contracts\" WHERE \"id\" = @p1), false) AS \"parent_is_group\", "
+            + "EXISTS (WITH RECURSIVE \"above\" AS (",
+            statement.Text);
+        Assert.EndsWith(
+            "SELECT 1 FROM \"above\" WHERE \"id\" = @p0) AS \"cycle\", "
+            + "EXISTS (SELECT 1 FROM \"cat\".\"partners\" WHERE \"id\" = @p2) AS \"owner_exists\"",
+            statement.Text);
+    }
+
+    [Fact]
+    public void A_mark_reaches_a_catalog_that_is_owned_and_hierarchical_with_what_is_under_its_elements()
+    {
+        using var store = CreateStore();
+
+        var statements = store.Sql.SetDeletionMark(store.Model.GetCatalog<Partner>(), Id, mark: true);
+
+        Assert.Equal(
+        [
+            """
+            UPDATE "cat"."partners" SET "deletion_mark" = @p1
+            WHERE "id" IN (
+                SELECT "id" FROM "cat"."partners" WHERE "id" = @p0
+            )
+            """,
+            """
+            WITH RECURSIVE "tree" AS (
+                SELECT "id" FROM "cat"."contracts" WHERE "owner" = @p0
+                UNION ALL
+                SELECT "element"."id" FROM "cat"."contracts" "element" JOIN "tree" ON "element"."parent" = "tree"."id"
+            ) CYCLE "id" SET "visited" TO true DEFAULT false USING "trail"
+            UPDATE "cat"."contracts" SET "deletion_mark" = @p1
+            WHERE "id" IN (SELECT "id" FROM "tree" WHERE NOT "visited")
+            """,
+        ], statements.Select(statement => statement.Text).ToArray());
+    }
+
+    [Fact]
+    public void A_group_at_the_root_of_a_hierarchical_catalog_is_inserted_by_a_plain_insert()
+    {
+        using var store = CreateStore();
+        var element = new Nomenclature { Id = Id, Code = "00000000001", Description = "Lenses", IsGroup = true };
+
+        var statement = store.Sql.Insert(store.Model.GetCatalog<Nomenclature>(), element);
+
+        Assert.Equal($"""
+            INSERT INTO "cat"."nomenclature" ({NomenclatureColumns})
+            VALUES
+                (@p0, @p1, @p2, @p3, @p4, false, @p5, @p6, @p7)
+            """, statement.Text);
+        // A NULL goes to PostgreSQL as DBNull: the parent of a group at the root, and a requisite left empty.
+        Assert.Equal(
+            new object?[] { Id, "00000000001", "Lenses", DBNull.Value, true, DBNull.Value, Guid.Empty, false },
+            statement.Parameters.Select(parameter => parameter.Value).ToArray());
+    }
+
+    [Fact]
+    public void An_update_in_a_hierarchy_of_elements_checks_the_parent_and_never_the_kind()
+    {
+        using var store = CreateStore();
+
+        Assert.Equal("""
+            WITH RECURSIVE "above" AS (
+                SELECT "id", "parent" FROM "cat"."jobs" WHERE "id" = @p2
+                UNION ALL
+                SELECT "element"."id", "element"."parent" FROM "cat"."jobs" "element"
+                    JOIN "above" ON "element"."id" = "above"."parent"
+            ) CYCLE "id" SET "visited" TO true DEFAULT false USING "trail"
+            UPDATE "cat"."jobs" AS "stored"
+            SET "code" = @p0, "description" = @p1, "parent" = @p2, "due" = @p3
+            WHERE "stored"."id" = @p4
+              AND EXISTS (SELECT 1 FROM "cat"."jobs" WHERE "id" = @p2)
+              AND NOT EXISTS (SELECT 1 FROM "above" WHERE "id" = @p4)
+            """, store.Sql.Update(store.Model.GetCatalog<Job>(), new Job { Id = Id, Code = "A", Parent = Parent }).Text);
+        Assert.Equal("""
+            UPDATE "cat"."jobs" AS "stored"
+            SET "code" = @p0, "description" = @p1, "parent" = @p2, "due" = @p3
+            WHERE "stored"."id" = @p4
+            """, store.Sql.Update(store.Model.GetCatalog<Job>(), new Job { Id = Id, Code = "A" }).Text);
+    }
+
+    [Fact]
+    public void A_catalog_with_the_series_none_gets_no_unique_index_and_is_still_searched_by_code()
+    {
+        using var store = new InfobaseStore(options => options
+            .WithConnectionString("Host=localhost")
+            .Catalog<Loose>());
+
+        Assert.Equal(CodeSeries.None, store.Model.GetCatalog<Loose>().CodeSeries);
+        Assert.Contains("\"code\" varchar(4)", store.Sql.CreateScript());
+        Assert.DoesNotContain("ux_loose_code", store.Sql.CreateScript());
+        Assert.Equal("""
+            SELECT "id", "code", "description", "deletion_mark"
+            FROM "cat"."loose"
+            WHERE "code" = @p0
+            ORDER BY "code", "id"
+            LIMIT 1
+            """, store.Sql.FindByCode<Loose>("A").Text);
+    }
+
+    [Catalog("bare", DescriptionLength = 0)]
+    private sealed class Bare : CatalogElement
+    {
+    }
+
+    // A third level under the packages: the nomenclature owns the units, the units the packages, and the packages the labels.
+    [Catalog("labels", Owner = typeof(Package))]
+    private sealed class Label : CatalogElement
+    {
+    }
+
+    [Catalog("loose", CodeLength = 4, CodeSeries = CodeSeries.None)]
+    private sealed class Loose : CatalogElement
+    {
+    }
+}
