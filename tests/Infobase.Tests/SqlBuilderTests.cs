@@ -26,7 +26,8 @@ public sealed class SqlBuilderTests
         .Register<StockMovement>()
         .Register<MonthlyStockMovement>()
         .Register<TillMovement>()
-        .Register<Sale>());
+        .Register<Sale>()
+        .Register<DealerStockMovement>());
 
     [Fact]
     public void A_moment_includes_the_records_with_the_period_equal_to_it()
@@ -187,11 +188,109 @@ public sealed class SqlBuilderTests
     }
 
     [Fact]
+    public void A_balance_groups_by_the_dimensions_of_its_grouping()
+    {
+        using var store = CreateStore();
+
+        var statement = store.Sql.Balance<StockMovement>(MidnightMarch15, grouping: x => x.Warehouse);
+
+        Assert.Equal("""
+            SELECT "warehouse", @p0 AS "period", "quantity", "amount"
+            FROM (
+                SELECT "warehouse", CAST(COALESCE(SUM(CASE WHEN "movement" = 1 THEN "quantity" ELSE -"quantity" END), 0) AS numeric) AS "quantity", CAST(COALESCE(SUM(CASE WHEN "movement" = 1 THEN "amount" ELSE -"amount" END), 0) AS numeric) AS "amount"
+                FROM "reg"."stock"
+                WHERE "period" < @p0
+                GROUP BY "warehouse"
+            ) "balance"
+            WHERE NOT ("quantity" = 0 AND "amount" = 0)
+            """, statement.Text);
+    }
+
+    [Fact]
+    public void A_grouping_without_a_dimension_gives_the_totals_of_the_whole_register()
+    {
+        using var store = CreateStore();
+
+        var statement = store.Sql.Balance<StockMovement>(MidnightMarch15, grouping: x => new { });
+
+        Assert.Equal("""
+            SELECT @p0 AS "period", "quantity", "amount"
+            FROM (
+                SELECT CAST(COALESCE(SUM(CASE WHEN "movement" = 1 THEN "quantity" ELSE -"quantity" END), 0) AS numeric) AS "quantity", CAST(COALESCE(SUM(CASE WHEN "movement" = 1 THEN "amount" ELSE -"amount" END), 0) AS numeric) AS "amount"
+                FROM "reg"."stock"
+                WHERE "period" < @p0
+            ) "balance"
+            WHERE NOT ("quantity" = 0 AND "amount" = 0)
+            """, statement.Text);
+    }
+
+    [Fact]
+    public void A_balance_with_totals_sums_the_totals_of_every_combination_into_its_grouping()
+    {
+        using var store = CreateStore();
+        var warehouse = Guid.NewGuid();
+
+        var statement = store.Sql.Balance<MonthlyStockMovement>(March1, x => x.Warehouse == warehouse, grouping: x => x.Warehouse);
+
+        Assert.DoesNotContain("nomenclature", statement.Text);
+        Assert.Contains("SELECT \"warehouse\", \"quantity\", \"amount\"\n        FROM \"reg\".\"monthly_stock_totals\"\n        WHERE \"period\" = @p1 AND (\"warehouse\" = @p3)", statement.Text);
+        Assert.Contains("GROUP BY \"warehouse\"\n", statement.Text);
+    }
+
+    [Fact]
+    public void A_condition_over_the_columns_of_a_balance_comes_after_the_rows_where_every_balance_is_zero()
+    {
+        using var store = CreateStore();
+
+        var positive = store.Sql.Balance<StockMovement>(MidnightMarch15, having: x => x.Quantity > 0m);
+        var later = store.Sql.Balance<StockMovement>(MidnightMarch15, having: x => x.Period >= NoonMarch15);
+
+        Assert.Contains("""
+            ) "balance"
+            WHERE NOT ("quantity" = 0 AND "amount" = 0) AND ("quantity" > @p1)
+            """, positive.Text);
+        Assert.Equal(new object?[] { MidnightMarch15, 0m }, positive.Parameters.Select(parameter => parameter.Value).ToArray());
+
+        // The period of a balance is the moment itself.
+        Assert.Contains("WHERE NOT (\"quantity\" = 0 AND \"amount\" = 0) AND (@p0 >= @p1)", later.Text);
+    }
+
+    [Fact]
+    public void A_condition_over_the_columns_names_the_columns_of_the_balance_alone()
+    {
+        using var store = CreateStore();
+
+        Assert.Equal(
+            "'Movement' is not a column of the balance of the register 'stock': its columns are 'warehouse', 'nomenclature', 'period', 'quantity', 'amount'.",
+            Assert.Throws<NotSupportedException>(() => store.Sql.Balance<StockMovement>(MidnightMarch15, having: x => x.Movement == MovementType.Income)).Message);
+    }
+
+    [Fact]
+    public void A_condition_over_the_columns_names_a_column_through_the_register_of_a_record_and_by_the_name_of_a_row()
+    {
+        using var store = CreateStore();
+
+        // A record class names the column of its field, whatever its property is called. The register keeps totals, so the condition comes after the start of their interval.
+        var balance = store.Sql.Balance<DealerStockMovement>(MidnightMarch15, grouping: x => x.Warehouse, having: x => x.Quantity > 0m);
+
+        Assert.Contains("SELECT \"dealer\", @p0 AS \"period\", \"qty\"\n", balance.Text);
+        Assert.Contains("WHERE NOT (\"qty\" = 0) AND (\"qty\" > @p2)", balance.Text);
+
+        // A row class names the column of its name, which is the column of the resource.
+        var turnovers = store.Sql.Turnovers<DealerStockMovement, DealerTurnoverRow>(January1, April1, having: row => row.QtyIncome > 0m);
+
+        Assert.Contains("WHERE NOT (\"qty_income\" = 0 AND \"qty_expense\" = 0) AND (\"qty_income\" > @p3)", turnovers.Text);
+        Assert.Equal(
+            "'QuantityIncome' is not a column of the turnovers of the register 'dealer_stock': its columns are 'dealer', 'goods', 'qty_income', 'qty_expense'.",
+            Assert.Throws<NotSupportedException>(() => store.Sql.Turnovers<DealerStockMovement, StockTurnoverRow>(January1, April1, having: row => row.QuantityIncome > 0m)).Message);
+    }
+
+    [Fact]
     public void Balances_and_turnovers_of_a_register_with_totals_open_with_the_totals()
     {
         using var store = CreateStore();
 
-        var statement = store.Sql.BalanceAndTurnovers<MonthlyStockMovement>(February1, April1, TurnoverPeriodicity.Month);
+        var statement = store.Sql.BalanceAndTurnovers<MonthlyStockMovement, StockFlowRow>(February1, April1, TurnoverPeriodicity.Month);
 
         Assert.Contains("""
             "opening" AS (
@@ -373,7 +472,7 @@ public sealed class SqlBuilderTests
     {
         using var store = CreateStore();
 
-        var statement = store.Sql.Turnovers<StockMovement>(January1, April1, TurnoverPeriodicity.Month, x => x.Warehouse == Guid.Empty);
+        var statement = store.Sql.Turnovers<StockMovement, StockTurnoverRow>(January1, April1, TurnoverPeriodicity.Month, x => x.Warehouse == Guid.Empty);
 
         Assert.Equal("""
             WITH "src" AS (
@@ -395,17 +494,94 @@ public sealed class SqlBuilderTests
     }
 
     [Fact]
+    public void Turnovers_group_by_the_dimensions_of_their_grouping_in_the_order_given()
+    {
+        using var store = CreateStore();
+
+        var statement = store.Sql.Turnovers<StockMovement, StockTurnoverRow>(January1, April1, grouping: x => new { x.Nomenclature, x.Warehouse });
+
+        Assert.Equal("""
+            WITH "src" AS (
+                SELECT "period" AT TIME ZONE @p0 AS "local", "warehouse", "nomenclature", "movement", "quantity", "amount"
+                FROM "reg"."stock"
+                WHERE "period" >= @p1 AND "period" < @p2
+            ),
+            "movements" AS (
+                SELECT "nomenclature", "warehouse", CAST(COALESCE(SUM(CASE WHEN "movement" = 1 THEN "quantity" ELSE 0 END), 0) AS numeric) AS "quantity_income", CAST(COALESCE(SUM(CASE WHEN "movement" = 2 THEN "quantity" ELSE 0 END), 0) AS numeric) AS "quantity_expense", CAST(COALESCE(SUM(CASE WHEN "movement" = 1 THEN "amount" ELSE 0 END), 0) AS numeric) AS "amount_income", CAST(COALESCE(SUM(CASE WHEN "movement" = 2 THEN "amount" ELSE 0 END), 0) AS numeric) AS "amount_expense"
+                FROM "src"
+                GROUP BY "nomenclature", "warehouse"
+            )
+            SELECT "nomenclature", "warehouse", "quantity_income", "quantity_expense", "amount_income", "amount_expense"
+            FROM "movements"
+            WHERE NOT ("quantity_income" = 0 AND "quantity_expense" = 0 AND "amount_income" = 0 AND "amount_expense" = 0)
+            """, statement.Text);
+    }
+
+    [Fact]
+    public void A_condition_over_the_columns_of_turnovers_comes_after_the_rows_where_everything_is_zero()
+    {
+        using var store = CreateStore();
+
+        var statement = store.Sql.Turnovers<StockMovement, StockTurnoverRow>(January1, April1, TurnoverPeriodicity.Month, having: row => row.QuantityIncome > 0m);
+
+        Assert.Contains("""
+            FROM "movements"
+            WHERE NOT ("quantity_income" = 0 AND "quantity_expense" = 0 AND "amount_income" = 0 AND "amount_expense" = 0) AND ("quantity_income" > @p3)
+            """, statement.Text);
+        Assert.Equal(new object?[] { January1, April1, 0m }, statement.Parameters.Skip(1).Select(parameter => parameter.Value).ToArray());
+    }
+
+    [Fact]
+    public void A_dimension_outside_the_grouping_is_no_column_of_a_condition_over_it()
+    {
+        using var store = CreateStore();
+
+        Assert.Equal(
+            "'Nomenclature' is not a column of the turnovers of the register 'stock': its columns are 'warehouse', 'quantity_income', 'quantity_expense', 'amount_income', 'amount_expense'.",
+            Assert.Throws<NotSupportedException>(() => store.Sql.Turnovers<StockMovement, StockTurnoverRow>(January1, April1, grouping: x => x.Warehouse, having: row => row.Nomenclature == Guid.Empty)).Message);
+    }
+
+    [Fact]
+    public void A_condition_over_the_period_of_turnovers_compares_the_start_of_the_interval_in_the_time_zone_of_the_store()
+    {
+        using var store = CreateStore();
+
+        var statement = store.Sql.Turnovers<StockMovement, StockTurnoverRow>(January1, April1, TurnoverPeriodicity.Month, having: row => row.Period >= February1);
+
+        // The interval is a wall clock time: it is read in the time zone of the store before it is compared.
+        Assert.Contains("WHERE NOT (\"quantity_income\" = 0 AND \"quantity_expense\" = 0 AND \"amount_income\" = 0 AND \"amount_expense\" = 0) AND ((\"bucket_local\" AT TIME ZONE @p0) >= @p3)", statement.Text);
+        Assert.Equal(February1, statement.Parameters[3].Value);
+    }
+
+    [Fact]
     public void Turnovers_of_a_turnover_register_sum_its_resources_per_recorder()
     {
         using var store = CreateStore();
 
-        var statement = store.Sql.Turnovers<Sale>(January1, April1, TurnoverPeriodicity.Record);
+        var statement = store.Sql.Turnovers<Sale, SaleTurnoverRow>(January1, April1, TurnoverPeriodicity.Record);
 
         Assert.Contains("\"period\" AT TIME ZONE @p0 AS \"local\", \"recorder\", \"warehouse\", \"quantity\"", statement.Text);
         Assert.Contains("CAST(COALESCE(SUM(\"quantity\"), 0) AS numeric) AS \"quantity_turnover\"", statement.Text);
         Assert.Contains("GROUP BY \"local\", \"recorder\", \"warehouse\"", statement.Text);
         Assert.Contains("SELECT \"bucket_local\" AT TIME ZONE @p0 AS \"period\", \"recorder\", \"warehouse\", \"quantity_turnover\"", statement.Text);
         Assert.DoesNotContain("\"movement\"", statement.Text);
+    }
+
+    [Fact]
+    public void Turnovers_split_by_recorder_group_by_the_dimensions_of_their_grouping()
+    {
+        using var store = CreateStore();
+        var receipt = Guid.NewGuid();
+
+        var grouped = store.Sql.Turnovers<StockMovement, StockByRecorderRow>(January1, April1, TurnoverPeriodicity.Record, grouping: x => x.Warehouse);
+        var ofReceipt = store.Sql.Turnovers<StockMovement, StockByRecorderRow>(
+            January1, April1, TurnoverPeriodicity.Record, grouping: x => x.Warehouse, having: row => row.Recorder == receipt);
+
+        Assert.Contains("GROUP BY \"local\", \"recorder\", \"warehouse\"\n", grouped.Text);
+        Assert.Contains("SELECT \"bucket_local\" AT TIME ZONE @p0 AS \"period\", \"recorder\", \"warehouse\", \"quantity_income\"", grouped.Text);
+
+        // The recorder is a column of the rows too.
+        Assert.Contains("WHERE NOT (\"quantity_income\" = 0 AND \"quantity_expense\" = 0 AND \"amount_income\" = 0 AND \"amount_expense\" = 0) AND (\"recorder\" = @p3)", ofReceipt.Text);
     }
 
     [Theory]
@@ -418,7 +594,7 @@ public sealed class SqlBuilderTests
     {
         using var store = CreateStore();
 
-        var statement = store.Sql.Turnovers<Sale>(January1, April1, periodicity);
+        var statement = store.Sql.Turnovers<Sale, SaleTurnoverRow>(January1, April1, periodicity);
 
         Assert.Contains($"{bucket} AS \"bucket_local\"", statement.Text);
         Assert.Contains($"GROUP BY {bucket}, \"warehouse\"", statement.Text);
@@ -429,7 +605,7 @@ public sealed class SqlBuilderTests
     {
         using var store = CreateStore();
 
-        Assert.Throws<ArgumentException>(() => store.Sql.Turnovers<Sale>(April1, January1));
+        Assert.Throws<ArgumentException>(() => store.Sql.Turnovers<Sale, SaleTurnoverRow>(April1, January1));
     }
 
     [Fact]
@@ -437,7 +613,7 @@ public sealed class SqlBuilderTests
     {
         using var store = CreateStore();
 
-        var statement = store.Sql.BalanceAndTurnovers<StockMovement>(January1, April1, TurnoverPeriodicity.Month);
+        var statement = store.Sql.BalanceAndTurnovers<StockMovement, StockFlowRow>(January1, April1, TurnoverPeriodicity.Month);
 
         // The movements and the opening balances become rows of one table, keyed by interval and dimensions.
         Assert.Contains("UNION ALL", statement.Text);
@@ -455,10 +631,47 @@ public sealed class SqlBuilderTests
     {
         using var store = CreateStore();
 
-        var statement = store.Sql.BalanceAndTurnovers<StockMovement>(January1, April1);
+        var statement = store.Sql.BalanceAndTurnovers<StockMovement, StockFlowRow>(January1, April1);
 
         Assert.DoesNotContain("bucket_local", statement.Text);
         Assert.Contains("COALESCE(MAX(\"quantity_opening\") OVER (PARTITION BY \"warehouse\", \"nomenclature\" ), 0) AS \"quantity_balance_begin\"", statement.Text);
+    }
+
+    [Fact]
+    public void Balances_and_turnovers_group_by_the_dimensions_of_their_grouping()
+    {
+        using var store = CreateStore();
+
+        var statement = store.Sql.BalanceAndTurnovers<StockMovement, StockFlowRow>(January1, April1, TurnoverPeriodicity.Month, grouping: x => x.Warehouse);
+
+        Assert.Contains("GROUP BY date_trunc('month', \"local\"), \"warehouse\"\n", statement.Text);
+        Assert.Contains("\"opening\" AS (\n    SELECT \"warehouse\", CAST(COALESCE(SUM(CASE WHEN \"movement\" = 1 THEN \"quantity\" ELSE -\"quantity\" END), 0) AS numeric) AS \"quantity_opening\"", statement.Text);
+        Assert.Contains("GROUP BY \"bucket_local\", \"warehouse\"\n", statement.Text);
+        Assert.Contains("OVER (PARTITION BY \"warehouse\" ORDER BY \"bucket_local\" ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING)", statement.Text);
+        Assert.Contains("SELECT \"bucket_local\" AT TIME ZONE @p0 AS \"period\", \"warehouse\", \"quantity_balance_begin\"", statement.Text);
+    }
+
+    [Fact]
+    public void Balances_and_turnovers_of_a_register_with_totals_open_by_the_dimensions_of_their_grouping()
+    {
+        using var store = CreateStore();
+
+        var statement = store.Sql.BalanceAndTurnovers<MonthlyStockMovement, StockFlowRow>(February1, April1, TurnoverPeriodicity.Month, grouping: x => x.Warehouse);
+
+        Assert.Contains("\"opening\" AS (\n    SELECT \"warehouse\", \"quantity\" AS \"quantity_opening\", \"amount\" AS \"amount_opening\"\n    FROM (", statement.Text);
+        Assert.Contains("FROM \"reg\".\"monthly_stock_totals\"\n            WHERE \"period\" = @p4", statement.Text);
+    }
+
+    [Fact]
+    public void A_condition_over_the_turnover_of_balances_and_turnovers_repeats_its_calculation()
+    {
+        using var store = CreateStore();
+
+        var statement = store.Sql.BalanceAndTurnovers<StockMovement, StockFlowRow>(January1, April1, TurnoverPeriodicity.Month,
+            having: row => row.QuantityTurnover < 0m || row.Period >= February1);
+
+        // The turnover and the period are calculated in the last SELECT alone: a condition over them repeats the calculation.
+        Assert.Contains("AND (((\"quantity_income\" - \"quantity_expense\") < @p4) OR ((\"bucket_local\" AT TIME ZONE @p0) >= @p5))", statement.Text);
     }
 
     [Fact]
@@ -466,7 +679,7 @@ public sealed class SqlBuilderTests
     {
         using var store = CreateStore();
 
-        Assert.Throws<NotSupportedException>(() => store.Sql.BalanceAndTurnovers<StockMovement>(January1, April1, TurnoverPeriodicity.Record));
+        Assert.Throws<NotSupportedException>(() => store.Sql.BalanceAndTurnovers<StockMovement, StockFlowRow>(January1, April1, TurnoverPeriodicity.Record));
     }
 
     [Fact]
@@ -475,7 +688,7 @@ public sealed class SqlBuilderTests
         using var store = CreateStore();
 
         Assert.Contains("has no balances",
-            Assert.Throws<InvalidOperationException>(() => store.Sql.BalanceAndTurnovers<Sale>(January1, April1)).Message);
+            Assert.Throws<InvalidOperationException>(() => store.Sql.BalanceAndTurnovers<Sale, SaleTurnoverRow>(January1, April1)).Message);
     }
 
     [Fact]
@@ -514,7 +727,7 @@ public sealed class SqlBuilderTests
     public void A_statement_gets_its_own_copy_of_the_parameters_for_every_command()
     {
         using var store = CreateStore();
-        var statement = store.Sql.Turnovers<Sale>(January1, April1);
+        var statement = store.Sql.Turnovers<Sale, SaleTurnoverRow>(January1, April1);
         using var connection = new NpgsqlConnection("Host=localhost");
 
         using var first = statement.ToCommand(connection);

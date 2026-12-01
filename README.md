@@ -18,7 +18,7 @@ The first public version, 0.1.0. It holds the registers and nothing else yet: ca
 - Accumulation registers: balance and turnover; the virtual tables Balance, Turnovers and BalanceAndTurnovers.
 - Totals: a balance register keeps the balance of every combination per interval, a write corrects them by its difference, and `RecalculateTotalsAsync` builds them.
 - Record sets: replacing by key, replacing the records of a recorder, deleting by the filter of the set, transactions.
-- Conditions of the virtual tables are typed lambdas that become SQL with parameters.
+- Conditions of the virtual tables are typed lambdas that become SQL with parameters: over the records before they are summed, and over the rows after it. A virtual table groups by all the dimensions, or by those a grouping names.
 - Schema: a creation script and `EnsureCreated`.
 
 ## Install
@@ -97,6 +97,15 @@ var prices = await session.SliceLastAsync<Price>(date, x => x.PriceType == retai
 // The turnovers by month. The row is your own class; its properties are filled from the columns by name.
 var turnovers = await session.TurnoversAsync<StockMovement, StockTurnoverRow>(
     begin, end, TurnoverPeriodicity.Month, x => x.Warehouse == warehouse);
+
+// The turnovers of a warehouse, every nomenclature together, where something came in.
+// A grouping names the dimensions to group by; a having is a condition over the row, after it is summed.
+// The same row class serves: Nomenclature has no column here and keeps its default value.
+var receipts = await session.TurnoversAsync<StockMovement, StockTurnoverRow>(
+    begin, end, TurnoverPeriodicity.Month,
+    condition: x => x.Warehouse == warehouse,
+    grouping: x => x.Warehouse,
+    having: row => row.QuantityIncome > 0m);
 ```
 
 ```csharp
@@ -155,6 +164,8 @@ More rules:
 
 - Combinations of dimensions where every balance (or every turnover) is zero are left out.
 - A condition applies to the records before they are aggregated, like the Condition parameter in 1C.
+- A virtual table groups by all the dimensions, or by those a `grouping` names: `grouping: x => x.Warehouse`, or `grouping: x => new { x.Warehouse, x.Kind }` for several, in the order given. Only a dimension can be named. With `grouping: x => new { }` the rows are the totals of what the condition selects.
+- A `having` applies to the rows after they are calculated, together with the rule about zero: `having: row => row.QuantityIncome > 0m` over the row class of `TurnoversAsync` and `BalanceAndTurnoversAsync`, `having: x => x.Quantity > 0m` over the record class of `BalanceAsync`. A property that is not a column of the table is refused when the statement is built.
 - The period of a record is rounded down to the periodicity of its register: day, week from Monday, decade, month, quarter, half-year or year. An accumulation register has one period for the whole set of a recorder, exact to a second.
 - Intervals and rounding are counted in the time zone of the store: the zone of the machine by default; `WithTimeZone` changes it.
 - In `BalanceAndTurnoversAsync`, a combination that had a balance before the period but no movements in it gets the first interval.
@@ -187,8 +198,8 @@ Periodic registers with dimensions get an index `ix_<name>_dims` on the dimensio
 
 - Totals are opt-in, per register, and only a balance register keeps them: `TotalsPeriodicity` of the attribute. There are no splitters of the totals, and the recalculation is run by the application, never by the library on its own.
 - Only registers: there are no catalogs and no documents. A recorder is a `Guid`, and the application stores the document behind it itself. There is no accounting register and no calculation register either.
-- A condition is only a lambda over the fields of the record. There is no query language, no joins and no conditions over the computed columns of a virtual table.
-- The virtual tables always group by all the dimensions.
+- A condition is a lambda over the fields of the record, and a `having` a lambda over the columns of a virtual table. There is no query language and no joins.
+- A virtual table groups by all the dimensions, or by those a `grouping` names; 1C:Enterprise needs a query over the virtual table for a part of them.
 - `BalanceAndTurnoversAsync` is not split by recorder: only as a whole or by intervals.
 - Multi-tenancy is not built in: add the tenant id as a dimension of every register and name it in the conditions.
 - The ordinary .NET runtime only: the mapping of rows and the translation of conditions rely on reflection and expression trees; NativeAOT and trimming are not supported.
@@ -225,7 +236,6 @@ The [Wiki](#documentation) is a repository of its own, `infobase.wiki`.
 
 ## Roadmap
 
-1. Conditions over the computed columns of a virtual table (`Income > 0`) and grouping by a subset of the dimensions.
-2. An extension for `Microsoft.Extensions.DependencyInjection`.
-3. Catalogs and documents: a recorder refers to a stored document, and a document is written together with the records it puts in the registers, in one transaction.
-4. Queries over the virtual tables, joined with catalogs and grouped as the application asks.
+1. An extension for `Microsoft.Extensions.DependencyInjection`.
+2. Catalogs and documents: a recorder refers to a stored document, and a document is written together with the records it puts in the registers, in one transaction.
+3. Queries over the virtual tables, joined with catalogs and grouped as the application asks.

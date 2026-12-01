@@ -48,16 +48,16 @@ public sealed class CustomColumnNameTests(PostgresFixture fixture)
             TestSupport.DealerIncome(dealer, goods, 10m), TestSupport.DealerIncome(otherDealer, otherGoods, 5m)), Ct);
         await session.RecalculateTotalsAsync<DealerStockMovement>(cancellationToken: Ct);
 
-        var balance = Assert.Single(await session.BalanceAsync<DealerStockMovement>(day.AddDays(1), x => x.Warehouse == dealer, Ct));
+        var balance = Assert.Single(await session.BalanceAsync<DealerStockMovement>(day.AddDays(1), x => x.Warehouse == dealer, cancellationToken: Ct));
 
         Assert.Equal((dealer, goods, 10m), (balance.Warehouse, balance.Nomenclature, balance.Quantity));
 
         // The set of the recorder is written again: the difference is counted from what is stored, through the names of the columns.
         await session.WriteAsync(TestSupport.DealerStock(day, recorder, TestSupport.DealerIncome(dealer, goods, 7m)), Ct);
 
-        var after = await session.BalanceAsync<DealerStockMovement>(day.AddDays(1), x => x.Warehouse == dealer, Ct);
+        var after = await session.BalanceAsync<DealerStockMovement>(day.AddDays(1), x => x.Warehouse == dealer, cancellationToken: Ct);
         Assert.Equal(7m, Assert.Single(after).Quantity);
-        Assert.Empty(await session.BalanceAsync<DealerStockMovement>(day.AddDays(1), x => x.Warehouse == otherDealer, Ct));
+        Assert.Empty(await session.BalanceAsync<DealerStockMovement>(day.AddDays(1), x => x.Warehouse == otherDealer, cancellationToken: Ct));
     }
 
     [Fact]
@@ -73,7 +73,7 @@ public sealed class CustomColumnNameTests(PostgresFixture fixture)
 
         // A row class has no register to tell where a field is stored: its properties go by the names of the columns.
         var rows = await session.TurnoversAsync<DealerStockMovement, DealerTurnoverRow>(
-            day, day.AddDays(1), TurnoverPeriodicity.None, x => x.Warehouse == dealer, Ct);
+            day, day.AddDays(1), TurnoverPeriodicity.None, x => x.Warehouse == dealer, cancellationToken: Ct);
 
         var row = Assert.Single(rows);
         Assert.Equal((dealer, goods, 10m, 0m), (row.Dealer, row.Goods, row.QtyIncome, row.QtyExpense));
