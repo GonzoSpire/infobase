@@ -1,12 +1,14 @@
 using System.Reflection;
+using Infobase.Catalogs;
 using Infobase.Registers;
 
 namespace Infobase.Metadata;
 
-/// <summary>Collects the registers of a store.</summary>
+/// <summary>Collects the registers and the catalogs of a store.</summary>
 public sealed class InfobaseModelBuilder
 {
-    private readonly List<RegisterDefinition> _definitions = [];
+    private readonly List<RegisterDefinition> _registers = [];
+    private readonly List<CatalogDefinition> _catalogs = [];
 
     /// <summary>Adds the register of a record class marked with its register attribute.</summary>
     public InfobaseModelBuilder Register<T>()
@@ -17,7 +19,7 @@ public sealed class InfobaseModelBuilder
     /// </summary>
     public InfobaseModelBuilder Register(Type recordType)
     {
-        _definitions.Add(RegisterTypeInspector.Inspect(recordType));
+        _registers.Add(RegisterTypeInspector.Inspect(recordType));
         return this;
     }
 
@@ -32,10 +34,35 @@ public sealed class InfobaseModelBuilder
         return this;
     }
 
-    internal InfobaseModel Build() => new(_definitions);
+    /// <summary>Adds the catalog of an element class marked with its catalog attribute.</summary>
+    public InfobaseModelBuilder Catalog<T>()
+        where T : CatalogElement => Catalog(typeof(T));
+
+    /// <summary>Adds the catalog of an element class marked with <see cref="CatalogAttribute"/>.</summary>
+    public InfobaseModelBuilder Catalog(Type elementType)
+    {
+        _catalogs.Add(CatalogTypeInspector.Inspect(elementType));
+        return this;
+    }
+
+    /// <summary>Adds every marked element class of an assembly.</summary>
+    public InfobaseModelBuilder CatalogFrom(Assembly assembly)
+    {
+        foreach (var type in assembly.GetTypes().Where(IsCatalog).OrderBy(type => type.FullName ?? string.Empty, StringComparer.Ordinal))
+        {
+            Catalog(type);
+        }
+
+        return this;
+    }
+
+    internal InfobaseModel Build() => new(_registers, _catalogs);
 
     private static bool IsRegister(Type type) =>
         type.IsClass && !type.IsAbstract
         && (type.IsDefined(typeof(InformationRegisterAttribute), inherit: false)
             || type.IsDefined(typeof(AccumulationRegisterAttribute), inherit: false));
+
+    private static bool IsCatalog(Type type) =>
+        type.IsClass && !type.IsAbstract && type.IsDefined(typeof(CatalogAttribute), inherit: false);
 }

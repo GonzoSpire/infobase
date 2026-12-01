@@ -1,0 +1,239 @@
+using Infobase.Catalogs;
+using Infobase.Registers;
+using Infobase.Tests.Samples;
+
+namespace Infobase.Tests;
+
+public sealed class CatalogTypeInspectorTests
+{
+    [Fact]
+    public void A_catalog_of_groups_and_elements_stores_the_parent_and_the_kind()
+    {
+        var definition = CatalogTypeInspector.Inspect(typeof(Nomenclature));
+
+        Assert.Equal("nomenclature", definition.Name);
+        Assert.Equal(typeof(Nomenclature), definition.ElementType);
+        Assert.Equal(CatalogHierarchy.GroupsAndElements, definition.Hierarchy);
+        Assert.True(definition.IsHierarchical);
+        Assert.True(definition.HasGroups);
+        Assert.False(definition.IsOwned);
+        Assert.Null(definition.OwnerType);
+        Assert.Equal(11, definition.CodeLength);
+        Assert.Equal(150, definition.DescriptionLength);
+        Assert.Equal(CodeSeries.WholeCatalog, definition.CodeSeries);
+        Assert.Equal(
+            ["id", "code", "description", "parent", "is_group", "deletion_mark", "article", "default_unit", "service"],
+            definition.Columns);
+        Assert.Equal("\"cat\".\"nomenclature\"", definition.QuotedTableName);
+    }
+
+    [Fact]
+    public void An_owned_catalog_stores_the_owner_and_knows_its_class()
+    {
+        var definition = CatalogTypeInspector.Inspect(typeof(Unit));
+
+        Assert.Equal(typeof(Nomenclature), definition.OwnerType);
+        Assert.True(definition.IsOwned);
+        Assert.False(definition.IsHierarchical);
+        Assert.Equal(CodeSeries.WithinOwner, definition.CodeSeries);
+        Assert.Equal(["id", "code", "description", "owner", "deletion_mark", "factor"], definition.Columns);
+    }
+
+    [Fact]
+    public void A_hierarchy_of_elements_stores_the_parent_and_no_kind()
+    {
+        var definition = CatalogTypeInspector.Inspect(typeof(Job));
+
+        Assert.Equal(CatalogHierarchy.Elements, definition.Hierarchy);
+        Assert.True(definition.IsHierarchical);
+        Assert.False(definition.HasGroups);
+        Assert.Equal(["id", "code", "description", "parent", "deletion_mark", "due"], definition.Columns);
+        Assert.Equal("date", definition.Requisites[0].SqlType);
+    }
+
+    [Fact]
+    public void A_catalog_with_no_settings_has_a_description_alone()
+    {
+        var definition = CatalogTypeInspector.Inspect(typeof(Country));
+
+        Assert.Equal(CatalogHierarchy.None, definition.Hierarchy);
+        Assert.False(definition.HasCode);
+        Assert.Equal(CodeSeries.None, definition.CodeSeries);
+        Assert.True(definition.HasDescription);
+        Assert.Empty(definition.Requisites);
+        Assert.Equal(["id", "description", "deletion_mark"], definition.Columns);
+    }
+
+    [Fact]
+    public void A_requisite_can_name_its_column()
+    {
+        var field = CatalogTypeInspector.Inspect(typeof(Partner)).Requisites[0];
+
+        Assert.Equal("Lead", field.PropertyName);
+        Assert.Equal("manager_id", field.ColumnName);
+        Assert.Equal("\"manager_id\"", field.QuotedColumnName);
+        Assert.Equal("uuid", field.SqlType);
+        Assert.Equal(typeof(Guid), field.ClrType);
+    }
+
+    [Fact]
+    public void A_class_without_a_catalog_attribute_is_rejected() => Assert.Contains("has no [Catalog]", Error(typeof(Unmarked)));
+
+    [Fact]
+    public void A_class_with_a_catalog_and_a_register_attribute_is_rejected() => Assert.Contains("has both", Error(typeof(Both)));
+
+    [Fact]
+    public void A_catalog_must_inherit_CatalogElement() => Assert.Contains("must inherit CatalogElement", Error(typeof(WrongBase)));
+
+    [Fact]
+    public void A_catalog_without_a_parameterless_constructor_is_rejected() =>
+        Assert.Contains("public parameterless constructor", Error(typeof(NoConstructor)));
+
+    [Theory]
+    [InlineData(typeof(UpperCaseName))]
+    [InlineData(typeof(LongName))]
+    public void A_name_outside_the_pattern_is_rejected(Type type) => Assert.Contains("must start with a lowercase letter", Error(type));
+
+    [Fact]
+    public void A_code_series_without_a_code_is_rejected() =>
+        Assert.Contains("has the code series WithinParent and no code", Error(typeof(SeriesWithoutCode)));
+
+    [Fact]
+    public void The_series_within_an_owner_needs_an_owner() =>
+        Assert.Contains("WithinOwner and no owner", Error(typeof(OwnerSeriesWithoutOwner)));
+
+    [Fact]
+    public void The_series_within_a_parent_needs_a_hierarchy() =>
+        Assert.Contains("WithinParent and no hierarchy", Error(typeof(ParentSeriesWithoutHierarchy)));
+
+    [Fact]
+    public void A_negative_length_is_rejected() => Assert.Contains("has a negative length", Error(typeof(NegativeLength)));
+
+    [Fact]
+    public void A_requisite_needs_a_public_getter_and_setter() =>
+        Assert.Contains("public getter and setter", Error(typeof(PrivateSetter)));
+
+    [Fact]
+    public void A_requisite_cannot_take_the_column_of_a_standard_attribute() =>
+        Assert.Contains("which every catalog table uses for its own columns", Error(typeof(StandardColumn)));
+
+    [Fact]
+    public void Two_requisites_cannot_share_a_column() => Assert.Contains("more than one field with the column 'first'", Error(typeof(Twice)));
+
+    [Fact]
+    public void A_dimension_is_no_requisite() =>
+        Assert.Contains("a field of an element is a requisite",
+            Assert.Throws<NotSupportedException>(() => CatalogTypeInspector.Inspect(typeof(WithDimension))).Message);
+
+    [Fact]
+    public void A_property_is_one_field() =>
+        Assert.Contains("is marked with 2 field attributes: a property is one field",
+            Error(typeof(TwoRoles)));
+
+    [Fact]
+    public void A_requisite_of_an_unsupported_type_is_rejected() =>
+        Assert.Throws<NotSupportedException>(() => CatalogTypeInspector.Inspect(typeof(Unsupported)));
+
+    private static string Error(Type type) =>
+        Assert.Throws<InvalidOperationException>(() => CatalogTypeInspector.Inspect(type)).Message;
+
+    private sealed class Unmarked : CatalogElement
+    {
+    }
+
+    [Catalog("both")]
+    [InformationRegister("both_records", Periodicity = RegisterPeriodicity.Day)]
+    private sealed class Both : CatalogElement
+    {
+    }
+
+    [Catalog("wrong_base")]
+    private sealed class WrongBase
+    {
+    }
+
+    [Catalog("no_constructor")]
+    private sealed class NoConstructor : CatalogElement
+    {
+        private NoConstructor(int code)
+        {
+        }
+    }
+
+    [Catalog("Upper")]
+    private sealed class UpperCaseName : CatalogElement
+    {
+    }
+
+    // Fifty-four characters: one more than the indexes derived from it leave room for.
+    [Catalog("a01234567890123456789012345678901234567890123456789bcd")]
+    private sealed class LongName : CatalogElement
+    {
+    }
+
+    [Catalog("series_without_code", CodeSeries = CodeSeries.WithinParent, Hierarchy = CatalogHierarchy.Elements)]
+    private sealed class SeriesWithoutCode : CatalogElement
+    {
+    }
+
+    [Catalog("owner_series_without_owner", CodeLength = 5, CodeSeries = CodeSeries.WithinOwner)]
+    private sealed class OwnerSeriesWithoutOwner : CatalogElement
+    {
+    }
+
+    [Catalog("parent_series_without_hierarchy", CodeLength = 5, CodeSeries = CodeSeries.WithinParent)]
+    private sealed class ParentSeriesWithoutHierarchy : CatalogElement
+    {
+    }
+
+    [Catalog("negative", CodeLength = -1)]
+    private sealed class NegativeLength : CatalogElement
+    {
+    }
+
+    [Catalog("private_setter")]
+    private sealed class PrivateSetter : CatalogElement
+    {
+        [Requisite]
+        public string? Note { get; private set; }
+    }
+
+    [Catalog("standard_column")]
+    private sealed class StandardColumn : CatalogElement
+    {
+        [Requisite(ColumnName = "code")]
+        public string? Number { get; set; }
+    }
+
+    [Catalog("twice")]
+    private sealed class Twice : CatalogElement
+    {
+        [Requisite]
+        public string? First { get; set; }
+
+        [Requisite(ColumnName = "first")]
+        public string? Second { get; set; }
+    }
+
+    [Catalog("dimension")]
+    private sealed class WithDimension : CatalogElement
+    {
+        [Dimension]
+        public Guid Warehouse { get; set; }
+    }
+
+    [Catalog("two_roles")]
+    private sealed class TwoRoles : CatalogElement
+    {
+        [Requisite]
+        [Dimension]
+        public Guid Warehouse { get; set; }
+    }
+
+    [Catalog("unsupported")]
+    private sealed class Unsupported : CatalogElement
+    {
+        [Requisite]
+        public Uri? Address { get; set; }
+    }
+}

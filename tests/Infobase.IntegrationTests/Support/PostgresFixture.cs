@@ -55,7 +55,7 @@ public sealed class PostgresFixture : IAsyncLifetime
         }
     }
 
-    /// <summary>A store with every sample register.</summary>
+    /// <summary>A store with every sample register and every sample catalog.</summary>
     public InfobaseStore CreateStore() => new(options => options
         .WithConnectionString(ConnectionString)
         .Register<Price>()
@@ -67,7 +67,14 @@ public sealed class PostgresFixture : IAsyncLifetime
         .Register<TillMovement>()
         .Register<Rate>()
         .Register<DealerStockMovement>()
-        .Register<Sale>());
+        .Register<Sale>()
+        .Catalog<Nomenclature>()
+        .Catalog<Unit>()
+        .Catalog<Package>()
+        .Catalog<Job>()
+        .Catalog<Country>()
+        .Catalog<Partner>()
+        .Catalog<Contract>());
 }
 
 [CollectionDefinition(PostgresFixture.CollectionName)]

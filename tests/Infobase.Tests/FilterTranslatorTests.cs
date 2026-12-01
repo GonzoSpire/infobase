@@ -216,6 +216,78 @@ public sealed class FilterTranslatorTests
         Assert.Throws<NotSupportedException>(() => store.Sql.Balance<StockMovement>(NoonMarch15, grouping: x => x.Warehouse.ToString()));
     }
 
+    [Fact]
+    public void A_condition_over_an_element_names_its_standard_attributes_and_its_requisites()
+    {
+        using var store = CreateCatalogStore();
+        var lead = Guid.NewGuid();
+
+        Assert.Equal("""(("parent" IS NULL) AND ("due" IS NULL))""", Where(store.Sql.Select<Job>(x => x.Parent == null && x.Due == null).Text));
+        Assert.Equal("""(("code" = @p0) AND ("manager_id" = @p1))""", Where(store.Sql.Select<Partner>(x => x.Code == "A" && x.Lead == lead).Text));
+        Assert.Equal("""("description" LIKE @p0 ESCAPE '\')""", Where(store.Sql.Select<Country>(x => x.Description!.Contains("Bel")).Text));
+    }
+
+    [Fact]
+    public void A_list_of_ids_and_a_negated_standard_attribute_select_the_unmarked_elements()
+    {
+        using var store = CreateCatalogStore();
+        var ids = new[] { Guid.NewGuid(), Guid.NewGuid() };
+
+        Assert.Equal(
+            """(("id" IN (@p0, @p1)) AND NOT ("deletion_mark"))""",
+            Where(store.Sql.Select<Country>(x => ids.Contains(x.Id) && !x.DeletionMark).Text));
+    }
+
+    [Fact]
+    public void A_standard_attribute_the_catalog_does_not_store_is_no_field_of_its_condition()
+    {
+        using var store = CreateCatalogStore();
+
+        Assert.Equal(
+            "'Code' is not a stored field of the catalog 'countries' and cannot be used in its condition.",
+            Assert.Throws<NotSupportedException>(() => store.Sql.Select<Country>(x => x.Code == "A")).Message);
+        Assert.Contains("'Owner' is not a stored field of the catalog 'jobs'",
+            Assert.Throws<NotSupportedException>(() => store.Sql.Select<Job>(x => x.Owner == Guid.NewGuid())).Message);
+    }
+
+    [Fact]
+    public void The_messages_of_a_condition_speak_of_the_element_and_the_catalog()
+    {
+        using var store = CreateCatalogStore();
+
+        Assert.Contains("The method 'ToString' is not supported in a condition of a catalog",
+            Assert.Throws<NotSupportedException>(() => store.Sql.Select<Country>(x => x.ToString() == "a")).Message);
+        Assert.Equal("The element itself is not a condition: compare its fields, like x => x.Description == name.",
+            Assert.Throws<NotSupportedException>(() => store.Sql.Select<Country>(x => x == null)).Message);
+        Assert.Contains("An object constructor is not supported in a condition of a catalog",
+            Assert.Throws<NotSupportedException>(() => store.Sql.Select<Country>(x => new { x.Id } == null)).Message);
+    }
+
+    [Fact]
+    public void The_messages_of_a_condition_of_a_register_still_speak_of_the_record()
+    {
+        using var store = CreateStore();
+
+        Assert.Contains("The method 'ToString' is not supported in a condition of a register",
+            Assert.Throws<NotSupportedException>(() => store.Sql.Records<Price>(x => x.ToString() == "a")).Message);
+        Assert.Equal("The record itself is not a condition: compare its fields, like x => x.Warehouse == id.",
+            Assert.Throws<NotSupportedException>(() => store.Sql.Records<Setting>(x => x == null)).Message);
+    }
+
+    // The condition part of a statement of a catalog: from WHERE to the end of its line.
+    private static string Where(string text)
+    {
+        var start = text.IndexOf("WHERE ", StringComparison.Ordinal) + "WHERE ".Length;
+        Assert.True(start >= "WHERE ".Length, text);
+        return text[start..text.IndexOf('\n', start)];
+    }
+
+    private static InfobaseStore CreateCatalogStore() => new(options => options
+        .WithConnectionString("Host=localhost")
+        .Catalog<Job>()
+        .Catalog<Country>()
+        .Catalog<Partner>());
+
     // The condition part of a statement: from the first AND to the end of its line.
     private static string Condition(string text)
     {

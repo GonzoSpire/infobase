@@ -1,0 +1,679 @@
+using Infobase.IntegrationTests.Support;
+using Infobase.Tests.Samples;
+using Npgsql;
+using Xunit;
+
+namespace Infobase.IntegrationTests;
+
+// Every test shares its tables with the others and with the earlier runs: a test keeps to the
+// elements it created itself, and its codes start with a random prefix.
+[Collection(PostgresFixture.CollectionName)]
+public sealed class CatalogTests(PostgresFixture fixture)
+{
+    private static CancellationToken Ct => TestContext.Current.CancellationToken;
+
+    [Fact]
+    public async Task An_inserted_element_gets_its_id_and_is_read_back_with_its_requisites()
+    {
+        Assert.SkipUnless(fixture.Available, "PostgreSQL is not available");
+        await using var store = fixture.CreateStore();
+        await using var session = await store.OpenSessionAsync(Ct);
+        var unit = Guid.NewGuid();
+        var element = new Nomenclature { Code = Code(11), Description = "Lens", Article = "A-1", DefaultUnit = unit, Service = true };
+
+        await session.InsertAsync(element, Ct);
+
+        Assert.NotEqual(Guid.Empty, element.Id);
+        var stored = await session.GetAsync<Nomenclature>(element.Id, Ct);
+        Assert.Equal(element.Code, stored!.Code);
+        Assert.Equal("Lens", stored.Description);
+        Assert.Equal("A-1", stored.Article);
+        Assert.Equal(unit, stored.DefaultUnit);
+        Assert.True(stored.Service);
+        Assert.False(stored.DeletionMark);
+        Assert.False(stored.IsGroup);
+        Assert.Null(stored.Parent);
+        Assert.Null(stored.Owner);
+    }
+
+    [Fact]
+    public async Task An_element_with_the_id_of_a_stored_one_is_refused()
+    {
+        Assert.SkipUnless(fixture.Available, "PostgreSQL is not available");
+        await using var store = fixture.CreateStore();
+        await using var session = await store.OpenSessionAsync(Ct);
+        var first = new Country { Description = "First" };
+        await session.InsertAsync(first, Ct);
+
+        var error = await Assert.ThrowsAsync<InvalidOperationException>(
+            () => session.InsertAsync(new Country { Id = first.Id, Description = "Second" }, Ct));
+
+        Assert.Contains($"'{first.Id}' is already stored in the catalog 'countries'", error.Message);
+        Assert.Equal("First", (await session.GetAsync<Country>(first.Id, Ct))!.Description);
+    }
+
+    [Fact]
+    public async Task An_update_changes_the_element_and_leaves_the_deletion_mark_alone()
+    {
+        Assert.SkipUnless(fixture.Available, "PostgreSQL is not available");
+        await using var store = fixture.CreateStore();
+        await using var session = await store.OpenSessionAsync(Ct);
+        var element = new Country { Description = "Belorussia" };
+        await session.InsertAsync(element, Ct);
+        await session.SetDeletionMarkAsync<Country>(element.Id, cancellationToken: Ct);
+
+        element.Description = "Belarus";
+        // The mark of the object is not what a write stores.
+        element.DeletionMark = false;
+        await session.UpdateAsync(element, Ct);
+
+        var stored = await session.GetAsync<Country>(element.Id, Ct);
+        Assert.Equal("Belarus", stored!.Description);
+        Assert.True(stored.DeletionMark);
+    }
+
+    [Fact]
+    public async Task An_update_of_an_element_that_is_not_stored_is_refused()
+    {
+        Assert.SkipUnless(fixture.Available, "PostgreSQL is not available");
+        await using var store = fixture.CreateStore();
+        await using var session = await store.OpenSessionAsync(Ct);
+
+        var absent = await Assert.ThrowsAsync<InvalidOperationException>(
+            () => session.UpdateAsync(new Country { Id = Guid.NewGuid(), Description = "Nowhere" }, Ct));
+        var unmarked = await Assert.ThrowsAsync<InvalidOperationException>(
+            () => session.UpdateAsync(new Country { Description = "No id" }, Ct));
+
+        Assert.Contains("is not stored in the catalog 'countries'", absent.Message);
+        Assert.Contains("has no id", unmarked.Message);
+    }
+
+    [Fact]
+    public async Task Only_a_group_can_be_the_parent_in_a_hierarchy_of_groups_and_elements()
+    {
+        Assert.SkipUnless(fixture.Available, "PostgreSQL is not available");
+        await using var store = fixture.CreateStore();
+        await using var session = await store.OpenSessionAsync(Ct);
+        var group = new Nomenclature { Code = Code(11), Description = "Lenses", IsGroup = true };
+        await session.InsertAsync(group, Ct);
+        var lens = new Nomenclature { Code = Code(11), Description = "Lens", Parent = group.Id };
+        await session.InsertAsync(lens, Ct);
+
+        var underElement = new Nomenclature { Code = Code(11), Parent = lens.Id };
+        var notGroup = await Assert.ThrowsAsync<InvalidOperationException>(() => session.InsertAsync(underElement, Ct));
+        var orphan = new Nomenclature { Code = Code(11), Parent = Guid.NewGuid() };
+        var missing = await Assert.ThrowsAsync<InvalidOperationException>(() => session.InsertAsync(orphan, Ct));
+
+        Assert.Contains($"The parent '{lens.Id}' of the element '{underElement.Id}' is not a group of the catalog 'nomenclature'", notGroup.Message);
+        Assert.Contains("is not an element of the catalog 'nomenclature'", missing.Message);
+        Assert.Null(await session.GetAsync<Nomenclature>(underElement.Id, Ct));
+        Assert.Null(await session.GetAsync<Nomenclature>(orphan.Id, Ct));
+        Assert.Equal(new[] { lens.Id }, (await session.SelectByParentAsync<Nomenclature>(group.Id, Ct)).Select(element => element.Id).ToArray());
+        Assert.Empty(await session.SelectByParentAsync<Nomenclature>(lens.Id, Ct));
+    }
+
+    [Fact]
+    public async Task A_group_cannot_move_under_its_own_descendant()
+    {
+        Assert.SkipUnless(fixture.Available, "PostgreSQL is not available");
+        await using var store = fixture.CreateStore();
+        await using var session = await store.OpenSessionAsync(Ct);
+        var top = new Nomenclature { Code = Code(11), IsGroup = true };
+        await session.InsertAsync(top, Ct);
+        var middle = new Nomenclature { Code = Code(11), IsGroup = true, Parent = top.Id };
+        await session.InsertAsync(middle, Ct);
+        var bottom = new Nomenclature { Code = Code(11), IsGroup = true, Parent = middle.Id };
+        await session.InsertAsync(bottom, Ct);
+
+        top.Parent = bottom.Id;
+        var cycle = await Assert.ThrowsAsync<InvalidOperationException>(() => session.UpdateAsync(top, Ct));
+
+        Assert.Contains($"'{bottom.Id}' of the element '{top.Id}' is the element itself or below it", cycle.Message);
+        Assert.Null((await session.GetAsync<Nomenclature>(top.Id, Ct))!.Parent);
+
+        // A group moves under another one that is not below it.
+        bottom.Parent = top.Id;
+        await session.UpdateAsync(bottom, Ct);
+        Assert.Equal(new[] { middle.Id, bottom.Id }.OrderBy(id => id).ToArray(),
+            (await session.SelectByParentAsync<Nomenclature>(top.Id, Ct)).Select(element => element.Id).OrderBy(id => id).ToArray());
+    }
+
+    [Fact]
+    public async Task The_kind_of_a_stored_element_cannot_change()
+    {
+        Assert.SkipUnless(fixture.Available, "PostgreSQL is not available");
+        await using var store = fixture.CreateStore();
+        await using var session = await store.OpenSessionAsync(Ct);
+        var element = new Nomenclature { Code = Code(11), Description = "Frame" };
+        await session.InsertAsync(element, Ct);
+
+        element.IsGroup = true;
+        var error = await Assert.ThrowsAsync<InvalidOperationException>(() => session.UpdateAsync(element, Ct));
+
+        Assert.Contains("and cannot become a group: the kind of a stored element cannot change", error.Message);
+        Assert.False((await session.GetAsync<Nomenclature>(element.Id, Ct))!.IsGroup);
+    }
+
+    [Fact]
+    public async Task A_group_with_children_is_not_deleted_and_an_empty_one_is()
+    {
+        Assert.SkipUnless(fixture.Available, "PostgreSQL is not available");
+        await using var store = fixture.CreateStore();
+        await using var session = await store.OpenSessionAsync(Ct);
+        var group = new Nomenclature { Code = Code(11), IsGroup = true };
+        await session.InsertAsync(group, Ct);
+        var child = new Nomenclature { Code = Code(11), Parent = group.Id };
+        await session.InsertAsync(child, Ct);
+
+        var refused = await Assert.ThrowsAsync<InvalidOperationException>(() => session.DeleteAsync<Nomenclature>(group.Id, Ct));
+
+        Assert.Contains("has elements or groups under it and cannot be deleted", refused.Message);
+        Assert.Contains($"The element '{group.Id}' of the catalog 'nomenclature'", refused.Message);
+        Assert.NotNull(await session.GetAsync<Nomenclature>(group.Id, Ct));
+
+        await session.DeleteAsync<Nomenclature>(child.Id, Ct);
+        await session.DeleteAsync<Nomenclature>(group.Id, Ct);
+
+        Assert.Null(await session.GetAsync<Nomenclature>(group.Id, Ct));
+        var again = await Assert.ThrowsAsync<InvalidOperationException>(() => session.DeleteAsync<Nomenclature>(group.Id, Ct));
+        Assert.Contains("is not stored in the catalog 'nomenclature'", again.Message);
+    }
+
+    [Fact]
+    public async Task The_hierarchy_under_a_parent_is_read_in_depth_first_order()
+    {
+        Assert.SkipUnless(fixture.Available, "PostgreSQL is not available");
+        await using var store = fixture.CreateStore();
+        await using var session = await store.OpenSessionAsync(Ct);
+        var prefix = Code(10);
+        var top = new Nomenclature { Code = prefix + "9", IsGroup = true };
+        await session.InsertAsync(top, Ct);
+        var second = new Nomenclature { Code = prefix + "2", Parent = top.Id };
+        // A group again, so that an element can stand under it.
+        var first = new Nomenclature { Code = prefix + "1", IsGroup = true, Parent = top.Id };
+        await session.InsertAsync(second, Ct);
+        await session.InsertAsync(first, Ct);
+        var underFirst = new Nomenclature { Code = prefix + "3", Parent = first.Id };
+        await session.InsertAsync(underFirst, Ct);
+
+        var children = await session.SelectByParentAsync<Nomenclature>(top.Id, Ct);
+        var hierarchy = await session.SelectInHierarchyAsync<Nomenclature>(top.Id, Ct);
+
+        Assert.Equal(new[] { first.Id, second.Id }, children.Select(element => element.Id).ToArray());
+        // A parent comes before its children, and siblings follow the code.
+        Assert.Equal(new[] { first.Id, underFirst.Id, second.Id }, hierarchy.Select(element => element.Id).ToArray());
+    }
+
+    [Fact]
+    public async Task The_whole_hierarchy_is_read_from_the_root()
+    {
+        Assert.SkipUnless(fixture.Available, "PostgreSQL is not available");
+        await using var store = fixture.CreateStore();
+        await using var session = await store.OpenSessionAsync(Ct);
+        var prefix = Code(7);
+        var root = new Job { Code = prefix + "1" };
+        await session.InsertAsync(root, Ct);
+        var child = new Job { Code = "CHILD-01", Parent = root.Id };
+        await session.InsertAsync(child, Ct);
+
+        var all = await session.SelectInHierarchyAsync<Job>(null, Ct);
+
+        Assert.Contains(all, job => job.Id == child.Id);
+        Assert.Contains(all, job => job.Id == root.Id);
+        Assert.Contains(prefix + "1", (await session.SelectByParentAsync<Job>(null, Ct)).Select(job => job.Code));
+    }
+
+    [Fact]
+    public async Task In_a_hierarchy_of_elements_an_element_can_be_a_parent_but_not_its_own_descendant()
+    {
+        Assert.SkipUnless(fixture.Available, "PostgreSQL is not available");
+        await using var store = fixture.CreateStore();
+        await using var session = await store.OpenSessionAsync(Ct);
+        var root = new Job { Code = Code(8) };
+        await session.InsertAsync(root, Ct);
+        var child = new Job { Code = "STEP-001", Parent = root.Id };
+        await session.InsertAsync(child, Ct);
+        var grandchild = new Job { Code = "STEP-002", Parent = child.Id, Due = new DateOnly(2026, 5, 1) };
+        await session.InsertAsync(grandchild, Ct);
+
+        root.Parent = grandchild.Id;
+        var cycle = await Assert.ThrowsAsync<InvalidOperationException>(() => session.UpdateAsync(root, Ct));
+        root.Parent = root.Id;
+        var itself = await Assert.ThrowsAsync<InvalidOperationException>(() => session.UpdateAsync(root, Ct));
+
+        Assert.Contains("cannot be its own ancestor", cycle.Message);
+        Assert.Contains("cannot be its own parent", itself.Message);
+        Assert.Equal(new DateOnly(2026, 5, 1), (await session.SelectByParentAsync<Job>(child.Id, Ct))[0].Due);
+    }
+
+    [Fact]
+    public async Task An_owned_catalog_needs_an_owner_that_exists_and_its_codes_are_unique_within_the_owner()
+    {
+        Assert.SkipUnless(fixture.Available, "PostgreSQL is not available");
+        await using var store = fixture.CreateStore();
+        await using var session = await store.OpenSessionAsync(Ct);
+        var lens = new Nomenclature { Code = Code(11) };
+        var frame = new Nomenclature { Code = Code(11) };
+        await session.InsertAsync(lens, Ct);
+        await session.InsertAsync(frame, Ct);
+
+        var noOwner = new Unit { Code = "1" };
+        var none = await Assert.ThrowsAsync<InvalidOperationException>(() => session.InsertAsync(noOwner, Ct));
+        var unknown = await Assert.ThrowsAsync<InvalidOperationException>(
+            () => session.InsertAsync(new Unit { Code = "1", Owner = Guid.NewGuid() }, Ct));
+        Assert.Contains($"the element '{noOwner.Id}' has none", none.Message);
+        Assert.Contains("is not an element of the catalog 'nomenclature'", unknown.Message);
+
+        var piece = new Unit { Code = "1", Description = "pcs", Owner = lens.Id, Factor = 1m };
+        var box = new Unit { Code = "2", Description = "box", Owner = lens.Id, Factor = 10m };
+        await session.InsertAsync(piece, Ct);
+        await session.InsertAsync(box, Ct);
+        // The same code under another owner is another code.
+        await session.InsertAsync(new Unit { Code = "1", Description = "pcs", Owner = frame.Id }, Ct);
+        var duplicate = await Assert.ThrowsAsync<InvalidOperationException>(
+            () => session.InsertAsync(new Unit { Code = "1", Owner = lens.Id }, Ct));
+
+        Assert.Contains("is not unique among the elements of the owner '" + lens.Id + "'", duplicate.Message);
+        Assert.Equal("pcs", (await session.FindByCodeAsync<Unit>("1", lens.Id, cancellationToken: Ct))!.Description);
+        Assert.Equal("box", (await session.FindByCodeAsync<Unit>("2", lens.Id, cancellationToken: Ct))!.Description);
+        Assert.Equal(new[] { "1", "2" }, (await session.SelectByOwnerAsync<Unit>(lens.Id, Ct)).Select(unit => unit.Code).ToArray());
+        var noScope = await Assert.ThrowsAsync<InvalidOperationException>(() => session.FindByCodeAsync<Unit>("1", cancellationToken: Ct));
+        Assert.Contains("unique within an owner", noScope.Message);
+    }
+
+    [Fact]
+    public async Task A_code_is_unique_in_the_whole_catalog()
+    {
+        Assert.SkipUnless(fixture.Available, "PostgreSQL is not available");
+        await using var store = fixture.CreateStore();
+        await using var session = await store.OpenSessionAsync(Ct);
+        var lead = Guid.NewGuid();
+        var first = new Partner { Code = Code(9), Description = "First", Lead = lead };
+        await session.InsertAsync(first, Ct);
+
+        var error = await Assert.ThrowsAsync<InvalidOperationException>(
+            () => session.InsertAsync(new Partner { Code = first.Code, Description = "Second" }, Ct));
+
+        Assert.Contains($"The code '{first.Code}' of the element", error.Message);
+        Assert.Contains($"is not unique in the catalog 'partners'", error.Message);
+        var found = await session.FindByCodeAsync<Partner>(first.Code, cancellationToken: Ct);
+        Assert.Equal(first.Id, found!.Id);
+        Assert.Equal(lead, found.Lead);
+    }
+
+    [Fact]
+    public async Task A_code_is_unique_within_the_parent_and_the_root_is_one_series()
+    {
+        Assert.SkipUnless(fixture.Available, "PostgreSQL is not available");
+        await using var store = fixture.CreateStore();
+        await using var session = await store.OpenSessionAsync(Ct);
+        var prefix = Code(4);
+        var first = new Job { Code = prefix + "0001" };
+        var second = new Job { Code = prefix + "0002" };
+        await session.InsertAsync(first, Ct);
+        await session.InsertAsync(second, Ct);
+        var one = new Job { Code = "SAME-001", Parent = first.Id };
+        var two = new Job { Code = "SAME-001", Parent = second.Id };
+        await session.InsertAsync(one, Ct);
+        await session.InsertAsync(two, Ct);
+
+        var inRoot = await Assert.ThrowsAsync<InvalidOperationException>(
+            () => session.InsertAsync(new Job { Code = first.Code }, Ct));
+
+        Assert.Contains("is not unique among the elements of the root of the catalog 'jobs'", inRoot.Message);
+        Assert.Equal(one.Id, (await session.FindByCodeAsync<Job>("SAME-001", parent: first.Id, cancellationToken: Ct))!.Id);
+        Assert.Equal(two.Id, (await session.FindByCodeAsync<Job>("SAME-001", parent: second.Id, cancellationToken: Ct))!.Id);
+        Assert.Null(await session.FindByCodeAsync<Job>("SAME-001", cancellationToken: Ct));
+    }
+
+    [Fact]
+    public async Task An_element_that_cannot_be_written_is_refused_before_the_database_is_touched()
+    {
+        Assert.SkipUnless(fixture.Available, "PostgreSQL is not available");
+        await using var store = fixture.CreateStore();
+        await using var session = await store.OpenSessionAsync(Ct);
+        var longCode = new Nomenclature { Code = Code(11) + "1" };
+        var noCode = new Nomenclature();
+        var longDescription = new Country { Description = new string('x', 151) };
+
+        var code = await Assert.ThrowsAsync<InvalidOperationException>(() => session.InsertAsync(longCode, Ct));
+        var empty = await Assert.ThrowsAsync<InvalidOperationException>(() => session.InsertAsync(noCode, Ct));
+        var description = await Assert.ThrowsAsync<InvalidOperationException>(() => session.InsertAsync(longDescription, Ct));
+
+        Assert.Contains("has 12 characters; the code of the catalog 'nomenclature' has at most 11", code.Message);
+        Assert.Contains("the code of the element '" + noCode.Id + "' is empty", empty.Message);
+        Assert.Contains("has 151 characters; the description of the catalog 'countries' has at most 150", description.Message);
+        Assert.Null(await session.GetAsync<Nomenclature>(longCode.Id, Ct));
+        Assert.Null(await session.GetAsync<Nomenclature>(noCode.Id, Ct));
+        Assert.Null(await session.GetAsync<Country>(longDescription.Id, Ct));
+    }
+
+    [Fact]
+    public async Task A_standard_attribute_the_catalog_does_not_store_is_left_out_of_the_write()
+    {
+        Assert.SkipUnless(fixture.Available, "PostgreSQL is not available");
+        await using var store = fixture.CreateStore();
+        await using var session = await store.OpenSessionAsync(Ct);
+        var element = new Country { Description = "Belarus", Code = "BY", Parent = Guid.NewGuid(), IsGroup = true, Owner = Guid.NewGuid() };
+
+        await session.InsertAsync(element, Ct);
+        var stored = await session.GetAsync<Country>(element.Id, Ct);
+
+        Assert.Null(element.Code);
+        Assert.Null(element.Parent);
+        Assert.Null(element.Owner);
+        Assert.False(element.IsGroup);
+        Assert.Equal("Belarus", stored!.Description);
+        Assert.Null(stored.Code);
+        Assert.False(stored.IsGroup);
+    }
+
+    [Fact]
+    public async Task A_marked_group_marks_what_is_under_it_and_unmarking_clears_it()
+    {
+        Assert.SkipUnless(fixture.Available, "PostgreSQL is not available");
+        await using var store = fixture.CreateStore();
+        await using var session = await store.OpenSessionAsync(Ct);
+        var top = new Nomenclature { Code = Code(11), IsGroup = true };
+        await session.InsertAsync(top, Ct);
+        var element = new Nomenclature { Code = Code(11), Parent = top.Id };
+        var sub = new Nomenclature { Code = Code(11), IsGroup = true, Parent = top.Id };
+        var other = new Nomenclature { Code = Code(11) };
+        await session.InsertAsync(element, Ct);
+        await session.InsertAsync(sub, Ct);
+        await session.InsertAsync(other, Ct);
+        var underSub = new Nomenclature { Code = Code(11), Parent = sub.Id };
+        await session.InsertAsync(underSub, Ct);
+
+        await session.SetDeletionMarkAsync<Nomenclature>(top.Id, cancellationToken: Ct);
+
+        var family = new[] { top.Id, element.Id, sub.Id, underSub.Id };
+        foreach (var id in family)
+        {
+            Assert.True((await session.GetAsync<Nomenclature>(id, Ct))!.DeletionMark);
+        }
+
+        Assert.False((await session.GetAsync<Nomenclature>(other.Id, Ct))!.DeletionMark);
+
+        await session.SetDeletionMarkAsync<Nomenclature>(top.Id, mark: false, cancellationToken: Ct);
+
+        foreach (var id in family)
+        {
+            Assert.False((await session.GetAsync<Nomenclature>(id, Ct))!.DeletionMark);
+        }
+    }
+
+    [Fact]
+    public async Task A_marked_owner_marks_the_elements_of_its_owned_catalogs_two_levels_down()
+    {
+        Assert.SkipUnless(fixture.Available, "PostgreSQL is not available");
+        await using var store = fixture.CreateStore();
+        await using var session = await store.OpenSessionAsync(Ct);
+        var lens = new Nomenclature { Code = Code(11) };
+        await session.InsertAsync(lens, Ct);
+        var unit = new Unit { Code = "1", Owner = lens.Id };
+        await session.InsertAsync(unit, Ct);
+        var package = new Package { Owner = unit.Id, Pieces = 12 };
+        await session.InsertAsync(package, Ct);
+
+        await session.SetDeletionMarkAsync<Nomenclature>(lens.Id, cancellationToken: Ct);
+
+        Assert.True((await session.GetAsync<Unit>(unit.Id, Ct))!.DeletionMark);
+        Assert.True((await session.GetAsync<Package>(package.Id, Ct))!.DeletionMark);
+
+        await session.SetDeletionMarkAsync<Nomenclature>(lens.Id, mark: false, cancellationToken: Ct);
+
+        Assert.False((await session.GetAsync<Unit>(unit.Id, Ct))!.DeletionMark);
+        Assert.False((await session.GetAsync<Package>(package.Id, Ct))!.DeletionMark);
+    }
+
+    [Fact]
+    public async Task A_marked_element_that_is_not_stored_is_refused()
+    {
+        Assert.SkipUnless(fixture.Available, "PostgreSQL is not available");
+        await using var store = fixture.CreateStore();
+        await using var session = await store.OpenSessionAsync(Ct);
+
+        var error = await Assert.ThrowsAsync<InvalidOperationException>(
+            () => session.SetDeletionMarkAsync<Country>(Guid.NewGuid(), cancellationToken: Ct));
+
+        Assert.Contains("is not stored in the catalog 'countries'", error.Message);
+    }
+
+    [Fact]
+    public async Task A_deleted_owner_takes_the_elements_of_its_owned_catalogs_with_it()
+    {
+        Assert.SkipUnless(fixture.Available, "PostgreSQL is not available");
+        await using var store = fixture.CreateStore();
+        await using var session = await store.OpenSessionAsync(Ct);
+        var lens = new Nomenclature { Code = Code(11) };
+        var frame = new Nomenclature { Code = Code(11) };
+        await session.InsertAsync(lens, Ct);
+        await session.InsertAsync(frame, Ct);
+        var unit = new Unit { Code = "1", Owner = lens.Id };
+        await session.InsertAsync(unit, Ct);
+        var package = new Package { Owner = unit.Id };
+        await session.InsertAsync(package, Ct);
+        var other = new Unit { Code = "1", Owner = frame.Id };
+        await session.InsertAsync(other, Ct);
+
+        await session.DeleteAsync<Nomenclature>(lens.Id, Ct);
+
+        Assert.Null(await session.GetAsync<Nomenclature>(lens.Id, Ct));
+        Assert.Null(await session.GetAsync<Unit>(unit.Id, Ct));
+        Assert.Null(await session.GetAsync<Package>(package.Id, Ct));
+        Assert.NotNull(await session.GetAsync<Unit>(other.Id, Ct));
+    }
+
+    [Fact]
+    public async Task Readers_answer_marked_elements_too_and_a_condition_selects_them()
+    {
+        Assert.SkipUnless(fixture.Available, "PostgreSQL is not available");
+        await using var store = fixture.CreateStore();
+        await using var session = await store.OpenSessionAsync(Ct);
+        var marked = new Partner { Code = Code(9), Description = "Marked " + Code(8) };
+        var plain = new Partner { Code = Code(9), Description = "Plain " + Code(8) };
+        await session.InsertAsync(marked, Ct);
+        await session.InsertAsync(plain, Ct);
+        await session.SetDeletionMarkAsync<Partner>(marked.Id, cancellationToken: Ct);
+        var ids = new[] { marked.Id, plain.Id };
+
+        var all = await session.SelectAsync<Partner>(x => ids.Contains(x.Id), Ct);
+        var unmarked = await session.SelectAsync<Partner>(x => ids.Contains(x.Id) && !x.DeletionMark, Ct);
+
+        Assert.Equal(new[] { marked.Id, plain.Id }.OrderBy(id => id).ToArray(), all.Select(partner => partner.Id).OrderBy(id => id).ToArray());
+        Assert.Equal(new[] { plain.Id }, unmarked.Select(partner => partner.Id).ToArray());
+        Assert.Equal(marked.Id, (await session.FindByDescriptionAsync<Partner>(marked.Description!, Ct))!.Id);
+    }
+
+    [Fact]
+    public async Task The_mark_of_a_group_reaches_the_owned_elements_of_everything_under_it()
+    {
+        Assert.SkipUnless(fixture.Available, "PostgreSQL is not available");
+        await using var store = fixture.CreateStore();
+        await using var session = await store.OpenSessionAsync(Ct);
+        var group = new Nomenclature { Code = Code(11), IsGroup = true };
+        await session.InsertAsync(group, Ct);
+        var lens = new Nomenclature { Code = Code(11), Parent = group.Id };
+        await session.InsertAsync(lens, Ct);
+        var unit = new Unit { Code = "1", Owner = lens.Id };
+        await session.InsertAsync(unit, Ct);
+        var package = new Package { Owner = unit.Id };
+        await session.InsertAsync(package, Ct);
+        var outside = new Nomenclature { Code = Code(11) };
+        await session.InsertAsync(outside, Ct);
+        var otherUnit = new Unit { Code = "1", Owner = outside.Id };
+        await session.InsertAsync(otherUnit, Ct);
+
+        await session.SetDeletionMarkAsync<Nomenclature>(group.Id, cancellationToken: Ct);
+
+        Assert.True((await session.GetAsync<Unit>(unit.Id, Ct))!.DeletionMark);
+        Assert.True((await session.GetAsync<Package>(package.Id, Ct))!.DeletionMark);
+        Assert.False((await session.GetAsync<Unit>(otherUnit.Id, Ct))!.DeletionMark);
+
+        await session.SetDeletionMarkAsync<Nomenclature>(group.Id, mark: false, cancellationToken: Ct);
+
+        Assert.False((await session.GetAsync<Unit>(unit.Id, Ct))!.DeletionMark);
+        Assert.False((await session.GetAsync<Package>(package.Id, Ct))!.DeletionMark);
+    }
+
+    [Fact]
+    public async Task The_rows_are_ordered_by_the_code_or_else_by_the_description()
+    {
+        Assert.SkipUnless(fixture.Available, "PostgreSQL is not available");
+        await using var store = fixture.CreateStore();
+        await using var session = await store.OpenSessionAsync(Ct);
+        var prefix = Code(8);
+        var countries = new[] { new Country { Description = "Zeta" }, new Country { Description = "Alpha" }, new Country { Description = "Beta" } };
+        var partners = new[]
+        {
+            new Partner { Code = prefix + "3" }, new Partner { Code = prefix + "1" }, new Partner { Code = prefix + "2" },
+        };
+        foreach (var country in countries)
+        {
+            await session.InsertAsync(country, Ct);
+        }
+
+        foreach (var partner in partners)
+        {
+            await session.InsertAsync(partner, Ct);
+        }
+
+        var countryIds = countries.Select(country => country.Id).ToArray();
+        var partnerIds = partners.Select(partner => partner.Id).ToArray();
+
+        Assert.Equal(new[] { "Alpha", "Beta", "Zeta" }, (await session.SelectAsync<Country>(x => countryIds.Contains(x.Id), Ct)).Select(country => country.Description).ToArray());
+        Assert.Equal(new[] { "1", "2", "3" }, (await session.SelectAsync<Partner>(x => partnerIds.Contains(x.Id), Ct)).Select(partner => partner.Code!.Substring(8)).ToArray());
+    }
+
+    [Fact]
+    public async Task A_cycle_made_without_the_library_does_not_hang_the_hierarchy()
+    {
+        Assert.SkipUnless(fixture.Available, "PostgreSQL is not available");
+        await using var store = fixture.CreateStore();
+        await using var session = await store.OpenSessionAsync(Ct);
+        var first = new Job { Code = Code(8) };
+        var second = new Job { Code = Code(8) };
+        await session.InsertAsync(first, Ct);
+        await session.InsertAsync(second, Ct);
+
+        // The connection is the application's: a cycle gets in under the library, which refuses it in its own writes.
+        await using (var command = new NpgsqlCommand(
+            """
+            UPDATE "cat"."jobs" SET "parent" = @second WHERE "id" = @first;
+            UPDATE "cat"."jobs" SET "parent" = @first WHERE "id" = @second;
+            """, session.Connection))
+        {
+            command.Parameters.AddWithValue("first", first.Id);
+            command.Parameters.AddWithValue("second", second.Id);
+            await command.ExecuteNonQueryAsync(Ct);
+        }
+
+        var under = await session.SelectInHierarchyAsync<Job>(first.Id, Ct);
+
+        // The loop is cut where the first element would come back: each element appears once.
+        Assert.Equal(new[] { second.Id, first.Id }, under.Select(job => job.Id).ToArray());
+    }
+
+    [Fact]
+    public async Task A_write_runs_in_the_transaction_of_the_session()
+    {
+        Assert.SkipUnless(fixture.Available, "PostgreSQL is not available");
+        await using var store = fixture.CreateStore();
+        await using var session = await store.OpenSessionAsync(Ct);
+        var element = new Country { Description = "Rolled back" };
+
+        await session.BeginTransactionAsync(cancellationToken: Ct);
+        await session.InsertAsync(element, Ct);
+        await session.RollbackAsync(Ct);
+
+        Assert.Null(await session.GetAsync<Country>(element.Id, Ct));
+    }
+
+    [Fact]
+    public async Task A_contract_needs_its_partner_as_the_owner_and_a_group_as_its_parent()
+    {
+        Assert.SkipUnless(fixture.Available, "PostgreSQL is not available");
+        await using var store = fixture.CreateStore();
+        await using var session = await store.OpenSessionAsync(Ct);
+        var partner = new Partner { Code = Code(9) };
+        var other = new Partner { Code = Code(9) };
+        await session.InsertAsync(partner, Ct);
+        await session.InsertAsync(other, Ct);
+        var folder = new Contract { Code = "F-00001", IsGroup = true, Owner = partner.Id };
+        await session.InsertAsync(folder, Ct);
+        var supply = new Contract { Code = "C-00001", Owner = partner.Id, Parent = folder.Id, Signed = new DateOnly(2026, 2, 1) };
+        await session.InsertAsync(supply, Ct);
+
+        var noOwner = new Contract { Code = "C-00001" };
+        var unknownOwner = new Contract { Code = "C-00001", Owner = Guid.NewGuid() };
+        var underElement = new Contract { Code = "C-00002", Owner = partner.Id, Parent = supply.Id };
+        var none = await Assert.ThrowsAsync<InvalidOperationException>(() => session.InsertAsync(noOwner, Ct));
+        var unknown = await Assert.ThrowsAsync<InvalidOperationException>(() => session.InsertAsync(unknownOwner, Ct));
+        var notGroup = await Assert.ThrowsAsync<InvalidOperationException>(() => session.InsertAsync(underElement, Ct));
+
+        await session.InsertAsync(new Contract { Code = "C-00002", Owner = partner.Id }, Ct);
+        var duplicate = await Assert.ThrowsAsync<InvalidOperationException>(
+            () => session.InsertAsync(new Contract { Code = "C-00001", Owner = partner.Id }, Ct));
+        // The same code under another owner is another code.
+        await session.InsertAsync(new Contract { Code = "C-00001", Owner = other.Id }, Ct);
+
+        Assert.Contains($"the element '{noOwner.Id}' has none", none.Message);
+        Assert.Contains("is not an element of the catalog 'partners'", unknown.Message);
+        Assert.Contains($"The parent '{supply.Id}' of the element '{underElement.Id}' is not a group of the catalog 'contracts'", notGroup.Message);
+        Assert.Contains($"is not unique among the elements of the owner '{partner.Id}'", duplicate.Message);
+        Assert.Equal(supply.Id, (await session.FindByCodeAsync<Contract>("C-00001", partner.Id, cancellationToken: Ct))!.Id);
+        Assert.Equal(new DateOnly(2026, 2, 1), (await session.GetAsync<Contract>(supply.Id, Ct))!.Signed);
+        Assert.Equal(new[] { "C-00001", "C-00002", "F-00001" }, (await session.SelectByOwnerAsync<Contract>(partner.Id, Ct)).Select(contract => contract.Code).ToArray());
+        Assert.Equal(new[] { supply.Id }, (await session.SelectInHierarchyAsync<Contract>(folder.Id, Ct)).Select(contract => contract.Id).ToArray());
+    }
+
+    [Fact]
+    public async Task A_marked_or_deleted_partner_takes_its_contracts_with_it_in_their_groups()
+    {
+        Assert.SkipUnless(fixture.Available, "PostgreSQL is not available");
+        await using var store = fixture.CreateStore();
+        await using var session = await store.OpenSessionAsync(Ct);
+        var partner = new Partner { Code = Code(9) };
+        var other = new Partner { Code = Code(9) };
+        await session.InsertAsync(partner, Ct);
+        await session.InsertAsync(other, Ct);
+        var folder = new Contract { Code = "F-00001", IsGroup = true, Owner = partner.Id };
+        await session.InsertAsync(folder, Ct);
+        var supply = new Contract { Code = "C-00001", Owner = partner.Id, Parent = folder.Id };
+        await session.InsertAsync(supply, Ct);
+        var retail = new Contract { Code = "C-00002", Owner = partner.Id };
+        await session.InsertAsync(retail, Ct);
+        var foreign = new Contract { Code = "C-00001", Owner = other.Id };
+        await session.InsertAsync(foreign, Ct);
+        var contracts = new[] { folder.Id, supply.Id, retail.Id };
+
+        await session.SetDeletionMarkAsync<Partner>(partner.Id, cancellationToken: Ct);
+
+        foreach (var id in contracts)
+        {
+            Assert.True((await session.GetAsync<Contract>(id, Ct))!.DeletionMark);
+        }
+
+        Assert.False((await session.GetAsync<Contract>(foreign.Id, Ct))!.DeletionMark);
+
+        await session.SetDeletionMarkAsync<Partner>(partner.Id, mark: false, cancellationToken: Ct);
+
+        foreach (var id in contracts)
+        {
+            Assert.False((await session.GetAsync<Contract>(id, Ct))!.DeletionMark);
+        }
+
+        await session.DeleteAsync<Partner>(partner.Id, Ct);
+
+        foreach (var id in contracts)
+        {
+            Assert.Null(await session.GetAsync<Contract>(id, Ct));
+        }
+
+        Assert.NotNull(await session.GetAsync<Contract>(foreign.Id, Ct));
+    }
+
+    // A code of a length with a random start: unique over the runs on one server.
+    private static string Code(int length) => Guid.NewGuid().ToString("N").Substring(0, length);
+}

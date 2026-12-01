@@ -1,3 +1,4 @@
+using Infobase.Catalogs;
 using Infobase.Registers;
 using Infobase.Tests.Samples;
 
@@ -65,6 +66,17 @@ public sealed class RegisterTypeInspectorTests
 
     [Fact]
     public void A_class_with_both_register_attributes_is_rejected() => Assert.Contains("has both", Error(typeof(Both)));
+
+    [Fact]
+    public void A_class_with_a_catalog_and_a_register_attribute_is_rejected() =>
+        Assert.Contains("has both [Catalog] and [InformationRegister]", Error(typeof(AlsoACatalog)));
+
+    [Fact]
+    public void A_requisite_is_a_field_of_a_record_whatever_namespace_its_attribute_lives_in() =>
+        Assert.Equal(RegisterFieldKind.Requisite, RegisterTypeInspector.Inspect(typeof(Price)).Requisites[0].Kind);
+
+    [Fact]
+    public void A_property_with_two_roles_is_rejected() => Assert.Contains("is marked with 2 field attributes", Error(typeof(TwoRoles)));
 
     [Fact]
     public void A_class_without_a_register_attribute_is_rejected() => Assert.Contains("has neither", Error(typeof(Neither)));
@@ -152,6 +164,19 @@ public sealed class RegisterTypeInspectorTests
 
     private static string Error(Type type) =>
         Assert.Throws<InvalidOperationException>(() => RegisterTypeInspector.Inspect(type)).Message;
+
+    [Catalog("also_a_catalog"), InformationRegister("also_a_register")]
+    private sealed class AlsoACatalog : InformationRecord
+    {
+    }
+
+    [InformationRegister("two_roles")]
+    private sealed class TwoRoles : InformationRecord
+    {
+        [Requisite]
+        [Dimension]
+        public Guid Warehouse { get; set; }
+    }
 
     [InformationRegister("both"), AccumulationRegister("both")]
     private sealed class Both : InformationRecord;

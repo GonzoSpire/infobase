@@ -95,4 +95,114 @@ public sealed class CreateScriptTests
 
             """, store.Sql.CreateScript());
     }
+
+    [Fact]
+    public void A_model_without_catalogs_has_the_script_of_its_registers_alone()
+    {
+        using var store = new InfobaseStore(options => options
+            .WithConnectionString("Host=localhost")
+            .Register<Setting>());
+
+        Assert.DoesNotContain("cat", store.Sql.CreateScript());
+    }
+
+    [Fact]
+    public void Every_catalog_gets_its_table_and_the_indexes_of_its_hierarchy_its_owner_and_its_code_series()
+    {
+        using var store = new InfobaseStore(options => options
+            .WithConnectionString("Host=localhost")
+            .Register<Setting>()
+            .Catalog<Nomenclature>()
+            .Catalog<Unit>()
+            .Catalog<Job>()
+            .Catalog<Country>()
+            .Catalog<Partner>()
+            .Catalog<Package>()
+            .Catalog<Contract>());
+
+        Assert.Equal("""
+            CREATE SCHEMA IF NOT EXISTS "reg";
+            CREATE TABLE IF NOT EXISTS "reg"."settings" (
+                "key" text NOT NULL,
+                "value" text,
+                CONSTRAINT "pk_settings" PRIMARY KEY ("key")
+            );
+            CREATE SCHEMA IF NOT EXISTS "cat";
+            CREATE TABLE IF NOT EXISTS "cat"."nomenclature" (
+                "id" uuid NOT NULL,
+                "code" varchar(11),
+                "description" varchar(150),
+                "parent" uuid,
+                "is_group" boolean NOT NULL,
+                "deletion_mark" boolean NOT NULL,
+                "article" text,
+                "default_unit" uuid,
+                "service" boolean,
+                CONSTRAINT "pk_nomenclature" PRIMARY KEY ("id")
+            );
+            CREATE INDEX IF NOT EXISTS "ix_nomenclature_parent" ON "cat"."nomenclature" ("parent");
+            CREATE UNIQUE INDEX IF NOT EXISTS "ux_nomenclature_code" ON "cat"."nomenclature" ("code") NULLS NOT DISTINCT;
+            CREATE TABLE IF NOT EXISTS "cat"."units" (
+                "id" uuid NOT NULL,
+                "code" varchar(5),
+                "description" varchar(150),
+                "owner" uuid,
+                "deletion_mark" boolean NOT NULL,
+                "factor" numeric,
+                CONSTRAINT "pk_units" PRIMARY KEY ("id")
+            );
+            CREATE INDEX IF NOT EXISTS "ix_units_owner" ON "cat"."units" ("owner");
+            CREATE UNIQUE INDEX IF NOT EXISTS "ux_units_code" ON "cat"."units" ("owner", "code") NULLS NOT DISTINCT;
+            CREATE TABLE IF NOT EXISTS "cat"."jobs" (
+                "id" uuid NOT NULL,
+                "code" varchar(8),
+                "description" varchar(150),
+                "parent" uuid,
+                "deletion_mark" boolean NOT NULL,
+                "due" date,
+                CONSTRAINT "pk_jobs" PRIMARY KEY ("id")
+            );
+            CREATE INDEX IF NOT EXISTS "ix_jobs_parent" ON "cat"."jobs" ("parent");
+            CREATE UNIQUE INDEX IF NOT EXISTS "ux_jobs_code" ON "cat"."jobs" ("parent", "code") NULLS NOT DISTINCT;
+            CREATE TABLE IF NOT EXISTS "cat"."countries" (
+                "id" uuid NOT NULL,
+                "description" varchar(150),
+                "deletion_mark" boolean NOT NULL,
+                CONSTRAINT "pk_countries" PRIMARY KEY ("id")
+            );
+            CREATE TABLE IF NOT EXISTS "cat"."partners" (
+                "id" uuid NOT NULL,
+                "code" varchar(9),
+                "description" varchar(150),
+                "deletion_mark" boolean NOT NULL,
+                "manager_id" uuid,
+                CONSTRAINT "pk_partners" PRIMARY KEY ("id")
+            );
+            CREATE UNIQUE INDEX IF NOT EXISTS "ux_partners_code" ON "cat"."partners" ("code") NULLS NOT DISTINCT;
+            CREATE TABLE IF NOT EXISTS "cat"."packages" (
+                "id" uuid NOT NULL,
+                "description" varchar(150),
+                "owner" uuid,
+                "deletion_mark" boolean NOT NULL,
+                "pieces" integer,
+                CONSTRAINT "pk_packages" PRIMARY KEY ("id")
+            );
+            CREATE INDEX IF NOT EXISTS "ix_packages_owner" ON "cat"."packages" ("owner");
+            CREATE TABLE IF NOT EXISTS "cat"."contracts" (
+                "id" uuid NOT NULL,
+                "code" varchar(7),
+                "description" varchar(150),
+                "parent" uuid,
+                "is_group" boolean NOT NULL,
+                "owner" uuid,
+                "deletion_mark" boolean NOT NULL,
+                "signed" date,
+                CONSTRAINT "pk_contracts" PRIMARY KEY ("id")
+            );
+            CREATE INDEX IF NOT EXISTS "ix_contracts_parent" ON "cat"."contracts" ("parent");
+            CREATE INDEX IF NOT EXISTS "ix_contracts_owner" ON "cat"."contracts" ("owner");
+            CREATE UNIQUE INDEX IF NOT EXISTS "ux_contracts_code" ON "cat"."contracts" ("owner", "code") NULLS NOT DISTINCT;
+
+            """, store.Sql.CreateScript());
+    }
 }

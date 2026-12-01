@@ -1,10 +1,14 @@
+using System.Reflection;
+
 namespace Infobase.Registers;
 
 /// <summary>
 /// One register of a model: its record class, its table, its fields and the rules of its records.
 /// </summary>
-public sealed class RegisterDefinition
+public sealed class RegisterDefinition : IMappedType
 {
+    private IReadOnlyList<(string PropertyName, string ColumnName, PropertyInfo Property)>? _mappedProperties;
+
     internal RegisterDefinition(
         Type recordType,
         string name,
@@ -96,4 +100,9 @@ public sealed class RegisterDefinition
     /// register that keeps totals.
     /// </summary>
     public string QuotedTotalsTableName => $"{Naming.Quote("reg")}.{Naming.Quote(Name + "_totals")}";
+
+    Type IMappedType.ClrType => RecordType;
+
+    IReadOnlyList<(string PropertyName, string ColumnName, PropertyInfo Property)> IMappedType.MappedProperties =>
+        _mappedProperties ??= Fields.Select(stored => (stored.PropertyName, stored.ColumnName, stored.Property)).ToArray();
 }

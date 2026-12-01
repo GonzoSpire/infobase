@@ -3,36 +3,53 @@ using System.Data;
 using System.Data.Common;
 using System.Linq.Expressions;
 using System.Reflection;
+using Infobase.Catalogs;
 using Infobase.Registers;
 
 namespace Infobase;
 
 /// <summary>
 /// Reads the rows of a query into objects: a column fills the property whose name is the
-/// PascalCase form of the column name. Into a record class, a column of the register fills the
-/// field that stores it, whatever the name of its property: a custom <c>ColumnName</c> reads
-/// back. A property without a column keeps its default value.
+/// PascalCase form of the column name. Into a record class or an element class, a column of its
+/// table fills the field that stores it, whatever the name of its property: a custom
+/// <c>ColumnName</c> reads back. A property without a column keeps its default value.
 /// </summary>
 internal static class Materializer
 {
     private static readonly ConcurrentDictionary<Type, PropertyInfo[]> Properties = new();
 
-    // By record class: the columns of a register follow from the attributes of its class, whatever the store.
+    // By record class or element class: the columns of its table follow from the attributes of the class, whatever the store.
     private static readonly ConcurrentDictionary<Type, Dictionary<string, PropertyInfo>> FieldColumns = new();
 
     /// <summary>Reads every row of a reader into a new object.</summary>
     /// <param name="reader">The rows to read.</param>
     /// <param name="register">The register of the rows when they are records, or null for a class of the application.</param>
     /// <param name="cancellationToken">Cancels the reading.</param>
-    public static async Task<List<TRow>> ReadAsync<TRow>(DbDataReader reader, RegisterDefinition? register, CancellationToken cancellationToken)
+    public static Task<List<TRow>> ReadAsync<TRow>(DbDataReader reader, RegisterDefinition? register, CancellationToken cancellationToken) =>
+        ReadAsync<TRow>(reader, (IMappedType?)register, cancellationToken);
+
+    /// <summary>Reads every row of a reader into a new object.</summary>
+    /// <param name="reader">The rows to read.</param>
+    /// <param name="catalog">The catalog of the rows when they are elements, or null for a class of the application.</param>
+    /// <param name="cancellationToken">Cancels the reading.</param>
+    public static Task<List<TRow>> ReadAsync<TRow>(DbDataReader reader, CatalogDefinition? catalog, CancellationToken cancellationToken) =>
+        ReadAsync<TRow>(reader, (IMappedType?)catalog, cancellationToken);
+
+    /// <summary>
+    /// Reads every row of a reader into a new object.
+    /// </summary>
+    /// <param name="reader">The rows to read.</param>
+    /// <param name="mapped">The register or the catalog of the rows when they are records or elements, or null for a class of the application.</param>
+    /// <param name="cancellationToken">Cancels the reading.</param>
+    public static async Task<List<TRow>> ReadAsync<TRow>(DbDataReader reader, IMappedType? mapped, CancellationToken cancellationToken)
     {
         var properties = Properties.GetOrAdd(typeof(TRow), type =>
             type.GetProperties(BindingFlags.Public | BindingFlags.Instance)
                 .Where(property => property.GetMethod is { IsPublic: true } && property.SetMethod is { IsPublic: true })
                 .ToArray());
-        var fields = register is null
+        var fields = mapped is null
             ? null
-            : FieldColumns.GetOrAdd(register.RecordType, _ => register.Fields.ToDictionary(field => field.ColumnName, field => field.Property, StringComparer.Ordinal));
+            : FieldColumns.GetOrAdd(mapped.ClrType, _ => mapped.MappedProperties.ToDictionary(field => field.ColumnName, field => field.Property, StringComparer.Ordinal));
         var columns = new List<(int Ordinal, Action<object, object?> Set, Func<DbDataReader, object?> Read)>();
         for (var ordinal = 0; ordinal < reader.FieldCount; ordinal++)
         {
@@ -112,6 +129,6 @@ internal static class Materializer
         : type == typeof(DateTimeOffset) ? reader => reader.GetFieldValue<DateTimeOffset>(ordinal)
         : type == typeof(DateTime) ? reader => reader.GetFieldValue<DateTime>(ordinal)
         : type == typeof(DateOnly) ? reader => reader.GetFieldValue<DateOnly>(ordinal)
-        : throw new NotSupportedException($"The type '{type.Name}' cannot be read from a column of a register query.");
+        : throw new NotSupportedException($"The type '{type.Name}' cannot be read from a column of a query of a register or of a catalog.");
     }
 }

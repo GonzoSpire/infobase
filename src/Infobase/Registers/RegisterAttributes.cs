@@ -45,20 +45,15 @@ public sealed class AccumulationRegisterAttribute(string name) : Attribute
 }
 
 /// <summary>
-/// Base of the attributes that map a property of a record to a column of the table of its
-/// register: a dimension, a resource or a requisite.
+/// Base of the attributes that give a property of a record its role in the register and map it
+/// to a column of the table of the register: a dimension or a resource. A requisite is
+/// <see cref="RequisiteAttribute"/>, which a record and an element share.
 /// </summary>
 [AttributeUsage(AttributeTargets.Property, Inherited = false)]
-public abstract class RegisterFieldAttribute : Attribute
+public abstract class RegisterFieldAttribute : FieldAttribute
 {
     /// <summary>Role of the field in the register.</summary>
     public abstract RegisterFieldKind Kind { get; }
-
-    /// <summary>Column name. The snake_case form of the property name by default.</summary>
-    public string? ColumnName { get; init; }
-
-    /// <summary>PostgreSQL type of the column. Derived from the type of the property by default.</summary>
-    public string? SqlType { get; init; }
 }
 
 /// <summary>A dimension of a register: part of the key of a record and the grouping of the virtual tables.</summary>
@@ -73,11 +68,4 @@ public sealed class ResourceAttribute : RegisterFieldAttribute
 {
     /// <inheritdoc />
     public override RegisterFieldKind Kind => RegisterFieldKind.Resource;
-}
-
-/// <summary>A requisite of a register: additional data of a record that takes no part in calculations.</summary>
-public sealed class RequisiteAttribute : RegisterFieldAttribute
-{
-    /// <inheritdoc />
-    public override RegisterFieldKind Kind => RegisterFieldKind.Requisite;
 }
