@@ -8,13 +8,25 @@ public sealed class RegisterSetTests
 {
     private static readonly DateTimeOffset March15HalfPastTen = new(2026, 3, 15, 10, 30, 45, 678, TimeSpan.Zero);
 
+    // Two text dimensions: a key is built from their values, which can hold anything.
+    [InformationRegister("labels")]
+    private sealed class Label : InformationRecord
+    {
+        [Dimension]
+        public string First { get; set; } = string.Empty;
+
+        [Dimension]
+        public string Second { get; set; } = string.Empty;
+    }
+
     private static InfobaseStore CreateStore() => new(options => options
         .WithConnectionString("Host=localhost")
         .Register<Price>()
         .Register<DocumentPrice>()
         .Register<Setting>()
         .Register<StockMovement>()
-        .Register<BatchStockMovement>());
+        .Register<BatchStockMovement>()
+        .Register<Label>());
 
     // The session is never connected: a set is prepared and checked before the database is touched.
     private static InfobaseSession OpenSession(InfobaseStore store) => new(new NpgsqlConnection("Host=localhost"), store);
@@ -89,6 +101,20 @@ public sealed class RegisterSetTests
     }
 
     [Fact]
+    public async Task Two_records_with_one_key_cannot_be_in_one_set_of_a_register_without_periodicity()
+    {
+        await using var store = CreateStore();
+        await using var session = OpenSession(store);
+        var set = new RegisterSet<Setting>();
+        set.Records.Add(new Setting { Key = "currency", Value = "BYN", Period = March15HalfPastTen });
+        // The table has no period column, so another period does not make another key.
+        set.Records.Add(new Setting { Key = "currency", Value = "USD", Period = March15HalfPastTen.AddDays(1) });
+
+        Assert.Contains("more than one record with the same dimensions",
+            Assert.Throws<InvalidOperationException>(() => session.Prepare(store.Model.Get<Setting>(), set)).Message);
+    }
+
+    [Fact]
     public async Task A_register_without_periodicity_keeps_the_period_of_its_records_untouched()
     {
         await using var store = CreateStore();
@@ -113,6 +139,37 @@ public sealed class RegisterSetTests
         var error = Assert.Throws<InvalidOperationException>(() => session.Prepare(store.Model.Get<BatchStockMovement>(), set));
 
         Assert.Contains("keeps totals, and a dimension of its records cannot be null: 'Store' of record 2 is", error.Message);
+    }
+
+    [Fact]
+    public async Task A_record_with_a_null_dimension_cannot_be_written_to_a_register_with_independent_write()
+    {
+        await using var store = CreateStore();
+        await using var session = OpenSession(store);
+        var set = new RegisterSet<Setting>();
+        set.Records.Add(new Setting { Key = "currency", Value = "BYN" });
+        set.Records.Add(new Setting { Key = null!, Value = "USD" });
+
+        var error = Assert.Throws<InvalidOperationException>(() => session.Prepare(store.Model.Get<Setting>(), set));
+
+        Assert.Contains("has independent write mode, and a dimension of its records cannot be null: 'Key' of record 2 is", error.Message);
+    }
+
+    [Fact]
+    public async Task Two_records_whose_keys_read_alike_are_not_doubles()
+    {
+        await using var store = CreateStore();
+        await using var session = OpenSession(store);
+        var separator = "\u001f";
+        var set = new RegisterSet<Label>();
+        // The key of a record is joined with the separator. Read as three parts, both of these keys are x, y, z:
+        // only the length of every part tells them apart.
+        set.Records.Add(new Label { First = "x" + separator + "String:y", Second = "z" });
+        set.Records.Add(new Label { First = "x", Second = "y" + separator + "String:z" });
+
+        session.Prepare(store.Model.Get<Label>(), set);
+
+        Assert.Equal(2, set.Records.Count);
     }
 }
 

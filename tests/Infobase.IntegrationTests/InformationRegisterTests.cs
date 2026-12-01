@@ -178,6 +178,38 @@ public sealed class InformationRegisterTests(PostgresFixture fixture)
     }
 
     [Fact]
+    public async Task A_set_of_a_register_without_periodicity_with_two_records_of_one_key_writes_nothing()
+    {
+        Assert.SkipUnless(fixture.Available, "PostgreSQL is not available");
+        await using var store = fixture.CreateStore();
+        await using var session = await store.OpenSessionAsync(Ct);
+        var key = "currency-" + Guid.NewGuid().ToString("N");
+        await session.WriteAsync(TestSupport.Settings(new Setting { Key = key, Value = "one" }), Ct);
+
+        var set = TestSupport.Settings(new Setting { Key = key, Value = "two" }, new Setting { Key = key, Value = "three" });
+        var error = await Assert.ThrowsAsync<InvalidOperationException>(() => session.WriteAsync(set, Ct));
+
+        Assert.Contains("more than one record with the same dimensions", error.Message);
+        Assert.Equal("one", Assert.Single(await session.RecordsAsync<Setting>(x => x.Key == key, Ct)).Value);
+    }
+
+    [Fact]
+    public async Task A_record_with_a_null_dimension_writes_nothing()
+    {
+        Assert.SkipUnless(fixture.Available, "PostgreSQL is not available");
+        await using var store = fixture.CreateStore();
+        await using var session = await store.OpenSessionAsync(Ct);
+        var key = "currency-" + Guid.NewGuid().ToString("N");
+        await session.WriteAsync(TestSupport.Settings(new Setting { Key = key, Value = "one" }), Ct);
+
+        var set = TestSupport.Settings(new Setting { Key = key, Value = "two" }, new Setting { Key = null!, Value = "three" });
+        var error = await Assert.ThrowsAsync<InvalidOperationException>(() => session.WriteAsync(set, Ct));
+
+        Assert.Contains("a dimension of its records cannot be null: 'Key' of record 2 is", error.Message);
+        Assert.Equal("one", Assert.Single(await session.RecordsAsync<Setting>(x => x.Key == key, Ct)).Value);
+    }
+
+    [Fact]
     public async Task Writing_the_set_of_a_recorder_replaces_its_records()
     {
         Assert.SkipUnless(fixture.Available, "PostgreSQL is not available");

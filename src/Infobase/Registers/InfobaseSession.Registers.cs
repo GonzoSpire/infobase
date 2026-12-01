@@ -18,6 +18,11 @@ public sealed partial class InfobaseSession
     /// keeps totals gets them corrected by the difference between the records of the set and the
     /// records they replace.
     /// </summary>
+    /// <exception cref="InvalidOperationException">
+    /// The set cannot be written: a register subordinate to a recorder has no <c>Recorder</c>, an
+    /// independent register has one, two records share one key, or a dimension of a record is null
+    /// where the register has independent write mode or keeps totals. Nothing reaches the database.
+    /// </exception>
     public async Task WriteAsync<T>(RegisterSet<T> set, CancellationToken cancellationToken = default)
         where T : InformationRecord
     {
@@ -174,7 +179,7 @@ public sealed partial class InfobaseSession
 
             if (register.HasTotals)
             {
-                RequireDimensions(register, records);
+                RequireDimensions(register, records, "keeps totals");
             }
 
             return;
@@ -185,28 +190,35 @@ public sealed partial class InfobaseSession
             throw new InvalidOperationException($"The register '{register.Name}' has independent write mode: its records have no recorder.");
         }
 
-        if (register.IsPeriodic)
+        RequireDimensions(register, records, "has independent write mode");
+
+        // A double key would reach the primary key of the table in the middle of the write: the set is checked
+        // first, whatever the periodicity.
+        var keys = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var record in records)
         {
-            var keys = new HashSet<string>(StringComparer.Ordinal);
-            foreach (var record in records)
+            if (register.IsPeriodic)
             {
                 record.Period = RegisterPeriod.Normalize(register.Periodicity, record.Period, _store.TimeZone);
                 record.Recorder = null;
                 record.LineNumber = 0;
-                if (!keys.Add(Key(register, record)))
-                {
-                    throw new InvalidOperationException(
-                        $"The set has more than one record with the period {record.Period:O} and the same dimensions: one key, one record.");
-                }
+            }
+
+            if (!keys.Add(Key(register, record)))
+            {
+                throw new InvalidOperationException(register.IsPeriodic
+                    ? $"The set has more than one record with the period {record.Period:O} and the same dimensions: one key, one record."
+                    : "The set has more than one record with the same dimensions: one key, one record.");
             }
         }
     }
 
     /// <summary>
-    /// The totals are kept per combination of dimensions, and a combination with a NULL dimension
-    /// would have no row to correct: the database is not touched with such a record.
+    /// A null in a dimension of a record is refused before the database is touched: the dimensions
+    /// of a register with independent write mode are its key columns, and a register that keeps
+    /// totals has no row of totals for a combination with a NULL dimension.
     /// </summary>
-    private static void RequireDimensions(RegisterDefinition register, IReadOnlyList<InformationRecord> records)
+    private static void RequireDimensions(RegisterDefinition register, IReadOnlyList<InformationRecord> records, string why)
     {
         for (var index = 0; index < records.Count; index++)
         {
@@ -215,7 +227,7 @@ public sealed partial class InfobaseSession
                 if (field.Property.GetValue(records[index]) is null)
                 {
                     throw new InvalidOperationException(
-                        $"The register '{register.Name}' keeps totals, and a dimension of its records cannot be null: "
+                        $"The register '{register.Name}' {why}, and a dimension of its records cannot be null: "
                         + $"'{field.PropertyName}' of record {index + 1} is.");
                 }
             }
@@ -409,17 +421,21 @@ public sealed partial class InfobaseSession
         await command.ExecuteNonQueryAsync(cancellationToken);
     }
 
-    /// <summary>The key of a record of a register with independent write mode: its period and its dimensions.</summary>
+    /// <summary>
+    /// The key of a record of a register with independent write mode: its period and its dimensions.
+    /// Without a periodicity the table has no period column, and the period of a record is no part of its key.
+    /// The dimensions are not null: <see cref="RequireDimensions"/> ran over the set.
+    /// </summary>
     private static string Key(RegisterDefinition register, InformationRecord record)
     {
         var parts = new string[register.Dimensions.Count + 1];
-        parts[0] = record.Period.UtcTicks.ToString(CultureInfo.InvariantCulture);
+        parts[0] = register.IsPeriodic ? record.Period.UtcTicks.ToString(CultureInfo.InvariantCulture) : string.Empty;
         for (var index = 0; index < register.Dimensions.Count; index++)
         {
-            var value = register.Dimensions[index].Property.GetValue(record);
-            parts[index + 1] = value is null
-                ? "\0"
-                : value.GetType().Name + ":" + Convert.ToString(value, CultureInfo.InvariantCulture);
+            var value = register.Dimensions[index].Property.GetValue(record)!;
+            var text = value.GetType().Name + ":" + Convert.ToString(value, CultureInfo.InvariantCulture);
+            // The length ends a part where it says, whatever a text dimension holds: two keys that read alike are two keys.
+            parts[index + 1] = text.Length + ":" + text;
         }
 
         return string.Join("\u001f", parts);
