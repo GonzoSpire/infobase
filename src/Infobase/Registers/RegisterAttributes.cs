@@ -4,7 +4,12 @@ namespace Infobase.Registers;
 [AttributeUsage(AttributeTargets.Class, Inherited = false)]
 public sealed class InformationRegisterAttribute(string name) : Attribute
 {
-    /// <summary>Table name in the schema <c>reg</c>: a lowercase letter, then lowercase letters, digits or underscores.</summary>
+    /// <summary>
+    /// Table name in the schema <c>reg</c>: a lowercase letter, then lowercase letters, digits or
+    /// underscores, up to 59 characters. A periodic register with dimensions has an index
+    /// <c>ix_&lt;name&gt;_dims</c> too: keep the name to 55 characters, as PostgreSQL cuts an
+    /// identifier at 63 bytes.
+    /// </summary>
     public string Name { get; } = name;
 
     /// <summary>Periodicity of the register. Periods of written records are rounded down to it.</summary>
@@ -18,7 +23,12 @@ public sealed class InformationRegisterAttribute(string name) : Attribute
 [AttributeUsage(AttributeTargets.Class, Inherited = false)]
 public sealed class AccumulationRegisterAttribute(string name) : Attribute
 {
-    /// <summary>Table name in the schema <c>reg</c>: a lowercase letter, then lowercase letters, digits or underscores.</summary>
+    /// <summary>
+    /// Table name in the schema <c>reg</c>: a lowercase letter, then lowercase letters, digits or
+    /// underscores, up to 59 characters. An accumulation register is always periodic, so with
+    /// dimensions it has an index <c>ix_&lt;name&gt;_dims</c>: keep the name to 55 characters, as
+    /// PostgreSQL cuts an identifier at 63 bytes.
+    /// </summary>
     public string Name { get; } = name;
 
     /// <summary>Balance or turnover. Balance by default.</summary>

@@ -181,7 +181,7 @@ The schema `reg`, one table per register. The columns `period`, `recorder`, `lin
 | Information register with independent write mode | The period and the dimensions: the key of a record |
 | Information register subordinate to a recorder, accumulation register | `recorder`, `line_number` |
 
-Periodic registers get an index on the dimensions and the period. A register with totals gets its table `reg.<name>_totals` and an index `ix_<name>_period` on the period of its records. `EnsureCreated` is safe to run again; for managed migrations take `store.Sql.CreateScript()`.
+Periodic registers with dimensions get an index `ix_<name>_dims` on the dimensions and the period. PostgreSQL gives an identifier 63 bytes, so keep the name of such a register to 55 characters: with a longer one the server cuts the name of the index. A register with totals gets its table `reg.<name>_totals` and an index `ix_<name>_period` on the period of its records, and refuses a name longer than 50 characters. `EnsureCreated` is safe to run again; for managed migrations take `store.Sql.CreateScript()`.
 
 ## Differences from 1C
 
