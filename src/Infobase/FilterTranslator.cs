@@ -8,12 +8,35 @@ namespace Infobase;
 /// Translates a condition over the fields of a record into SQL: comparisons, AND, OR, NOT,
 /// arithmetic, comparisons with null, <c>Contains</c> of a list or an array, <c>Contains</c>,
 /// <c>StartsWith</c> and <c>EndsWith</c> of a string and <c>Equals</c>. Values become parameters.
+/// A condition over the columns a statement answers is translated the same way, and a grouping
+/// of a virtual table becomes the dimensions it names.
 /// </summary>
 internal static class FilterTranslator
 {
     /// <summary>Appends the condition in parentheses to the SQL.</summary>
     public static void Append(SqlText sql, RegisterDefinition register, LambdaExpression filter) =>
-        new Visitor(sql, register, filter.Parameters[0]).Visit(filter.Body);
+        new Visitor(sql, filter.Parameters[0], propertyName => Naming.Quote(StoredColumn(register, propertyName))).Visit(filter.Body);
+
+    /// <summary>
+    /// Appends a condition over the columns a statement answers, in parentheses. A property of a
+    /// record class is the column of its field, as a reader fills it; a property of any other
+    /// class is the column of the snake_case form of its name. A property without a column among
+    /// those of the statement is rejected.
+    /// </summary>
+    /// <param name="sql">The SQL of the statement; its parameters come first.</param>
+    /// <param name="register">The register whose records the statement reads.</param>
+    /// <param name="row">The register of the class of the rows, when it is a record class; null for a row class.</param>
+    /// <param name="columns">The columns of the statement, each with the expression its last SELECT calculates it by.</param>
+    /// <param name="of">What the statement answers, for its message: "balance".</param>
+    /// <param name="condition">The condition over the columns.</param>
+    internal static void AppendOverColumns(
+        SqlText sql,
+        RegisterDefinition register,
+        RegisterDefinition? row,
+        IReadOnlyList<(string Column, string Expression)> columns,
+        string of,
+        LambdaExpression condition) =>
+        new Visitor(sql, condition.Parameters[0], propertyName => OutputColumn(register, row, columns, of, propertyName)).Visit(condition.Body);
 
     /// <summary>
     /// Whether a condition speaks of the dimensions of the record alone. Such a condition selects
@@ -26,13 +49,100 @@ internal static class FilterTranslator
         return detector.OnlyDimensions;
     }
 
-    private sealed class Visitor(SqlText sql, RegisterDefinition register, ParameterExpression parameter) : ExpressionVisitor
+    /// <summary>
+    /// The dimensions a grouping names, in their order: a dimension of the record,
+    /// <c>x => x.Warehouse</c>, or an object of dimensions, <c>x => new { x.Warehouse, x.Kind }</c>.
+    /// An object without a member names none: the rows are the totals of the whole register.
+    /// </summary>
+    /// <exception cref="NotSupportedException">
+    /// The grouping is anything else, names a property that is not a dimension, or names a dimension twice.
+    /// </exception>
+    internal static List<RegisterField> Dimensions(RegisterDefinition register, LambdaExpression grouping)
+    {
+        const string only = "Only a dimension of the record, or an object of dimensions, can group the rows of a virtual table";
+        IEnumerable<Expression> members = WithoutConversion(grouping.Body) switch
+        {
+            MemberExpression member => [member],
+            NewExpression construction => construction.Arguments,
+            var other => throw new NotSupportedException($"{only}: {other}."),
+        };
+
+        var dimensions = new List<RegisterField>();
+        foreach (var member in members)
+        {
+            if (WithoutConversion(member) is not MemberExpression { Expression: var owner } property || owner != grouping.Parameters[0])
+            {
+                throw new NotSupportedException($"{only}: {member}.");
+            }
+
+            var name = property.Member.Name;
+            var dimension = register.Dimensions.FirstOrDefault(field => field.PropertyName == name)
+                ?? throw new NotSupportedException(
+                    $"'{name}' is not a dimension of the register '{register.Name}': a virtual table is grouped by dimensions alone.");
+            if (dimensions.Contains(dimension))
+            {
+                throw new NotSupportedException($"The dimension '{name}' of the register '{register.Name}' is named twice in its grouping.");
+            }
+
+            dimensions.Add(dimension);
+        }
+
+        return dimensions;
+    }
+
+    /// <summary>The column that stores a property of a record: a standard one, or a field.</summary>
+    private static string StoredColumn(RegisterDefinition register, string propertyName) =>
+        propertyName switch
+        {
+            nameof(InformationRecord.Period) when register.IsPeriodic => "period",
+            nameof(InformationRecord.Recorder) when register.HasRecorder => "recorder",
+            nameof(InformationRecord.LineNumber) when register.HasRecorder => "line_number",
+            nameof(AccumulationRecord.Movement) when register.HasMovement => "movement",
+            _ => register.Fields.FirstOrDefault(field => field.PropertyName == propertyName)?.ColumnName
+                ?? throw new NotSupportedException(
+                    $"'{propertyName}' is not a stored field of the register '{register.Name}' and cannot be used in its condition."),
+        };
+
+    /// <summary>
+    /// The expression of a column of a statement as a property names it. A record class speaks of
+    /// the columns of its register, whatever its properties are called; a row class, of the column
+    /// of its name: as a reader fills the one and the other. A column calculated by an expression
+    /// is parenthesized, as a comparison needs it whole.
+    /// </summary>
+    private static string OutputColumn(
+        RegisterDefinition register,
+        RegisterDefinition? row,
+        IReadOnlyList<(string Column, string Expression)> columns,
+        string of,
+        string propertyName)
+    {
+        var column = row is null ? Naming.SnakeCase(propertyName) : StoredColumn(row, propertyName);
+        foreach (var candidate in columns)
+        {
+            if (candidate.Column == column)
+            {
+                return candidate.Expression.Contains(' ') ? $"({candidate.Expression})" : candidate.Expression;
+            }
+        }
+
+        var names = string.Join(", ", columns.Select(candidate => $"'{candidate.Column}'"));
+        throw new NotSupportedException(
+            $"'{propertyName}' is not a column of the {of} of the register '{register.Name}': its columns are {names}.");
+    }
+
+    // A value typed as an object carries a conversion to it: the expression under the conversion is what was written.
+    private static Expression WithoutConversion(Expression expression) =>
+        expression is UnaryExpression { NodeType: ExpressionType.Convert or ExpressionType.ConvertChecked } conversion
+            ? conversion.Operand
+            : expression;
+
+    private sealed class Visitor(SqlText sql, ParameterExpression parameter, Func<string, string> column) : ExpressionVisitor
     {
         private SqlText Sql { get; } = sql;
 
-        private RegisterDefinition Register { get; } = register;
-
         private ParameterExpression Parameter { get; } = parameter;
+
+        private Func<string, string> Column { get; } = column;
 
         protected override Expression VisitBinary(BinaryExpression node)
         {
@@ -99,7 +209,7 @@ internal static class FilterTranslator
         {
             if (node.Expression == Parameter)
             {
-                AppendColumn(node.Member.Name);
+                Sql.Append(Column(node.Member.Name));
             }
             else if (ReferencesParameter(node))
             {
@@ -197,21 +307,6 @@ internal static class FilterTranslator
             Sql.Append(value is null ? (op == " = " ? " IS NULL" : " IS NOT NULL") : op + Sql.Param(value));
             Sql.Append(')');
             return node;
-        }
-
-        private void AppendColumn(string propertyName)
-        {
-            var column = propertyName switch
-            {
-                nameof(InformationRecord.Period) when Register.IsPeriodic => "period",
-                nameof(InformationRecord.Recorder) when Register.HasRecorder => "recorder",
-                nameof(InformationRecord.LineNumber) when Register.HasRecorder => "line_number",
-                nameof(AccumulationRecord.Movement) when Register.HasMovement => "movement",
-                _ => Register.Fields.FirstOrDefault(field => field.PropertyName == propertyName)?.ColumnName
-                    ?? throw new NotSupportedException(
-                        $"'{propertyName}' is not a stored field of the register '{Register.Name}' and cannot be used in its condition."),
-            };
-            Sql.Append(Naming.Quote(column));
         }
 
         private static Expression? ContainsSource(MethodCallExpression node)

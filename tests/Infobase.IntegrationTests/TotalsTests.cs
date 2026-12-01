@@ -251,9 +251,9 @@ public sealed class TotalsTests(PostgresFixture fixture)
         var goods = await WriteGoodsAsync(store, session);
         var march = store.Local(2026, 3, 1);
 
-        var balance = await session.BalanceAsync<MonthlyStockMovement>(march, x => x.Warehouse == goods.Warehouse, Ct);
+        var balance = await session.BalanceAsync<MonthlyStockMovement>(march, x => x.Warehouse == goods.Warehouse, cancellationToken: Ct);
         var narrowed = await session.BalanceAsync<MonthlyStockMovement>(
-            march, x => x.Warehouse == goods.Warehouse && x.Nomenclature == goods.Lenses, Ct);
+            march, x => x.Warehouse == goods.Warehouse && x.Nomenclature == goods.Lenses, cancellationToken: Ct);
 
         // The totals of the interval answer a condition over the dimensions: they carry whole combinations.
         Assert.Equal(
@@ -263,7 +263,7 @@ public sealed class TotalsTests(PostgresFixture fixture)
 
         // A condition over anything else sums the movements: only the incomes are left, 10 lenses and 5 frames.
         var incomes = await session.BalanceAsync<MonthlyStockMovement>(
-            march, x => x.Warehouse == goods.Warehouse && x.Movement == MovementType.Income, Ct);
+            march, x => x.Warehouse == goods.Warehouse && x.Movement == MovementType.Income, cancellationToken: Ct);
         Assert.Equal(
             new[] { (goods.Lenses, 10m), (goods.Frames, 5m) }.Order().ToArray(),
             incomes.Select(row => (row.Nomenclature, row.Quantity)).Order().ToArray());
@@ -278,7 +278,7 @@ public sealed class TotalsTests(PostgresFixture fixture)
         var goods = await WriteGoodsAsync(store, session);
 
         var rows = await session.BalanceAndTurnoversAsync<MonthlyStockMovement, StockFlowRow>(
-            store.Local(2026, 2, 1), store.Local(2026, 3, 1), TurnoverPeriodicity.None, x => x.Warehouse == goods.Warehouse, Ct);
+            store.Local(2026, 2, 1), store.Local(2026, 3, 1), TurnoverPeriodicity.None, x => x.Warehouse == goods.Warehouse, cancellationToken: Ct);
 
         var lenses = Assert.Single(rows, row => row.Nomenclature == goods.Lenses);
         var frames = Assert.Single(rows, row => row.Nomenclature == goods.Frames);
@@ -289,6 +289,37 @@ public sealed class TotalsTests(PostgresFixture fixture)
             (lenses.AmountBalanceBegin, lenses.AmountIncome, lenses.AmountExpense, lenses.AmountTurnover, lenses.AmountBalanceEnd));
         Assert.Equal((0m, 5m, 0m, 5m, 5m),
             (frames.QuantityBalanceBegin, frames.QuantityIncome, frames.QuantityExpense, frames.QuantityTurnover, frames.QuantityBalanceEnd));
+    }
+
+    [Fact]
+    public async Task A_balance_grouped_by_a_part_of_the_dimensions_is_answered_from_the_totals()
+    {
+        Assert.SkipUnless(fixture.Available, "PostgreSQL is not available");
+        await using var store = fixture.CreateStore();
+        await using var session = await store.OpenSessionAsync(Ct);
+        var goods = await WriteGoodsAsync(store, session);
+        var march = store.Local(2026, 3, 1);
+
+        // January: 10 lenses come in. February: 4 go out, and 5 frames come in. March: 6 lenses go out.
+        var byWarehouse = Assert.Single(await session.BalanceAsync<MonthlyStockMovement>(
+            march, x => x.Warehouse == goods.Warehouse, grouping: x => x.Warehouse, cancellationToken: Ct));
+        var many = await session.BalanceAsync<MonthlyStockMovement>(
+            march, x => x.Warehouse == goods.Warehouse, having: x => x.Quantity > 5m, cancellationToken: Ct);
+
+        // The totals are kept per nomenclature, and sum to the balance of the warehouse.
+        Assert.Equal((11m, 110m), (byWarehouse.Quantity, byWarehouse.Amount));
+
+        // A condition over the columns compares the balance of a row: the 6 lenses, not the 5 frames.
+        Assert.Equal(goods.Lenses, Assert.Single(many).Nomenclature);
+
+        var flows = await session.BalanceAndTurnoversAsync<MonthlyStockMovement, WarehouseFlowRow>(
+            store.Local(2026, 2, 1), store.Local(2026, 4, 1), TurnoverPeriodicity.Month, x => x.Warehouse == goods.Warehouse,
+            grouping: x => x.Warehouse, cancellationToken: Ct);
+
+        Assert.Equal(new[] { store.Local(2026, 2, 1), store.Local(2026, 3, 1) }, flows.Select(row => row.Period).ToArray());
+        Assert.Equal(
+            new[] { (10m, 5m, 4m, 1m, 11m), (11m, 0m, 6m, -6m, 5m) },
+            flows.Select(row => (row.QuantityBalanceBegin, row.QuantityIncome, row.QuantityExpense, row.QuantityTurnover, row.QuantityBalanceEnd)).ToArray());
     }
 
     [Fact]
@@ -320,16 +351,16 @@ public sealed class TotalsTests(PostgresFixture fixture)
         await session.WriteAsync(TestSupport.BatchStock(store.Local(2026, 3, 11, 9, 0), Guid.NewGuid(), TestSupport.BatchExpense("central", nomenclature, 1m)), Ct);
         await session.RecalculateTotalsAsync<BatchStockMovement>(cancellationToken: Ct);
 
-        Assert.Empty(await session.BalanceAsync<BatchStockMovement>(store.Local(2026, 3, 10), central, Ct));
-        Assert.Equal(3m, Assert.Single(await session.BalanceAsync<BatchStockMovement>(store.Local(2026, 3, 11), central, Ct)).Quantity);
-        Assert.Equal(2m, Assert.Single(await session.BalanceAsync<BatchStockMovement>(store.Local(2026, 3, 12), central, Ct)).Quantity);
+        Assert.Empty(await session.BalanceAsync<BatchStockMovement>(store.Local(2026, 3, 10), central, cancellationToken: Ct));
+        Assert.Equal(3m, Assert.Single(await session.BalanceAsync<BatchStockMovement>(store.Local(2026, 3, 11), central, cancellationToken: Ct)).Quantity);
+        Assert.Equal(2m, Assert.Single(await session.BalanceAsync<BatchStockMovement>(store.Local(2026, 3, 12), central, cancellationToken: Ct)).Quantity);
 
         await session.WriteAsync(TestSupport.BatchStock(store.Local(2026, 3, 12, 12, 0), Guid.NewGuid(), TestSupport.BatchIncome("central", nomenclature, 5m)), Ct);
 
         // The start of the 12th is a boundary: the income of that day is still ahead of it.
-        Assert.Equal(2m, Assert.Single(await session.BalanceAsync<BatchStockMovement>(store.Local(2026, 3, 12), central, Ct)).Quantity);
-        Assert.Equal(7m, Assert.Single(await session.BalanceAsync<BatchStockMovement>(store.Local(2026, 3, 12, 13, 0), central, Ct)).Quantity);
-        Assert.Equal(7m, Assert.Single(await session.BalanceAsync<BatchStockMovement>(store.Local(2026, 3, 13), central, Ct)).Quantity);
+        Assert.Equal(2m, Assert.Single(await session.BalanceAsync<BatchStockMovement>(store.Local(2026, 3, 12), central, cancellationToken: Ct)).Quantity);
+        Assert.Equal(7m, Assert.Single(await session.BalanceAsync<BatchStockMovement>(store.Local(2026, 3, 12, 13, 0), central, cancellationToken: Ct)).Quantity);
+        Assert.Equal(7m, Assert.Single(await session.BalanceAsync<BatchStockMovement>(store.Local(2026, 3, 13), central, cancellationToken: Ct)).Quantity);
     }
 
     [Fact]
@@ -376,7 +407,7 @@ public sealed class TotalsTests(PostgresFixture fixture)
         Assert.Equal(
             new[] { (store.Local(2026, 3, 11), 3m), (store.Local(2026, 3, 12), 3m), (DayHorizon(store), 0m) },
             (await DailyTotalsAsync(session, item)).Select(row => (row.Period, row.Quantity)).ToArray());
-        Assert.Empty(await session.BalanceAsync<BatchStockMovement>(store.Local(2026, 3, 13), central, Ct));
+        Assert.Empty(await session.BalanceAsync<BatchStockMovement>(store.Local(2026, 3, 13), central, cancellationToken: Ct));
 
         // The interval of today is closed again: the horizon falls back to the 12th of March.
         var current = RegisterPeriod.Normalize(RegisterPeriodicity.Day, DateTimeOffset.UtcNow, store.TimeZone);
@@ -388,7 +419,7 @@ public sealed class TotalsTests(PostgresFixture fixture)
         Assert.Equal(
             new[] { (store.Local(2026, 3, 11), 3m), (store.Local(2026, 3, 12), 3m), (DayHorizon(store), 1m) },
             (await DailyTotalsAsync(session, item)).Select(row => (row.Period, row.Quantity)).ToArray());
-        Assert.Equal(1m, Assert.Single(await session.BalanceAsync<BatchStockMovement>(DateTimeOffset.UtcNow.AddMinutes(1), central, Ct)).Quantity);
+        Assert.Equal(1m, Assert.Single(await session.BalanceAsync<BatchStockMovement>(DateTimeOffset.UtcNow.AddMinutes(1), central, cancellationToken: Ct)).Quantity);
     }
 
     [Fact]
@@ -410,7 +441,7 @@ public sealed class TotalsTests(PostgresFixture fixture)
             "SELECT \"period\", \"store\", \"nomenclature\", \"quantity\" FROM \"reg\".\"batch_stock_totals\" WHERE \"nomenclature\" = @p ORDER BY \"period\"",
             [new NpgsqlParameter("@p", nomenclature)]), Ct);
         Assert.Equal(new[] { store.Local(2026, 3, 11), store.Local(2026, 3, 12) }, rows.Take(2).Select(row => row.Period).ToArray());
-        Assert.Equal(3m, Assert.Single(await session.BalanceAsync<BatchStockMovement>(store.Local(2026, 3, 11), central, Ct)).Quantity);
+        Assert.Equal(3m, Assert.Single(await session.BalanceAsync<BatchStockMovement>(store.Local(2026, 3, 11), central, cancellationToken: Ct)).Quantity);
     }
 
     [Fact]
@@ -539,7 +570,7 @@ public sealed class TotalsTests(PostgresFixture fixture)
         session.WriteAsync(TestSupport.MonthlyStock(period, Guid.NewGuid(), records), Ct);
 
     private static Task<IReadOnlyList<MonthlyStockMovement>> BalanceAsync(InfobaseSession session, DateTimeOffset moment, Guid warehouse) =>
-        session.BalanceAsync<MonthlyStockMovement>(moment, x => x.Warehouse == warehouse, Ct);
+        session.BalanceAsync<MonthlyStockMovement>(moment, x => x.Warehouse == warehouse, cancellationToken: Ct);
 
     private static Task<IReadOnlyList<MonthlyTotalsRow>> TotalsAsync(InfobaseSession session, Guid warehouse) =>
         session.QueryAsync<MonthlyTotalsRow>(new SqlStatement("""

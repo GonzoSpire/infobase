@@ -61,39 +61,51 @@ public sealed partial class InfobaseSqlBuilder
         Slice(_model.Get(typeof(T), RegisterKind.Information), moment, last: false, condition);
 
     /// <summary>
-    /// The balances of a balance register: for every combination of dimensions the resources
-    /// carry the sum of the incomes minus the expenses with a period not after the moment. A
-    /// combination where every balance is zero is absent. When the register keeps totals and the
-    /// condition is over the dimensions alone, the balance is read from the totals of the interval
-    /// of the moment and the movements since the start of the interval.
+    /// The balances of a balance register: for every combination of the dimensions of its
+    /// grouping, all of them by default, the resources carry the sum of the incomes minus the
+    /// expenses with a period not after the moment. A combination where every balance is zero is
+    /// absent. When the register keeps totals and the condition is over the dimensions alone, the
+    /// balance is read from the totals of the interval of the moment and the movements since the
+    /// start of the interval. A condition over the columns leaves out the rows that do not match it.
     /// </summary>
-    public SqlStatement Balance<T>(RegisterMoment moment, Expression<Func<T, bool>>? condition = null)
+    /// <exception cref="NotSupportedException">
+    /// The grouping names a property that is not a dimension of the register, or the condition
+    /// over the columns a property that is not a column of the balance.
+    /// </exception>
+    public SqlStatement Balance<T>(
+        RegisterMoment moment,
+        Expression<Func<T, bool>>? condition = null,
+        Expression<Func<T, object?>>? grouping = null,
+        Expression<Func<T, bool>>? having = null)
         where T : AccumulationRecord
     {
         var register = BalanceRegister(typeof(T), nameof(Balance));
+        var dimensions = Grouped(register, grouping);
         var sql = new SqlText();
         var period = sql.Param(moment.Value);
 
-        var outer = new List<string>();
-        outer.AddRange(register.Dimensions.Select(field => field.QuotedColumnName));
-        outer.Add($"{period} AS \"period\"");
-        outer.AddRange(register.Resources.Select(field => field.QuotedColumnName));
+        var columns = new List<(string Column, string Expression)>();
+        columns.AddRange(dimensions.Select(field => (field.ColumnName, field.QuotedColumnName)));
+        columns.Add(("period", period));
+        columns.AddRange(register.Resources.Select(field => (field.ColumnName, field.QuotedColumnName)));
 
-        sql.Append("SELECT ").Append(string.Join(", ", outer)).Append("\nFROM (");
-        AppendBalance(sql, register, moment, period, condition, "    ");
+        sql.Append("SELECT ").Append(string.Join(", ", columns.Select(SelectItem))).Append("\nFROM (");
+        AppendBalance(sql, register, dimensions.Select(field => field.ColumnName).ToList(), moment, period, condition, "    ");
         sql.Append("\n) \"balance\"\nWHERE ").Append(AllZero(register.Resources.Select(field => field.ColumnName)));
+        AppendHaving(sql, register, row: register, columns, "balance", having);
         return sql.Build();
     }
 
     /// <summary>
-    /// Appends, indented, the query of the balance of every combination of dimensions at a
-    /// moment: the sum of the movements, or, when the register keeps totals and the condition is
-    /// over the dimensions alone, the totals of the interval of the moment and the movements
-    /// since the start of the interval.
+    /// Appends, indented, the query of the balance of every combination of the dimensions of a
+    /// grouping at a moment: the sum of the movements, or, when the register keeps totals and the
+    /// condition is over the dimensions alone, the totals of the interval of the moment and the
+    /// movements since the start of the interval.
     /// </summary>
     private void AppendBalance(
         SqlText sql,
         RegisterDefinition register,
+        List<string> dimensions,
         RegisterMoment moment,
         string period,
         LambdaExpression? condition,
@@ -101,23 +113,23 @@ public sealed partial class InfobaseSqlBuilder
     {
         if (UsesTotals(register, condition))
         {
-            AppendTotalsBalance(sql, register, moment, period, condition, indent);
+            AppendTotalsBalance(sql, register, dimensions, moment, period, condition, indent);
             return;
         }
 
-        AppendSumOfMovements(sql, register, moment, period, condition, indent);
+        AppendSumOfMovements(sql, register, dimensions, moment, period, condition, indent);
     }
 
     /// <summary>Appends, indented, the sum of the signed movements up to a moment, per combination of dimensions.</summary>
     private static void AppendSumOfMovements(
         SqlText sql,
         RegisterDefinition register,
+        List<string> dimensions,
         RegisterMoment moment,
         string period,
         LambdaExpression? condition,
         string indent)
     {
-        var dimensions = register.Dimensions.Select(field => field.ColumnName).ToList();
         sql.Append($"\n{indent}SELECT ").Append(string.Join(", ", dimensions.Select(Naming.Quote)
                 .Concat(register.Resources.Select(field => $"{Sum(Signed(field), field)} AS {field.QuotedColumnName}"))))
             .Append($"\n{indent}FROM {register.QuotedTableName}")
@@ -130,19 +142,21 @@ public sealed partial class InfobaseSqlBuilder
     }
 
     /// <summary>
-    /// Appends the balance at a moment from the totals of a register. The totals answer only
-    /// when the interval of the moment is open, which a row of totals at its start tells; until
-    /// then the movements are summed as without totals.
+    /// Appends the balance at a moment from the totals of a register, per combination of the
+    /// dimensions of a grouping: the totals are kept per combination of all of them, and sum to
+    /// the balance of a part of them. The totals answer only when the interval of the moment is
+    /// open, which a row of totals at its start tells; until then the movements are summed as
+    /// without totals.
     /// </summary>
     private void AppendTotalsBalance(
         SqlText sql,
         RegisterDefinition register,
+        List<string> dimensions,
         RegisterMoment moment,
         string period,
         LambdaExpression? condition,
         string indent)
     {
-        var dimensions = register.Dimensions.Select(field => field.ColumnName).ToList();
         var head = dimensions.Select(Naming.Quote).ToList();
         var sums = register.Resources.Select(field => $"{Sum(field.QuotedColumnName, field)} AS {field.QuotedColumnName}");
         var start = sql.Param(RegisterPeriod.Normalize(register.TotalsPeriodicity!.Value, moment.Value, _timeZone));
@@ -150,7 +164,7 @@ public sealed partial class InfobaseSqlBuilder
         var inner = indent + "    ";
 
         sql.Append($"\n{indent}SELECT ").Append(string.Join(", ", head.Concat(sums))).Append($"\n{indent}FROM (");
-        AppendSumOfMovements(sql, register, moment, period, condition, inner);
+        AppendSumOfMovements(sql, register, dimensions, moment, period, condition, inner);
         sql.Append($"\n{indent}) \"without_totals\"\n{indent}WHERE NOT EXISTS {covers}");
         if (dimensions.Count > 0)
         {
@@ -190,15 +204,25 @@ public sealed partial class InfobaseSqlBuilder
 
     /// <summary>
     /// The turnovers of an accumulation register for the records with a period from
-    /// <paramref name="begin"/> (included) to <paramref name="end"/> (not included). A balance
-    /// register answers the income and the expense of every resource, a turnover register its
-    /// turnover. A combination of dimensions where every value is zero is absent.
+    /// <paramref name="begin"/> (included) to <paramref name="end"/> (not included), for every
+    /// combination of the dimensions of its grouping, all of them by default. A balance register
+    /// answers the income and the expense of every resource, a turnover register its turnover. A
+    /// combination where every value is zero is absent. A condition over the columns leaves out
+    /// the rows that do not match it.
     /// </summary>
-    public SqlStatement Turnovers<T>(
+    /// <typeparam name="T">Record class of the register.</typeparam>
+    /// <typeparam name="TRow">Class of the rows: a property of it names a column in a condition over the columns.</typeparam>
+    /// <exception cref="NotSupportedException">
+    /// The grouping names a property that is not a dimension of the register, or the condition
+    /// over the columns a property that is not a column of the turnovers.
+    /// </exception>
+    public SqlStatement Turnovers<T, TRow>(
         DateTimeOffset begin,
         DateTimeOffset end,
         TurnoverPeriodicity periodicity = TurnoverPeriodicity.None,
-        Expression<Func<T, bool>>? condition = null)
+        Expression<Func<T, bool>>? condition = null,
+        Expression<Func<T, object?>>? grouping = null,
+        Expression<Func<TRow, bool>>? having = null)
         where T : AccumulationRecord
     {
         var register = _model.Get(typeof(T), RegisterKind.Accumulation);
@@ -208,55 +232,65 @@ public sealed partial class InfobaseSqlBuilder
         var timeZone = sql.Param(_timeZoneId);
         var byRecorder = periodicity == TurnoverPeriodicity.Record;
         var bucket = periodicity == TurnoverPeriodicity.None ? null : Bucket(periodicity);
-        var dimensions = register.Dimensions.Select(field => field.ColumnName).ToList();
+        var dimensions = Grouped(register, grouping).Select(field => field.ColumnName).ToList();
         var sums = TurnoverSums(register);
-        var grouping = Grouping(bucket, byRecorder, dimensions);
+        var groups = Grouping(bucket, byRecorder, dimensions);
 
-        var result = new List<string>();
+        var columns = new List<(string Column, string Expression)>();
         if (bucket is not null)
         {
-            result.Add($"\"bucket_local\" AT TIME ZONE {timeZone} AS \"period\"");
+            columns.Add(("period", $"\"bucket_local\" AT TIME ZONE {timeZone}"));
         }
 
         if (byRecorder)
         {
-            result.Add("\"recorder\"");
+            columns.Add(("recorder", "\"recorder\""));
         }
 
-        result.AddRange(dimensions.Select(Naming.Quote));
-        result.AddRange(sums.Select(sum => Naming.Quote(sum.Alias)));
+        columns.AddRange(dimensions.Select(column => (column, Naming.Quote(column))));
+        columns.AddRange(sums.Select(sum => (sum.Alias, Naming.Quote(sum.Alias))));
 
         sql.Append("WITH \"src\" AS (\n    SELECT ").Append(string.Join(", ", SourceColumns(register, byRecorder, timeZone)))
             .Append($"\n    FROM {register.QuotedTableName}\n    WHERE \"period\" >= {sql.Param(begin)} AND \"period\" < {sql.Param(end)}");
         WriteCondition(sql, register, condition);
         sql.Append("\n),\n\"movements\" AS (\n    SELECT ")
-            .Append(string.Join(", ", GroupColumns(grouping, sums)))
+            .Append(string.Join(", ", GroupColumns(groups, sums)))
             .Append("\n    FROM \"src\"");
-        if (grouping.Count > 0)
+        if (groups.Count > 0)
         {
-            sql.Append("\n    GROUP BY ").Append(string.Join(", ", grouping.Select(group => group.Expression)));
+            sql.Append("\n    GROUP BY ").Append(string.Join(", ", groups.Select(group => group.Expression)));
         }
 
-        sql.Append("\n)\nSELECT ").Append(string.Join(", ", result))
+        sql.Append("\n)\nSELECT ").Append(string.Join(", ", columns.Select(SelectItem)))
             .Append("\nFROM \"movements\"\nWHERE ").Append(AllZero(sums.Select(sum => sum.Alias)));
+        AppendHaving(sql, register, _model.Find(typeof(TRow)), columns, "turnovers", having);
         return sql.Build();
     }
 
     /// <summary>
     /// The balances and the turnovers of a balance register for the records with a period from
-    /// <paramref name="begin"/> (included) to <paramref name="end"/> (not included): the balance
-    /// at the start of every interval, the income, the expense, the turnover and the balance at
-    /// its end. A combination that had a balance before the period but no movements in it gets
-    /// the first interval. A row where every value is zero is absent. When the register keeps
-    /// totals and the condition is over the dimensions alone, the balance at the start is read
-    /// from them.
+    /// <paramref name="begin"/> (included) to <paramref name="end"/> (not included), for every
+    /// combination of the dimensions of its grouping, all of them by default: the balance at the
+    /// start of every interval, the income, the expense, the turnover and the balance at its end.
+    /// A combination that had a balance before the period but no movements in it gets the first
+    /// interval. A row where every value is zero is absent. When the register keeps totals and the
+    /// condition is over the dimensions alone, the balance at the start is read from them. A
+    /// condition over the columns leaves out the rows that do not match it.
     /// </summary>
-    /// <exception cref="NotSupportedException">The rows are asked per recorder: one recorder has no interval of its own.</exception>
-    public SqlStatement BalanceAndTurnovers<T>(
+    /// <typeparam name="T">Record class of the register.</typeparam>
+    /// <typeparam name="TRow">Class of the rows: a property of it names a column in a condition over the columns.</typeparam>
+    /// <exception cref="NotSupportedException">
+    /// The rows are asked per recorder: one recorder has no interval of its own. Or the grouping
+    /// names a property that is not a dimension of the register, or the condition over the columns
+    /// a property that is not a column of the balances and turnovers.
+    /// </exception>
+    public SqlStatement BalanceAndTurnovers<T, TRow>(
         DateTimeOffset begin,
         DateTimeOffset end,
         TurnoverPeriodicity periodicity = TurnoverPeriodicity.None,
-        Expression<Func<T, bool>>? condition = null)
+        Expression<Func<T, bool>>? condition = null,
+        Expression<Func<T, object?>>? grouping = null,
+        Expression<Func<TRow, bool>>? having = null)
         where T : AccumulationRecord
     {
         var register = BalanceRegister(typeof(T), nameof(BalanceAndTurnovers));
@@ -272,10 +306,10 @@ public sealed partial class InfobaseSqlBuilder
         var to = sql.Param(end);
         var grouped = periodicity != TurnoverPeriodicity.None;
         var bucket = grouped ? Bucket(periodicity) : null;
-        var dimensions = register.Dimensions.Select(field => field.ColumnName).ToList();
+        var dimensions = Grouped(register, grouping).Select(field => field.ColumnName).ToList();
         var resources = register.Resources;
         var sums = TurnoverSums(register);
-        var grouping = Grouping(bucket, byRecorder: false, dimensions);
+        var groups = Grouping(bucket, byRecorder: false, dimensions);
         var partition = dimensions.Count == 0 ? string.Empty : $"PARTITION BY {QuoteColumns(dimensions)} ";
 
         // The movements and the opening balances come together as rows of one table, keyed by
@@ -298,14 +332,14 @@ public sealed partial class InfobaseSqlBuilder
 
         var perInterval = new List<string>();
         var running = new List<string> { "\"per_interval\".*" };
-        var result = new List<string>();
+        var columns = new List<(string Column, string Expression)>();
         var nonZero = new List<string>();
         if (grouped)
         {
-            result.Add($"\"bucket_local\" AT TIME ZONE {timeZone} AS \"period\"");
+            columns.Add(("period", $"\"bucket_local\" AT TIME ZONE {timeZone}"));
         }
 
-        result.AddRange(dimensions.Select(Naming.Quote));
+        columns.AddRange(dimensions.Select(column => (column, Naming.Quote(column))));
         foreach (var resource in resources)
         {
             var type = resource.SqlType;
@@ -313,7 +347,6 @@ public sealed partial class InfobaseSqlBuilder
             var income = Naming.Quote(Income(resource));
             var expense = Naming.Quote(Expense(resource));
             var balanceBegin = Naming.Quote(BalanceBegin(resource));
-            var balanceEnd = Naming.Quote(BalanceEnd(resource));
 
             movements.Add($"CAST(NULL AS {type}) AS {openingColumn}");
             movements.Add(income);
@@ -332,22 +365,22 @@ public sealed partial class InfobaseSqlBuilder
                 ? $"{total} + COALESCE(SUM({income} - {expense}) OVER ({partition}ORDER BY \"bucket_local\" ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING), 0)"
                 : total;
             running.Add($"{start} AS {balanceBegin}");
-            result.Add(balanceBegin);
-            result.Add(income);
-            result.Add(expense);
-            result.Add($"{income} - {expense} AS {Naming.Quote(Turnover(resource))}");
-            result.Add($"{balanceBegin} + {income} - {expense} AS {balanceEnd}");
             nonZero.AddRange([BalanceBegin(resource), Income(resource), Expense(resource)]);
+            columns.Add((BalanceBegin(resource), balanceBegin));
+            columns.Add((Income(resource), income));
+            columns.Add((Expense(resource), expense));
+            columns.Add((Turnover(resource), $"{income} - {expense}"));
+            columns.Add((BalanceEnd(resource), $"{balanceBegin} + {income} - {expense}"));
         }
 
         sql.Append("WITH \"src\" AS (\n    SELECT ").Append(string.Join(", ", SourceColumns(register, byRecorder: false, timeZone)))
             .Append($"\n    FROM {register.QuotedTableName}\n    WHERE \"period\" >= {from} AND \"period\" < {to}");
         WriteCondition(sql, register, condition);
-        sql.Append("\n),\n\"movements\" AS (\n    SELECT ").Append(string.Join(", ", GroupColumns(grouping, sums)))
+        sql.Append("\n),\n\"movements\" AS (\n    SELECT ").Append(string.Join(", ", GroupColumns(groups, sums)))
             .Append("\n    FROM \"src\"");
-        if (grouping.Count > 0)
+        if (groups.Count > 0)
         {
-            sql.Append("\n    GROUP BY ").Append(string.Join(", ", grouping.Select(group => group.Expression)));
+            sql.Append("\n    GROUP BY ").Append(string.Join(", ", groups.Select(group => group.Expression)));
         }
 
         if (UsesTotals(register, condition))
@@ -356,7 +389,7 @@ public sealed partial class InfobaseSqlBuilder
                 .Append(string.Join(", ", dimensions.Select(Naming.Quote)
                     .Concat(resources.Select(field => $"{field.QuotedColumnName} AS {Naming.Quote(Opening(field))}"))))
                 .Append("\n    FROM (");
-            AppendBalance(sql, register, RegisterMoment.StartOf(begin), from, condition, "        ");
+            AppendBalance(sql, register, dimensions, RegisterMoment.StartOf(begin), from, condition, "        ");
             sql.Append("\n    ) \"balance\"");
         }
         else
@@ -383,8 +416,9 @@ public sealed partial class InfobaseSqlBuilder
         }
 
         sql.Append("\n),\n\"running\" AS (\n    SELECT ").Append(string.Join(",\n        ", running))
-            .Append("\n    FROM \"per_interval\"\n)\nSELECT ").Append(string.Join(", ", result))
+            .Append("\n    FROM \"per_interval\"\n)\nSELECT ").Append(string.Join(", ", columns.Select(SelectItem)))
             .Append("\nFROM \"running\"\nWHERE ").Append(AllZero(nonZero));
+        AppendHaving(sql, register, _model.Find(typeof(TRow)), columns, "balances and turnovers", having);
         return sql.Build();
     }
 
@@ -871,6 +905,39 @@ public sealed partial class InfobaseSqlBuilder
             FilterTranslator.Append(sql, register, condition);
         }
     }
+
+    /// <summary>
+    /// Appends a condition over the columns of a virtual table after the WHERE that leaves out
+    /// the rows where every value is zero: what a row is asked to match comes last.
+    /// </summary>
+    private static void AppendHaving(
+        SqlText sql,
+        RegisterDefinition register,
+        RegisterDefinition? row,
+        List<(string Column, string Expression)> columns,
+        string of,
+        LambdaExpression? having)
+    {
+        if (having is not null)
+        {
+            sql.Append(" AND ");
+            FilterTranslator.AppendOverColumns(sql, register, row, columns, of, having);
+        }
+    }
+
+    /// <summary>
+    /// The dimensions a virtual table groups by: those its grouping names, or all the dimensions
+    /// of the register when there is none.
+    /// </summary>
+    private static IReadOnlyList<RegisterField> Grouped(RegisterDefinition register, LambdaExpression? grouping) =>
+        grouping is null ? register.Dimensions : FilterTranslator.Dimensions(register, grouping);
+
+    /// <summary>
+    /// The item of a SELECT list for a column of a virtual table: the column itself, or the
+    /// expression that calculates it, with the column as its alias.
+    /// </summary>
+    private static string SelectItem((string Column, string Expression) column) =>
+        column.Expression == Naming.Quote(column.Column) ? column.Expression : $"{column.Expression} AS \"{column.Column}\"";
 
     /// <summary>Rows where every given column is zero have nothing to show.</summary>
     private static string AllZero(IEnumerable<string> columns)

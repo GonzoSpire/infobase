@@ -1,4 +1,4 @@
-namespace Infobase.IntegrationTests;
+namespace Infobase.Tests.Samples;
 
 public sealed class StockTurnoverRow
 {
@@ -101,4 +101,38 @@ public sealed class DealerTurnoverRow
     public decimal QtyIncome { get; set; }
 
     public decimal QtyExpense { get; set; }
+}
+
+/// <summary>The turnovers of every nomenclature of a warehouse together.</summary>
+public sealed class WarehouseTurnoverRow
+{
+    public DateTimeOffset Period { get; set; }
+
+    public Guid Warehouse { get; set; }
+
+    public decimal QuantityIncome { get; set; }
+
+    public decimal QuantityExpense { get; set; }
+
+    public decimal AmountIncome { get; set; }
+
+    public decimal AmountExpense { get; set; }
+}
+
+/// <summary>The balances and the turnovers of every nomenclature of a warehouse together.</summary>
+public sealed class WarehouseFlowRow
+{
+    public DateTimeOffset Period { get; set; }
+
+    public Guid Warehouse { get; set; }
+
+    public decimal QuantityBalanceBegin { get; set; }
+
+    public decimal QuantityIncome { get; set; }
+
+    public decimal QuantityExpense { get; set; }
+
+    public decimal QuantityTurnover { get; set; }
+
+    public decimal QuantityBalanceEnd { get; set; }
 }

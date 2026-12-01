@@ -95,43 +95,58 @@ public sealed partial class InfobaseSession
         QueryAsync<T>(_store.Sql.SliceFirst(moment, condition), cancellationToken);
 
     /// <summary>
-    /// The balances of a balance register: for every combination of dimensions the resources
-    /// carry the sum of the incomes minus the expenses with a period not after the moment. When
-    /// the register keeps totals and the condition is over the dimensions alone, the balance is
-    /// read from the totals of the interval of the moment.
+    /// The balances of a balance register: for every combination of the dimensions of its
+    /// grouping, all of them by default, the resources carry the sum of the incomes minus the
+    /// expenses with a period not after the moment. When the register keeps totals and the
+    /// condition is over the dimensions alone, the balance is read from the totals of the interval
+    /// of the moment. A grouping names the dimensions the rows are grouped by, like
+    /// <c>x => x.Warehouse</c> or <c>x => new { x.Warehouse, x.Kind }</c>: the other dimensions of
+    /// a row keep their default values. A condition over the columns leaves out the rows that do
+    /// not match it, like <c>x => x.Quantity > 0</c>.
     /// </summary>
     public Task<IReadOnlyList<T>> BalanceAsync<T>(
         RegisterMoment moment,
         Expression<Func<T, bool>>? condition = null,
+        Expression<Func<T, object?>>? grouping = null,
+        Expression<Func<T, bool>>? having = null,
         CancellationToken cancellationToken = default)
         where T : AccumulationRecord =>
-        QueryAsync<T>(_store.Sql.Balance(moment, condition), cancellationToken);
+        QueryAsync<T>(_store.Sql.Balance(moment, condition, grouping, having), cancellationToken);
 
     /// <summary>
-    /// The turnovers of an accumulation register for a period: a row per combination of
-    /// dimensions, or per recorder or per interval inside it.
+    /// The turnovers of an accumulation register for a period: a row per combination of the
+    /// dimensions of its grouping, all of them by default, or per recorder or per interval inside
+    /// it. A grouping names the dimensions the rows are grouped by, like <c>x => x.Warehouse</c>
+    /// or <c>x => new { x.Warehouse, x.Kind }</c>. A condition over the columns leaves out the
+    /// rows that do not match it, like <c>row => row.QuantityIncome > 0</c>.
     /// </summary>
     /// <typeparam name="T">Record class of the register.</typeparam>
     /// <typeparam name="TRow">
     /// Class of the rows. Its properties are filled from the columns by name: the dimensions,
     /// <c>Period</c> and <c>Recorder</c> when the rows are split, then per resource
     /// <c>&lt;Resource&gt;Income</c> and <c>&lt;Resource&gt;Expense</c> for a balance register
-    /// or <c>&lt;Resource&gt;Turnover</c> for a turnover register.
+    /// or <c>&lt;Resource&gt;Turnover</c> for a turnover register. A property of it names a
+    /// column in a condition over the columns too.
     /// </typeparam>
     public Task<IReadOnlyList<TRow>> TurnoversAsync<T, TRow>(
         DateTimeOffset begin,
         DateTimeOffset end,
         TurnoverPeriodicity periodicity = TurnoverPeriodicity.None,
         Expression<Func<T, bool>>? condition = null,
+        Expression<Func<T, object?>>? grouping = null,
+        Expression<Func<TRow, bool>>? having = null,
         CancellationToken cancellationToken = default)
         where T : AccumulationRecord =>
-        QueryAsync<TRow>(_store.Sql.Turnovers(begin, end, periodicity, condition), cancellationToken);
+        QueryAsync<TRow>(_store.Sql.Turnovers<T, TRow>(begin, end, periodicity, condition, grouping, having), cancellationToken);
 
     /// <summary>
-    /// The balances and the turnovers of a balance register for a period: the balance at the
-    /// start of every row, its income, expense, turnover and the balance at its end. When the
-    /// register keeps totals and the condition is over the dimensions alone, the balance at the
-    /// start is read from them.
+    /// The balances and the turnovers of a balance register for a period: for every combination
+    /// of the dimensions of its grouping, all of them by default, the balance at the start of
+    /// every row, its income, expense, turnover and the balance at its end. When the register
+    /// keeps totals and the condition is over the dimensions alone, the balance at the start is
+    /// read from them. A grouping names the dimensions the rows are grouped by, like
+    /// <c>x => x.Warehouse</c>. A condition over the columns leaves out the rows that do not
+    /// match it, like <c>row => row.QuantityTurnover &lt; 0</c>.
     /// </summary>
     /// <typeparam name="T">Record class of the register.</typeparam>
     /// <typeparam name="TRow">
@@ -139,16 +154,19 @@ public sealed partial class InfobaseSession
     /// <c>Period</c> and <c>Recorder</c> when the rows are split, then per resource
     /// <c>&lt;Resource&gt;BalanceBegin</c>, <c>&lt;Resource&gt;Income</c>,
     /// <c>&lt;Resource&gt;Expense</c>, <c>&lt;Resource&gt;Turnover</c> and
-    /// <c>&lt;Resource&gt;BalanceEnd</c>.
+    /// <c>&lt;Resource&gt;BalanceEnd</c>. A property of it names a column in a condition over
+    /// the columns too.
     /// </typeparam>
     public Task<IReadOnlyList<TRow>> BalanceAndTurnoversAsync<T, TRow>(
         DateTimeOffset begin,
         DateTimeOffset end,
         TurnoverPeriodicity periodicity = TurnoverPeriodicity.None,
         Expression<Func<T, bool>>? condition = null,
+        Expression<Func<T, object?>>? grouping = null,
+        Expression<Func<TRow, bool>>? having = null,
         CancellationToken cancellationToken = default)
         where T : AccumulationRecord =>
-        QueryAsync<TRow>(_store.Sql.BalanceAndTurnovers(begin, end, periodicity, condition), cancellationToken);
+        QueryAsync<TRow>(_store.Sql.BalanceAndTurnovers<T, TRow>(begin, end, periodicity, condition, grouping, having), cancellationToken);
 
     /// <summary>Fills the standard fields of the records of a set and checks that the set can be written.</summary>
     internal void Prepare<T>(RegisterDefinition register, RegisterSet<T> set)

@@ -73,8 +73,8 @@ public sealed class FilterTranslatorTests
         using var store = CreateStore();
         var order = Guid.NewGuid();
 
-        Assert.Equal("""AND ("order" = @p3)""", Condition(store.Sql.Turnovers<Sale>(January1, April1, condition: x => x.Order == order).Text));
-        Assert.Equal("""AND ("order" IS NOT NULL)""", Condition(store.Sql.Turnovers<Sale>(January1, April1, condition: x => x.Order != null).Text));
+        Assert.Equal("""AND ("order" = @p3)""", Condition(store.Sql.Turnovers<Sale, SaleTurnoverRow>(January1, April1, condition: x => x.Order == order).Text));
+        Assert.Equal("""AND ("order" IS NOT NULL)""", Condition(store.Sql.Turnovers<Sale, SaleTurnoverRow>(January1, April1, condition: x => x.Order != null).Text));
     }
 
     [Fact]
@@ -133,9 +133,9 @@ public sealed class FilterTranslatorTests
         var recorder = Guid.NewGuid();
 
         Assert.Equal("""AND ("period" >= @p1)""", Condition(store.Sql.SliceLast<Price>(NoonMarch15, x => x.Period >= January1).Text));
-        Assert.Equal("""AND (("recorder" = @p3) AND ("line_number" > @p4))""", Condition(store.Sql.Turnovers<StockMovement>(January1, April1, condition: x => x.Recorder == recorder && x.LineNumber > 2).Text));
+        Assert.Equal("""AND (("recorder" = @p3) AND ("line_number" > @p4))""", Condition(store.Sql.Turnovers<StockMovement, StockTurnoverRow>(January1, April1, condition: x => x.Recorder == recorder && x.LineNumber > 2).Text));
 
-        var movement = store.Sql.Turnovers<StockMovement>(January1, April1, condition: x => x.Movement == MovementType.Income);
+        var movement = store.Sql.Turnovers<StockMovement, StockTurnoverRow>(January1, April1, condition: x => x.Movement == MovementType.Income);
         Assert.Equal("""AND ("movement" = @p3)""", Condition(movement.Text));
         // The compiler compares the enumeration as an int: Convert(x.Movement, Int32) == 1.
         Assert.Equal(1, movement.Parameters[3].Value);
@@ -149,7 +149,7 @@ public sealed class FilterTranslatorTests
         Assert.Throws<NotSupportedException>(() => store.Sql.SliceLast<Price>(NoonMarch15, x => x.Recorder == Guid.Empty));
         Assert.Throws<NotSupportedException>(() => store.Sql.SliceLast<Price>(NoonMarch15, x => x.LineNumber > 1));
         Assert.Throws<NotSupportedException>(() => store.Sql.DeleteByCondition(store.Model.Get<Setting>(), (Expression<Func<Setting, bool>>)(x => x.Period >= January1)));
-        Assert.Throws<NotSupportedException>(() => store.Sql.Turnovers<Sale>(January1, April1, condition: x => x.Movement == MovementType.Income));
+        Assert.Throws<NotSupportedException>(() => store.Sql.Turnovers<Sale, SaleTurnoverRow>(January1, April1, condition: x => x.Movement == MovementType.Income));
     }
 
     [Fact]
@@ -184,6 +184,38 @@ public sealed class FilterTranslatorTests
         Assert.False(FilterTranslator.IsOverDimensions(register, resource));
     }
 
+    [Fact]
+    public void A_grouping_names_dimensions_in_the_order_given()
+    {
+        using var store = CreateStore();
+
+        // One dimension; an object of dimensions, in its order; an object without a member: the totals of the whole register.
+        Assert.Equal("SELECT \"warehouse\", @p0 AS \"period\", \"quantity\", \"amount\"", Head(store.Sql.Balance<StockMovement>(NoonMarch15, grouping: x => x.Warehouse).Text));
+        Assert.Equal("SELECT \"nomenclature\", \"warehouse\", @p0 AS \"period\", \"quantity\", \"amount\"", Head(store.Sql.Balance<StockMovement>(NoonMarch15, grouping: x => new { x.Nomenclature, x.Warehouse }).Text));
+        Assert.Equal("SELECT \"nomenclature\", \"warehouse\", @p0 AS \"period\", \"quantity\", \"amount\"", Head(store.Sql.Balance<StockMovement>(NoonMarch15, grouping: x => new { Nomenclature = x.Nomenclature, Warehouse = x.Warehouse }).Text));
+        Assert.Equal("SELECT @p0 AS \"period\", \"quantity\", \"amount\"", Head(store.Sql.Balance<StockMovement>(NoonMarch15, grouping: x => new { }).Text));
+    }
+
+    [Fact]
+    public void A_grouping_names_dimensions_alone()
+    {
+        using var store = CreateStore();
+        var warehouse = Guid.NewGuid();
+
+        Assert.Equal(
+            "'Quantity' is not a dimension of the register 'stock': a virtual table is grouped by dimensions alone.",
+            Assert.Throws<NotSupportedException>(() => store.Sql.Balance<StockMovement>(NoonMarch15, grouping: x => x.Quantity)).Message);
+        Assert.Contains("'Period' is not a dimension of the register 'stock'",
+            Assert.Throws<NotSupportedException>(() => store.Sql.Balance<StockMovement>(NoonMarch15, grouping: x => x.Period)).Message);
+        Assert.Equal(
+            "The dimension 'Warehouse' of the register 'stock' is named twice in its grouping.",
+            Assert.Throws<NotSupportedException>(() => store.Sql.Balance<StockMovement>(NoonMarch15, grouping: x => new { First = x.Warehouse, Second = x.Warehouse })).Message);
+        Assert.Contains("Only a dimension of the record, or an object of dimensions, can group the rows of a virtual table",
+            Assert.Throws<NotSupportedException>(() => store.Sql.Balance<StockMovement>(NoonMarch15, grouping: x => x.Warehouse == warehouse)).Message);
+        Assert.Throws<NotSupportedException>(() => store.Sql.Balance<StockMovement>(NoonMarch15, grouping: x => new { x.Warehouse, Sum = x.Quantity + 1m }));
+        Assert.Throws<NotSupportedException>(() => store.Sql.Balance<StockMovement>(NoonMarch15, grouping: x => x.Warehouse.ToString()));
+    }
+
     // The condition part of a statement: from the first AND to the end of its line.
     private static string Condition(string text)
     {
@@ -191,4 +223,7 @@ public sealed class FilterTranslatorTests
         Assert.True(start > 0, text);
         return text[start..text.IndexOf('\n', start)];
     }
+
+    // The first line of a statement: its SELECT list.
+    private static string Head(string text) => text[..text.IndexOf('\n')];
 }
