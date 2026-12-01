@@ -174,7 +174,7 @@ Without `TotalsPeriodicity` nothing changes: no table, and a write is what it wa
 
 ## Storage
 
-The schema `reg`, one table per register. The columns `period`, `recorder`, `line_number` and `movement` depend on the kind of the register; then come the fields in the order of their declaration. Column names are the snake_case form of the property names, and the column type is derived from the property type; both can be set in the field attribute.
+The schema `reg`, one table per register. The columns `period`, `recorder`, `line_number` and `movement` depend on the kind of the register; then come the fields by kind, the dimensions, the resources and the requisites, each in the order of their declaration. Column names are the snake_case form of the property names, and the column type is derived from the property type; both can be set in the field attribute.
 
 | Register | Primary key |
 |---|---|
