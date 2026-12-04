@@ -170,7 +170,7 @@ SqlStatement statement = store.Sql.Balance<StockMovement>(moment, x => x.Warehou
 // statement.Text and statement.Parameters
 ```
 
-Supported field types: `Guid`, `string`, `bool`, `short`, `int`, `long`, `float`, `double`, `decimal`, `DateTimeOffset`, `DateTime`, `DateOnly`, and their nullable versions.
+Supported field types: `Guid`, `string`, `bool`, `short`, `int`, `long`, `float`, `double`, `decimal`, `DateTimeOffset`, `DateTime`, `DateOnly`, and their nullable versions. An enumeration is one too: it is stored as its underlying integer, so that is `short`, `int` or `long`. An enumeration cannot be a resource: a resource is summed.
 
 A balance register can keep totals, so that a balance is not a sum over the whole history. Build them once, when the register gets its totals; from then on every write corrects them.
 

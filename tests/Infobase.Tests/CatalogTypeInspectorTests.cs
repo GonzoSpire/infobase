@@ -77,6 +77,18 @@ public sealed class CatalogTypeInspectorTests
     }
 
     [Fact]
+    public void An_enumeration_requisite_is_stored_as_its_underlying_integer()
+    {
+        var definition = CatalogTypeInspector.Inspect(typeof(Offer));
+
+        Assert.Equal(["id", "code", "description", "deletion_mark", "kind", "delivery"], definition.Columns);
+        Assert.Equal("integer", definition.Requisites[0].SqlType);
+        Assert.Equal(typeof(OfferKind), definition.Requisites[0].ClrType);
+        Assert.Equal("smallint", definition.Requisites[1].SqlType);
+        Assert.Equal(typeof(DeliveryWay?), definition.Requisites[1].ClrType);
+    }
+
+    [Fact]
     public void A_class_without_a_catalog_attribute_is_rejected() => Assert.Contains("has no [Catalog]", Error(typeof(Unmarked)));
 
     [Fact]
@@ -133,6 +145,19 @@ public sealed class CatalogTypeInspectorTests
     [Fact]
     public void A_requisite_of_an_unsupported_type_is_rejected() =>
         Assert.Throws<NotSupportedException>(() => CatalogTypeInspector.Inspect(typeof(Unsupported)));
+
+    [Fact]
+    public void An_enumeration_of_long_is_stored_as_a_bigint() =>
+        Assert.Equal("bigint", CatalogTypeInspector.Inspect(typeof(Wide)).Requisites[0].SqlType);
+
+    [Theory]
+    [InlineData(typeof(Tiny))]
+    [InlineData(typeof(NullableTiny))]
+    public void An_enumeration_of_an_underlying_type_that_is_no_field_type_is_rejected(Type type) =>
+        Assert.Equal(
+            $"The type 'TinyKind' is not supported for a field of a record or of an element. Use Guid, string, bool, short, int, long, "
+            + "float, double, decimal, DateTimeOffset, DateTime or DateOnly, or an enumeration of short, int or long.",
+            Assert.Throws<NotSupportedException>(() => CatalogTypeInspector.Inspect(type)).Message);
 
     private static string Error(Type type) =>
         Assert.Throws<InvalidOperationException>(() => CatalogTypeInspector.Inspect(type)).Message;
@@ -235,5 +260,36 @@ public sealed class CatalogTypeInspectorTests
     {
         [Requisite]
         public Uri? Address { get; set; }
+    }
+
+    private enum LongKind : long
+    {
+        First,
+    }
+
+    private enum TinyKind : byte
+    {
+        First,
+    }
+
+    [Catalog("wide")]
+    private sealed class Wide : CatalogElement
+    {
+        [Requisite]
+        public LongKind Kind { get; set; }
+    }
+
+    [Catalog("tiny")]
+    private sealed class Tiny : CatalogElement
+    {
+        [Requisite]
+        public TinyKind Kind { get; set; }
+    }
+
+    [Catalog("nullable_tiny")]
+    private sealed class NullableTiny : CatalogElement
+    {
+        [Requisite]
+        public TinyKind? Kind { get; set; }
     }
 }

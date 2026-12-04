@@ -6,7 +6,10 @@ internal static class SqlTypes
     /// <summary>The PostgreSQL type for the type of a property of a record or of an element.</summary>
     public static string FromClr(Type type)
     {
-        var t = Nullable.GetUnderlyingType(type) ?? type;
+        var declared = Nullable.GetUnderlyingType(type) ?? type;
+
+        // PostgreSQL has no type for an enumeration: it is stored as its underlying integer.
+        var t = declared.IsEnum ? Enum.GetUnderlyingType(declared) : declared;
         return t == typeof(Guid) ? "uuid"
             : t == typeof(string) ? "text"
             : t == typeof(bool) ? "boolean"
@@ -19,7 +22,7 @@ internal static class SqlTypes
             : t == typeof(DateTimeOffset) || t == typeof(DateTime) ? "timestamptz"
             : t == typeof(DateOnly) ? "date"
             : throw new NotSupportedException(
-                $"The type '{type.Name}' is not supported for a field of a record or of an element. Use Guid, string, bool, "
-                + "short, int, long, float, double, decimal, DateTimeOffset, DateTime or DateOnly.");
+                $"The type '{declared.Name}' is not supported for a field of a record or of an element. Use Guid, string, bool, "
+                + "short, int, long, float, double, decimal, DateTimeOffset, DateTime or DateOnly, or an enumeration of short, int or long.");
     }
 }

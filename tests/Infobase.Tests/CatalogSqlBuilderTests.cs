@@ -32,7 +32,8 @@ public sealed class CatalogSqlBuilderTests
         .Catalog<Partner>()
         .Catalog<Contract>()
         .Catalog<Bare>()
-        .Catalog<Label>());
+        .Catalog<Label>()
+        .Catalog<Offer>());
 
     private static Nomenclature Lens() => new()
     {
@@ -261,6 +262,22 @@ public sealed class CatalogSqlBuilderTests
             """, statement.Text);
         // The mark is set by SetDeletionMarkAsync alone: an element is never inserted marked.
         Assert.Equal(new object?[] { Id, "Belarus" }, statement.Parameters.Select(parameter => parameter.Value).ToArray());
+    }
+
+    [Fact]
+    public void The_enumeration_requisites_of_an_element_are_written_as_their_integers()
+    {
+        using var store = CreateStore();
+        var element = new Offer { Id = Id, Code = "000000001", Description = "Repair", Kind = OfferKind.Work, Delivery = DeliveryWay.Courier };
+
+        var statement = store.Sql.Insert(store.Model.GetCatalog<Offer>(), element);
+
+        Assert.Equal("""
+            INSERT INTO "cat"."offers" ("id", "code", "description", "deletion_mark", "kind", "delivery")
+            VALUES
+                (@p0, @p1, @p2, false, @p3, @p4)
+            """, statement.Text);
+        Assert.Equal(new object?[] { Id, "000000001", "Repair", 1, (short)1 }, statement.Parameters.Select(parameter => parameter.Value).ToArray());
     }
 
     [Fact]

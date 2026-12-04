@@ -65,6 +65,23 @@ public sealed class RegisterTypeInspectorTests
     }
 
     [Fact]
+    public void An_enumeration_can_be_a_dimension_and_a_requisite_and_is_stored_as_its_underlying_integer()
+    {
+        var definition = RegisterTypeInspector.Inspect(typeof(EnumeratedTariff));
+
+        Assert.Equal("integer", definition.Dimensions[1].SqlType);
+        Assert.False(definition.Dimensions[1].IsNullable);
+        Assert.Equal("smallint", definition.Requisites[0].SqlType);
+        Assert.True(definition.Requisites[0].IsNullable);
+    }
+
+    [Theory]
+    [InlineData(typeof(EnumeratedResource))]
+    [InlineData(typeof(NullableEnumeratedResource))]
+    public void A_resource_of_an_enumeration_type_is_rejected(Type type) =>
+        Assert.Contains("has the resource 'Kind' of an enumeration type: a resource is summed", Error(type));
+
+    [Fact]
     public void A_class_with_both_register_attributes_is_rejected() => Assert.Contains("has both", Error(typeof(Both)));
 
     [Fact]
@@ -319,5 +336,56 @@ public sealed class RegisterTypeInspectorTests
 
         [Resource]
         public decimal Quantity { get; set; }
+    }
+
+    private enum CustomerKind
+    {
+        Retail,
+        Wholesale,
+    }
+
+    private enum DeliveryWay : short
+    {
+        Pickup,
+        Courier,
+    }
+
+    [InformationRegister("enumerated_tariffs", Periodicity = RegisterPeriodicity.Day)]
+    private sealed class EnumeratedTariff : InformationRecord
+    {
+        [Dimension]
+        public Guid Nomenclature { get; set; }
+
+        [Dimension]
+        public CustomerKind Kind { get; set; }
+
+        [Resource]
+        public decimal Value { get; set; }
+
+        [Requisite]
+        public DeliveryWay? Delivery { get; set; }
+    }
+
+    [AccumulationRegister("enumerated_resource")]
+    private sealed class EnumeratedResource : AccumulationRecord
+    {
+        [Dimension]
+        public Guid Warehouse { get; set; }
+
+        [Resource]
+        public decimal Quantity { get; set; }
+
+        [Resource]
+        public CustomerKind Kind { get; set; }
+    }
+
+    [InformationRegister("nullable_enumerated_resource")]
+    private sealed class NullableEnumeratedResource : InformationRecord
+    {
+        [Dimension]
+        public Guid Nomenclature { get; set; }
+
+        [Resource]
+        public CustomerKind? Kind { get; set; }
     }
 }

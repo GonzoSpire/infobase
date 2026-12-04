@@ -61,3 +61,29 @@ public sealed class Contract : CatalogElement
     [Requisite]
     public DateOnly Signed { get; set; }
 }
+
+/// <summary>What an offer is about: a fixed set of values.</summary>
+public enum OfferKind
+{
+    Goods,
+    Work,
+    Service,
+}
+
+/// <summary>How an offer is delivered: a fixed set of values over a short.</summary>
+public enum DeliveryWay : short
+{
+    Pickup,
+    Courier,
+}
+
+/// <summary>Offers of partners: a flat catalog whose requisites are enumerations, one of them nullable.</summary>
+[Catalog("offers", CodeLength = 9)]
+public sealed class Offer : CatalogElement
+{
+    [Requisite]
+    public OfferKind Kind { get; set; }
+
+    [Requisite]
+    public DeliveryWay? Delivery { get; set; }
+}

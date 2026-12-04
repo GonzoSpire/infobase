@@ -228,6 +228,18 @@ public sealed class FilterTranslatorTests
     }
 
     [Fact]
+    public void An_enumeration_requisite_is_compared_with_a_member_as_its_integer()
+    {
+        using var store = CreateCatalogStore();
+        var work = OfferKind.Work;
+
+        var statement = store.Sql.Select<Offer>(x => x.Kind == OfferKind.Service && x.Kind != work && x.Delivery == null);
+
+        Assert.Equal("""((("kind" = @p0) AND ("kind" <> @p1)) AND ("delivery" IS NULL))""", Where(statement.Text));
+        Assert.Equal(new object?[] { 2, 1 }, statement.Parameters.Select(parameter => parameter.Value).ToArray());
+    }
+
+    [Fact]
     public void A_list_of_ids_and_a_negated_standard_attribute_select_the_unmarked_elements()
     {
         using var store = CreateCatalogStore();
@@ -286,7 +298,8 @@ public sealed class FilterTranslatorTests
         .WithConnectionString("Host=localhost")
         .Catalog<Job>()
         .Catalog<Country>()
-        .Catalog<Partner>());
+        .Catalog<Partner>()
+        .Catalog<Offer>());
 
     // The condition part of a statement: from the first AND to the end of its line.
     private static string Condition(string text)

@@ -140,4 +140,25 @@ public sealed class MaterializerTests
         Assert.Equal(lead, element.Lead);
         Assert.Equal("A", element.Code);
     }
+
+    [Fact]
+    public async Task A_column_of_an_enumeration_requisite_is_read_back_as_its_value()
+    {
+        var table = new DataTable();
+        table.Columns.Add("id", typeof(Guid));
+        table.Columns.Add("kind", typeof(int));
+        table.Columns.Add("delivery", typeof(short));
+        table.Rows.Add(Guid.NewGuid(), (int)OfferKind.Work, DBNull.Value);
+        table.Rows.Add(Guid.NewGuid(), (int)OfferKind.Service, (short)DeliveryWay.Courier);
+        using var store = new InfobaseStore(options => options
+            .WithConnectionString("Host=localhost")
+            .Catalog<Offer>());
+
+        var rows = await Materializer.ReadAsync<Offer>(table.CreateDataReader(), store.Model.GetCatalog<Offer>(), Ct);
+
+        Assert.Equal(OfferKind.Work, rows[0].Kind);
+        Assert.Null(rows[0].Delivery);
+        Assert.Equal(OfferKind.Service, rows[1].Kind);
+        Assert.Equal(DeliveryWay.Courier, rows[1].Delivery);
+    }
 }

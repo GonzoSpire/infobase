@@ -1,3 +1,4 @@
+using Infobase.Registers;
 using Infobase.Tests.Samples;
 
 namespace Infobase.Tests;
@@ -204,5 +205,46 @@ public sealed class CreateScriptTests
             CREATE UNIQUE INDEX IF NOT EXISTS "ux_contracts_code" ON "cat"."contracts" ("owner", "code") NULLS NOT DISTINCT;
 
             """, store.Sql.CreateScript());
+    }
+
+    [Fact]
+    public void A_field_of_an_enumeration_is_a_column_of_its_underlying_integer()
+    {
+        using var store = new InfobaseStore(options => options
+            .WithConnectionString("Host=localhost")
+            .Register<EnumeratedRate>()
+            .Catalog<Offer>());
+
+        Assert.Contains("""
+                "nomenclature" uuid NOT NULL,
+                "kind" smallint NOT NULL,
+                "value" numeric,
+                CONSTRAINT "pk_enumerated_rates" PRIMARY KEY ("period", "nomenclature", "kind")
+            """, store.Sql.CreateScript());
+        Assert.Contains("""
+                "deletion_mark" boolean NOT NULL,
+                "kind" integer,
+                "delivery" smallint,
+                CONSTRAINT "pk_offers" PRIMARY KEY ("id")
+            """, store.Sql.CreateScript());
+    }
+
+    private enum RateKind : short
+    {
+        Retail,
+        Wholesale,
+    }
+
+    [InformationRegister("enumerated_rates", Periodicity = RegisterPeriodicity.Day)]
+    private sealed class EnumeratedRate : InformationRecord
+    {
+        [Dimension]
+        public Guid Nomenclature { get; set; }
+
+        [Dimension]
+        public RateKind Kind { get; set; }
+
+        [Resource]
+        public decimal Value { get; set; }
     }
 }
