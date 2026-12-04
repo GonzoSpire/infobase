@@ -263,6 +263,51 @@ public sealed class FilterTranslatorTests
     }
 
     [Fact]
+    public void The_version_of_an_element_is_no_field_of_its_condition()
+    {
+        using var store = CreateCatalogStore();
+
+        Assert.Equal(
+            "'Version' is not a stored field of the catalog 'countries' and cannot be used in its condition.",
+            Assert.Throws<NotSupportedException>(() => store.Sql.Select<Country>(x => x.Version == 1L)).Message);
+    }
+
+    [Fact]
+    public void The_readers_of_a_parent_of_an_owner_and_of_a_hierarchy_take_a_condition_as_the_select_does()
+    {
+        using var store = CreateCatalogStore();
+        var ids = new[] { Guid.NewGuid(), Guid.NewGuid() };
+
+        Assert.Equal(
+            """("due" IS NULL)""",
+            Appended(store.Sql.SelectByParent<Job>(ids[0], x => x.Due == null).Text));
+        Assert.Equal(
+            """(("id" IN (@p1, @p2)) AND NOT ("deletion_mark"))""",
+            Appended(store.Sql.SelectByParent<Job>(ids[0], x => ids.Contains(x.Id) && !x.DeletionMark).Text));
+        Assert.Equal(
+            """WHERE NOT "visited" AND (("id" IN (@p1, @p2)) AND NOT ("deletion_mark"))""",
+            store.Sql.SelectInHierarchy<Job>(ids[0], x => ids.Contains(x.Id) && !x.DeletionMark).Text
+                .Split('\n').Single(line => line.StartsWith("WHERE NOT", StringComparison.Ordinal)));
+
+        using var owned = new InfobaseStore(options => options
+            .WithConnectionString("Host=localhost")
+            .Catalog<Nomenclature>()
+            .Catalog<Unit>());
+
+        Assert.Equal(
+            """(("code" = @p1) AND ("factor" > @p2))""",
+            Appended(owned.Sql.SelectByOwner<Unit>(ids[0], x => x.Code == "1" && x.Factor > 1m).Text));
+    }
+
+    // The condition a reader selects by a parent or an owner appends: what stands after the AND of its WHERE.
+    private static string Appended(string text)
+    {
+        var start = text.IndexOf(" AND ", StringComparison.Ordinal) + " AND ".Length;
+        Assert.True(start > " AND ".Length, text);
+        return text[start..text.IndexOf('\n', start)];
+    }
+
+    [Fact]
     public void The_messages_of_a_condition_speak_of_the_element_and_the_catalog()
     {
         using var store = CreateCatalogStore();

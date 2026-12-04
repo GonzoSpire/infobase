@@ -87,7 +87,7 @@ public sealed class TenancyTests
                 CONSTRAINT "pk_nomenclature" PRIMARY KEY ("tenant_id", "id")
             );
             CREATE INDEX IF NOT EXISTS "ix_nomenclature_parent" ON "cat"."nomenclature" ("tenant_id", "parent");
-            CREATE UNIQUE INDEX IF NOT EXISTS "ux_nomenclature_code" ON "cat"."nomenclature" ("tenant_id", "code") NULLS NOT DISTINCT;
+            CREATE UNIQUE INDEX IF NOT EXISTS "ux_nomenclature_code" ON "cat"."nomenclature" ("tenant_id", "code") NULLS NOT DISTINCT WHERE "code" IS NOT NULL;
 
             """ + Security("cat", "nomenclature")
             + """
@@ -146,6 +146,7 @@ public sealed class TenancyTests
     [Theory]
     [InlineData("Owner")]
     [InlineData("owner")]
+    [InlineData("version")]
     [InlineData("")]
     public void A_column_of_the_tenant_that_a_table_cannot_take_is_rejected(string column)
     {
@@ -276,6 +277,7 @@ public sealed class TenancyTests
             INSERT INTO "cat"."tenant_nomenclature" ("tenant_id", "id", "code", "description", "parent", "is_group", "deletion_mark")
             VALUES
                 ({Tenant}, @p0, @p1, @p2, @p3, @p4, false)
+            RETURNING ("xmin"::text)::bigint
             """, atRoot.Text);
         Assert.Contains(
             $"INSERT INTO \"cat\".\"tenant_nomenclature\" (\"tenant_id\", \"id\", \"code\", \"description\", \"parent\", \"is_group\", \"deletion_mark\")\nSELECT {Tenant}, @p0, @p1, @p2, @p3, @p4, false\nWHERE ",

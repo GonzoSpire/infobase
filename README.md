@@ -20,7 +20,7 @@ The first public version, 0.1.0. It holds the registers and the catalogs; docume
 - Record sets: replacing by key, replacing the records of a recorder, deleting by the filter of the set, transactions.
 - Conditions of the virtual tables are typed lambdas that become SQL with parameters: over the records before they are summed, and over the rows after it. A virtual table groups by all the dimensions, or by those a grouping names.
 - Catalogs: flat, hierarchical (groups and elements, or elements alone) and owned by another catalog; a code unique by its series; the deletion mark.
-- Elements: inserted, updated, deleted and marked, with the parent and the owner checked by the library; read by id, code, description, owner, parent, hierarchy and condition.
+- Elements: inserted, updated, deleted and marked, with the parent and the owner checked by the library and the version of the row kept, as the optimistic lock of 1C does; read by id, code, description, owner, parent, hierarchy and condition, and every tree by a condition too.
 - Schema: a creation script and `EnsureCreated`.
 - Tenants: a store can keep them. Every table starts with the tenant, which PostgreSQL fills from a setting of the transaction, and the row-level security of every table keeps the rows of tenants apart.
 
@@ -142,26 +142,32 @@ public sealed class StockTurnoverRow
 }
 ```
 
-Elements of a catalog are written one at a time. An element without an id gets one when it is inserted; an update writes a stored element. The library checks the parent and the owner, so nothing is written under a missing group or to a missing owner.
+Elements of a catalog are written one at a time. An element without an id gets one when it is inserted; an update writes a stored element. The library checks the parent and the owner, so nothing is written under a missing group, under a parent of another owner or to a missing owner.
 
 ```csharp
-var lenses = new Nomenclature { Code = "00000000001", Description = "Lenses", IsGroup = true };
-await session.InsertAsync(lenses);                                      // lenses.Id is set
-var lens = new Nomenclature { Code = "00000000002", Description = "Lens 50mm", Parent = lenses.Id };
+// A group needs no code in a catalog with a code; an element needs one.
+var lenses = new Nomenclature { Description = "Lenses", IsGroup = true };
+await session.InsertAsync(lenses);                                      // lenses.Id and lenses.Version are set
+var lens = new Nomenclature { Code = "00000000001", Description = "Lens 50mm", Parent = lenses.Id };
 await session.InsertAsync(lens);
 await session.InsertAsync(new Unit { Code = "00001", Description = "pcs", Owner = lens.Id, Factor = 1m });
 
 // Read by code within its owner, as children of a group, as the whole tree, or by a condition.
 var pcs = await session.FindByCodeAsync<Unit>("00001", owner: lens.Id);
 var children = await session.SelectByParentAsync<Nomenclature>(lenses.Id);
-var tree = await session.SelectInHierarchyAsync<Nomenclature>(lenses.Id);
+var tree = await session.SelectInHierarchyAsync<Nomenclature>(lenses.Id, x => !x.IsGroup);
 var services = await session.SelectAsync<Nomenclature>(x => x.Service);
 
-// Mark, update and delete: the mark reaches everything under the group.
-await session.SetDeletionMarkAsync<Nomenclature>(lenses.Id);
+// An element carries the version of its row: a write sets it and every reader answers it.
+// An update writes only while the row is of that version, as the optimistic lock of 1C does.
 lens.Description = "Lens 50mm f/1.8";
 await session.UpdateAsync(lens);
+
+// Mark, then delete from the leaves: the mark reaches everything under the group,
+// and a delete takes only what has nothing under it, with what the element owned.
+await session.SetDeletionMarkAsync<Nomenclature>(lenses.Id);
 await session.DeleteAsync<Nomenclature>(lens.Id);
+await session.DeleteAsync<Nomenclature>(lenses.Id);
 ```
 
 Only the SQL is needed, for Dapper or EF Core? It is public:
@@ -215,18 +221,20 @@ More rules:
 
 ## Catalogs
 
-A catalog is an element class marked with `[Catalog]`. Its standard attributes are `Id`, `Code`, `Description`, `Parent`, `IsGroup`, `Owner` and `DeletionMark`; which of them it stores follows from the attribute of the catalog.
+A catalog is an element class marked with `[Catalog]`. Its standard attributes are `Id`, `Code`, `Description`, `Parent`, `IsGroup`, `Owner` and `DeletionMark`; which of them it stores follows from the attribute of the catalog. `Version` is the version of the row of an element: no column of its own is stored for it.
 
 - `Hierarchy`: `None` (flat), `GroupsAndElements` (only a group can be a parent) or `Elements` (an element can be the parent of another; there are no groups).
-- `Owner`: the element class of the catalog that owns this one. Every element and group of an owned catalog has an owner.
-- `CodeLength` (0: no code) and `DescriptionLength` (150 by default). A catalog with a code refuses an empty code; a longer code or description is refused before the database is touched.
+- `Owner`: the element class of the catalog that owns this one. Every element and group of an owned catalog has an owner, and so does its parent: an element and its parent have one owner.
+- `CodeLength` (0: no code) and `DescriptionLength` (150 by default). In a catalog with a code every element has one, and an empty code is refused; a group may have none, and comes before the coded elements of its parent. A longer code or description is refused before the database is touched.
 - `CodeSeries`: where codes are unique. `WholeCatalog` by default, `WithinOwner`, `WithinParent` (the elements of the root share one series), or `None` to turn the check off.
 - `InsertAsync` gives an element without an id one; `UpdateAsync` writes a stored element and refuses one that is not stored. The kind of a stored element, a group or an element, cannot change.
-- The library checks the parent and the owner inside the statement: nothing is written under a missing parent, under an element where only a group can stand, under the element itself or below it, or with a missing owner. The tables have no foreign keys: the application's own SQL is not protected.
+- `Version` is set by an insert and an update, and answered by every reader. An update writes only while the stored row is of that version: an element that was not read, or one changed by another session since, is refused. `DeleteAsync` and `SetDeletionMarkAsync` take the version as well when you want the same check there, and a mark changes the version of everything it reaches.
+- The library checks the parent and the owner inside the statement: nothing is written under a missing parent, under an element where only a group can stand, under a parent of another owner, under the element itself or below it, or with a missing owner. The owner of an element does not change while elements or groups of another owner are under it: move them out first. The tables have no foreign keys: the application's own SQL is not protected.
 - `SetDeletionMarkAsync` marks an element, everything under it in a hierarchy, and the elements of the catalogs owned by it and by everything under it, as in 1C. A marked element is read like any other.
 - `DeleteAsync` deletes an element only when nothing is under it, a group too; an owner takes the elements of its owned catalogs with it.
-- Readers answer in the order of the catalog: by code, else by description, else by id. `SelectInHierarchyAsync` answers in depth first, a parent before its children.
+- Readers answer in the order of the catalog: by code, else by description, else by id. `SelectInHierarchyAsync` answers in depth first, a parent before its children, and `SelectByParentAsync`, `SelectByOwnerAsync` and `SelectInHierarchyAsync` take a condition, as `SelectAsync` does.
 - A standard attribute the catalog does not store is left out of a write, as `Period` of a register without periodicity.
+- `ColumnName` of a requisite cannot be the name of a standard column, stored by the catalog or not, nor `path`, `visited` or `trail`, which the reader of a hierarchy gives to columns of its own.
 
 ## Totals
 
@@ -252,7 +260,7 @@ The schema `reg`, one table per register. The columns `period`, `recorder`, `lin
 
 Periodic registers with dimensions get an index `ix_<name>_dims` on the dimensions and the period. PostgreSQL gives an identifier 63 bytes, so keep the name of such a register to 55 characters: with a longer one the server cuts the name of the index. A register with totals gets its table `reg.<name>_totals` and an index `ix_<name>_period` on the period of its records, and refuses a name longer than 50 characters. `EnsureCreated` is safe to run again; for managed migrations take `store.Sql.CreateScript()`.
 
-The catalogs are in the schema `cat`, one table per catalog, named after it. The columns `id`, `deletion_mark` and the requisites are always there; `code` (`varchar(CodeLength)`), `description` (`varchar(DescriptionLength)`), `parent`, `is_group` and `owner` come when the catalog has them. The primary key is `id`. A hierarchical catalog gets `ix_<name>_parent`, an owned one `ix_<name>_owner`, and one with a code series the unique index `ux_<name>_code`. A catalog name has at most 53 characters, so that every index name fits in 63 bytes. The part of the script that creates the catalogs comes only when the model has one.
+The catalogs are in the schema `cat`, one table per catalog, named after it. The columns `id`, `deletion_mark` and the requisites are always there; `code` (`varchar(CodeLength)`), `description` (`varchar(DescriptionLength)`), `parent`, `is_group` and `owner` come when the catalog has them. The primary key is `id`. A hierarchical catalog gets `ix_<name>_parent`, an owned one `ix_<name>_owner`, and one with a code series the unique index `ux_<name>_code`, on the rows with a code alone where a group may have none. An index that exists is not altered: the partial index is for a new store, as tenancy is, and on an older one a second group without a code is refused as a duplicate. No column stores the version of an element: it is the system column `xmin` of its row. A catalog name has at most 53 characters, so that every index name fits in 63 bytes. The part of the script that creates the catalogs comes only when the model has one.
 
 A store that keeps tenants starts every table with the column `tenant_id`, and every key and index with it: see [Tenants](#tenants).
 
@@ -299,6 +307,8 @@ await transaction.CommitAsync();
 - A catalog has no predefined elements, no tabular sections and no autonumbering of codes: the application gives the codes. A code is a string of variable length; there is no numeric code and no fixed length. A catalog has one owner, and elements are written one at a time.
 - Every requisite of a catalog belongs to every element of it: there are no requisites that belong to one type of item alone, as the additional attributes by a kind of item in 1C:Enterprise configurations do. Which requisites an element fills is the application's business, and an element that has no use for one leaves it empty. In 1C:Enterprise those attributes are made by the Properties subsystem of the standard library, not by the platform.
 - The parent and the owner of an element are checked by the library alone: the tables have no foreign keys, and the application's own SQL can write what the library refuses. Nothing checks the references to an element from a register or from another element: a dimension is a `Guid`, and a deleted element leaves them as they are. In 1C:Enterprise the deletion of marked objects checks where an object is used.
+- The owner of an element cannot change while something under it has another owner: what is under a parent has the owner of the parent, and 1C:Enterprise does not carry a new owner down to what is under it. Move what is under it out first.
+- There is no pessimistic lock of an element, no lock of a form: the version is checked by a write alone. An application that needs one holds a transaction with `SELECT … FOR UPDATE`.
 - A condition is a lambda over the fields of the record, and a `having` a lambda over the columns of a virtual table. There is no query language and no joins.
 - A virtual table groups by all the dimensions, or by those a `grouping` names; 1C:Enterprise needs a query over the virtual table for a part of them.
 - `BalanceAndTurnoversAsync` is not split by recorder: only as a whole or by intervals.
@@ -313,7 +323,7 @@ dotnet test
 The unit tests need no database. The integration tests need a PostgreSQL server, in one of two ways:
 
 - Docker: Testcontainers starts `postgres:18`.
-- A server that already runs: set `INFOBASE_TEST_CONNECTION_STRING` (a CI service, an embedded instance). The tests create the schema `reg` in it, as they do with Testcontainers, so the server must be a disposable one.
+- A server that already runs: set `INFOBASE_TEST_CONNECTION_STRING` (a CI service, an embedded instance). The tests create the schemas `reg` and `cat` in it, as they do with Testcontainers, so the server must be a disposable one.
 - With neither, the integration tests are skipped.
 
 The `NpgsqlVersion` property picks the Npgsql version for the tests, for example `dotnet test -p:NpgsqlVersion=11.0.0`.

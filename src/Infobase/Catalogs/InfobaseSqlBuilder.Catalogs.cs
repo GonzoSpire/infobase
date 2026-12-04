@@ -9,6 +9,11 @@ public sealed partial class InfobaseSqlBuilder
     // PostgreSQL parses the clause with its path column named; "trail" is apart from any column of the queries.
     private const string Visited = " CYCLE \"id\" SET \"visited\" TO true DEFAULT false USING \"trail\"\n";
 
+    // The version of an element is the number of the transaction that wrote its row last, which PostgreSQL keeps in xmin.
+    private const string VersionColumn = "(\"xmin\"::text)::bigint AS \"version\"";
+    private const string StoredVersion = "(\"stored\".\"xmin\"::text)::bigint";
+    private const string RowVersion = "(\"xmin\"::text)::bigint";
+
     /// <summary>The schema of the catalogs and the table and the indexes of every catalog.</summary>
     private string CatalogScript()
     {
@@ -94,8 +99,9 @@ public sealed partial class InfobaseSqlBuilder
         $"CREATE INDEX IF NOT EXISTS {Naming.Quote("ix_" + catalog.Name + "_owner")} ON {catalog.QuotedTableName} ({QuoteColumns(WithTenant(["owner"]))});";
 
     // A NULL is no value to a unique index unless told so, and the elements of the root of a hierarchy have no parent.
+    // Only a group may have no code: the rows without one stay out of the index, or two of them would meet on it.
     private string CreateCodeIndex(CatalogDefinition catalog) =>
-        $"CREATE UNIQUE INDEX IF NOT EXISTS {Naming.Quote("ux_" + catalog.Name + "_code")} ON {catalog.QuotedTableName} ({QuoteColumns(WithTenant(CodeKey(catalog)))}) NULLS NOT DISTINCT;";
+        $"CREATE UNIQUE INDEX IF NOT EXISTS {Naming.Quote("ux_" + catalog.Name + "_code")} ON {catalog.QuotedTableName} ({QuoteColumns(WithTenant(CodeKey(catalog)))}) NULLS NOT DISTINCT{(catalog.HasGroups ? " WHERE \"code\" IS NOT NULL" : string.Empty)};";
 
     /// <summary>
     /// The columns a code is unique by: the code, and what the series of the catalog puts in front
@@ -108,13 +114,16 @@ public sealed partial class InfobaseSqlBuilder
         _ => ["code"],
     };
 
+    /// <summary>What a reader of a catalog answers: every column it stores, then the version of the row.</summary>
+    private static string SelectedColumns(CatalogDefinition catalog) => $"{QuoteColumns(catalog.Columns)}, {VersionColumn}";
+
     /// <summary>The element of a catalog with the id, with every column the catalog stores.</summary>
     public SqlStatement Get<T>(Guid id)
         where T : CatalogElement
     {
         var catalog = _model.GetCatalog(typeof(T));
         var sql = new SqlText();
-        sql.Append($"SELECT {QuoteColumns(catalog.Columns)}\nFROM {catalog.QuotedTableName}\nWHERE \"id\" = {sql.Param(id)}");
+        sql.Append($"SELECT {SelectedColumns(catalog)}\nFROM {catalog.QuotedTableName}\nWHERE \"id\" = {sql.Param(id)}");
         return sql.Build();
     }
 
@@ -154,7 +163,7 @@ public sealed partial class InfobaseSqlBuilder
         }
 
         var sql = new SqlText();
-        sql.Append($"SELECT {QuoteColumns(catalog.Columns)}\nFROM {catalog.QuotedTableName}\nWHERE \"code\" = {sql.Param(code)}");
+        sql.Append($"SELECT {SelectedColumns(catalog)}\nFROM {catalog.QuotedTableName}\nWHERE \"code\" = {sql.Param(code)}");
         if (owner is not null)
         {
             sql.Append($" AND \"owner\" = {sql.Param(owner)}");
@@ -185,7 +194,7 @@ public sealed partial class InfobaseSqlBuilder
         }
 
         var sql = new SqlText();
-        sql.Append($"SELECT {QuoteColumns(catalog.Columns)}\nFROM {catalog.QuotedTableName}\nWHERE \"description\" = {sql.Param(description)}")
+        sql.Append($"SELECT {SelectedColumns(catalog)}\nFROM {catalog.QuotedTableName}\nWHERE \"description\" = {sql.Param(description)}")
             .Append($"\nORDER BY {Order(catalog)}\nLIMIT 1");
         return sql.Build();
     }
@@ -199,7 +208,7 @@ public sealed partial class InfobaseSqlBuilder
     {
         var catalog = _model.GetCatalog(typeof(T));
         var sql = new SqlText();
-        sql.Append($"SELECT {QuoteColumns(catalog.Columns)}\nFROM {catalog.QuotedTableName}");
+        sql.Append($"SELECT {SelectedColumns(catalog)}\nFROM {catalog.QuotedTableName}");
         if (condition is not null)
         {
             sql.Append("\nWHERE ");
@@ -212,47 +221,62 @@ public sealed partial class InfobaseSqlBuilder
 
     /// <summary>
     /// The elements and groups directly under a parent, in the order of the catalog; without a
-    /// parent, those of the root.
+    /// parent, those of the root. Only those that match a condition, when there is one.
     /// </summary>
+    /// <param name="parent">The parent of the elements and groups; null for the root.</param>
+    /// <param name="condition">The condition of the elements and groups, over the stored standard attributes and the requisites.</param>
     /// <exception cref="InvalidOperationException">The catalog is not hierarchical.</exception>
-    public SqlStatement SelectByParent<T>(Guid? parent = null)
+    public SqlStatement SelectByParent<T>(Guid? parent = null, Expression<Func<T, bool>>? condition = null)
         where T : CatalogElement
     {
         var catalog = Hierarchical(typeof(T), nameof(SelectByParent));
         var sql = new SqlText();
-        sql.Append($"SELECT {QuoteColumns(catalog.Columns)}\nFROM {catalog.QuotedTableName}\nWHERE ");
-        if (parent is null)
+        sql.Append($"SELECT {SelectedColumns(catalog)}\nFROM {catalog.QuotedTableName}\nWHERE ");
+        sql.Append(parent is null ? "\"parent\" IS NULL" : $"\"parent\" = {sql.Param(parent)}");
+        if (condition is not null)
         {
-            sql.Append("\"parent\" IS NULL");
-        }
-        else
-        {
-            sql.Append($"\"parent\" = {sql.Param(parent)}");
+            sql.Append(" AND ");
+            FilterTranslator.Append(sql, catalog, condition);
         }
 
         sql.Append($"\nORDER BY {Order(catalog)}");
         return sql.Build();
     }
 
-    /// <summary>The elements and groups of one owner, in the order of the catalog.</summary>
+    /// <summary>
+    /// The elements and groups of one owner, in the order of the catalog. Only those that match
+    /// a condition, when there is one.
+    /// </summary>
+    /// <param name="owner">The owner of the elements and groups.</param>
+    /// <param name="condition">The condition of the elements and groups, over the stored standard attributes and the requisites.</param>
     /// <exception cref="InvalidOperationException">The catalog has no owner.</exception>
-    public SqlStatement SelectByOwner<T>(Guid owner)
+    public SqlStatement SelectByOwner<T>(Guid owner, Expression<Func<T, bool>>? condition = null)
         where T : CatalogElement
     {
         var catalog = Owned(typeof(T), nameof(SelectByOwner));
         var sql = new SqlText();
-        sql.Append($"SELECT {QuoteColumns(catalog.Columns)}\nFROM {catalog.QuotedTableName}\nWHERE \"owner\" = {sql.Param(owner)}")
-            .Append($"\nORDER BY {Order(catalog)}");
+        sql.Append($"SELECT {SelectedColumns(catalog)}\nFROM {catalog.QuotedTableName}\nWHERE \"owner\" = {sql.Param(owner)}");
+        if (condition is not null)
+        {
+            sql.Append(" AND ");
+            FilterTranslator.Append(sql, catalog, condition);
+        }
+
+        sql.Append($"\nORDER BY {Order(catalog)}");
         return sql.Build();
     }
 
     /// <summary>
     /// Every element and group under a parent, on every level, without the parent itself; in the
     /// order of the catalog, in depth first, so that a parent comes before its children. Without
-    /// a parent, everything in the catalog, and the elements of the root come first.
+    /// a parent, everything in the catalog, and the elements of the root come first. A condition
+    /// selects the rows that are answered; the traversal goes through the whole tree, so an
+    /// element is answered under a parent that does not match it.
     /// </summary>
+    /// <param name="parent">The parent of the elements and groups; null for the root.</param>
+    /// <param name="condition">The condition of the elements and groups, over the stored standard attributes and the requisites.</param>
     /// <exception cref="InvalidOperationException">The catalog is not hierarchical.</exception>
-    public SqlStatement SelectInHierarchy<T>(Guid? parent = null)
+    public SqlStatement SelectInHierarchy<T>(Guid? parent = null, Expression<Func<T, bool>>? condition = null)
         where T : CatalogElement
     {
         var catalog = Hierarchical(typeof(T), nameof(SelectInHierarchy));
@@ -262,36 +286,56 @@ public sealed partial class InfobaseSqlBuilder
         var path = Path(catalog);
 
         var sql = new SqlText();
-        sql.Append($"WITH RECURSIVE \"tree\" AS (\n    SELECT {columns}, {path.Base} AS \"path\"\n    FROM {table}\n    WHERE ");
-        if (parent is null)
+        sql.Append($"WITH RECURSIVE \"tree\" AS (\n    SELECT {SelectedColumns(catalog)}, {path.Base} AS \"path\"\n    FROM {table}\n    WHERE ");
+        sql.Append(parent is null ? "\"parent\" IS NULL" : $"\"parent\" = {sql.Param(parent)}");
+
+        sql.Append($"\n    UNION ALL\n    SELECT {qualified}, (\"element\".\"xmin\"::text)::bigint, \"tree\".\"path\" || {path.Step}\n    FROM {table} \"element\"\n")
+            .Append($"        JOIN \"tree\" ON \"element\".\"parent\" = \"tree\".\"id\"\n){Visited}")
+            .Append($"SELECT {columns}, \"version\"\nFROM \"tree\"\nWHERE NOT \"visited\"");
+        if (condition is not null)
         {
-            sql.Append("\"parent\" IS NULL");
-        }
-        else
-        {
-            sql.Append($"\"parent\" = {sql.Param(parent)}");
+            sql.Append(" AND ");
+            FilterTranslator.Append(sql, catalog, condition);
         }
 
-        sql.Append($"\n    UNION ALL\n    SELECT {qualified}, \"tree\".\"path\" || {path.Step}\n    FROM {table} \"element\"\n")
-            .Append($"        JOIN \"tree\" ON \"element\".\"parent\" = \"tree\".\"id\"\n){Visited}")
-            .Append($"SELECT {columns}\nFROM \"tree\"\nWHERE NOT \"visited\"\nORDER BY \"path\"");
+        sql.Append("\nORDER BY \"path\"");
         return sql.Build();
     }
 
     // The path orders the tree in depth first: a child follows its parent, and siblings follow the order of the catalog.
     private static (string Base, string Step) Path(CatalogDefinition catalog)
     {
-        var key = catalog.HasCode ? "\"code\"" : catalog.HasDescription ? "\"description\"" : null;
-        return key is null
-            ? ("ARRAY[\"id\"::text]", "ARRAY[\"element\".\"id\"::text]")
-            : ($"ARRAY[{key}, \"id\"::text]", $"ARRAY[\"element\".{key}, \"element\".\"id\"::text]");
+        var keys = new List<string>();
+        var steps = new List<string>();
+        if (catalog.HasCode)
+        {
+            // A row without a code, which only a group can be, comes first: it sorts as if its code were empty.
+            var code = catalog.HasGroups ? "COALESCE(\"code\", '')" : "\"code\"";
+            keys.Add(code);
+            steps.Add(code.Replace("\"code\"", "\"element\".\"code\"", StringComparison.Ordinal));
+            if (catalog.HasGroups && catalog.HasDescription)
+            {
+                keys.Add("\"description\"");
+                steps.Add("\"element\".\"description\"");
+            }
+        }
+        else if (catalog.HasDescription)
+        {
+            keys.Add("\"description\"");
+            steps.Add("\"element\".\"description\"");
+        }
+
+        keys.Add("\"id\"::text");
+        steps.Add("\"element\".\"id\"::text");
+        return ($"ARRAY[{string.Join(", ", keys)}]", $"ARRAY[{string.Join(", ", steps)}]");
     }
 
     /// <summary>
     /// Inserts an element. Its parent and its owner are checked by the statement itself: nothing
     /// is written, and no row is answered, when the parent is missing, is no group where only a
-    /// group can stand above, is the element itself or below it, or when the owner is missing.
-    /// An element is never inserted marked, and its tenant is that of the transaction.
+    /// group can stand above, is of another owner, is the element itself or below it, or when the
+    /// owner is missing. An element is never inserted marked, and its tenant is that of the
+    /// transaction. The statement answers the version of the new row.
     /// </summary>
     internal SqlStatement Insert(CatalogDefinition catalog, CatalogElement element)
     {
@@ -311,7 +355,7 @@ public sealed partial class InfobaseSqlBuilder
         var checks = ReferenceChecks(catalog, element, parameters);
         if (checks.Count == 0)
         {
-            sql.Append($"{insert}\nVALUES\n    ({values})");
+            sql.Append($"{insert}\nVALUES\n    ({values})\nRETURNING {RowVersion}");
             return sql.Build();
         }
 
@@ -320,7 +364,7 @@ public sealed partial class InfobaseSqlBuilder
             sql.Append(Above(catalog, parameters["parent"]));
         }
 
-        sql.Append($"{insert}\nSELECT {values}\nWHERE {string.Join("\n  AND ", checks)}");
+        sql.Append($"{insert}\nSELECT {values}\nWHERE {string.Join("\n  AND ", checks)}\nRETURNING {RowVersion}");
         return sql.Build();
 
         // The tenant comes from the transaction as the mark comes from the statement; every other column is a parameter.
@@ -337,8 +381,10 @@ public sealed partial class InfobaseSqlBuilder
 
     /// <summary>
     /// Updates a stored element: its code, its description, its parent, its owner and its
-    /// requisites. Its kind and its deletion mark stay. No row is answered when it is not stored,
-    /// when its kind would change, or for the reasons an insert answers none.
+    /// requisites. Its kind and its deletion mark stay. No row is answered when the element is
+    /// not the version it was read as, when its kind would change, when the owner of an element
+    /// with elements or groups of another owner under it would change, or for the reasons an
+    /// insert answers none. The statement answers the version of the written row.
     /// </summary>
     /// <exception cref="NotSupportedException">The catalog stores nothing an update could change.</exception>
     internal SqlStatement Update(CatalogDefinition catalog, CatalogElement element)
@@ -363,6 +409,8 @@ public sealed partial class InfobaseSqlBuilder
 
         parameters.Add("id", sql.Param(element.Id));
         var conditions = new List<string> { $"\"stored\".\"id\" = {parameters["id"]}" };
+        // An update writes the element as it was read: the row is written only while it is still of that version.
+        conditions.Add($"{StoredVersion} = {sql.Param(element.Version)}");
         if (catalog.HasGroups)
         {
             // The kind of a stored element cannot change: a group stays a group, an element an element.
@@ -370,12 +418,19 @@ public sealed partial class InfobaseSqlBuilder
         }
 
         conditions.AddRange(ReferenceChecks(catalog, element, parameters));
+        if (catalog.IsOwned && catalog.IsHierarchical)
+        {
+            // What is under the element keeps its owner: under a parent of another owner it could not be written.
+            conditions.Add(
+                $"NOT EXISTS (SELECT 1 FROM {catalog.QuotedTableName} WHERE \"parent\" = {parameters["id"]} AND \"owner\" IS DISTINCT FROM {parameters["owner"]})");
+        }
+
         if (NeedsAncestors(catalog, element))
         {
             sql.Append(Above(catalog, parameters["parent"]));
         }
 
-        sql.Append($"UPDATE {catalog.QuotedTableName} AS \"stored\"\nSET {string.Join(", ", assignments)}\nWHERE {string.Join("\n  AND ", conditions)}");
+        sql.Append($"UPDATE {catalog.QuotedTableName} AS \"stored\"\nSET {string.Join(", ", assignments)}\nWHERE {string.Join("\n  AND ", conditions)}\nRETURNING {RowVersion}");
         return sql.Build();
     }
 
@@ -398,7 +453,8 @@ public sealed partial class InfobaseSqlBuilder
 
     /// <summary>
     /// The conditions of a write that check the parent and the owner of an element: they stand in
-    /// the statement itself, so nothing is written when one of them fails.
+    /// the statement itself, so nothing is written when one of them fails. In an owned catalog a
+    /// parent has the owner of the element.
     /// </summary>
     private static List<string> ReferenceChecks(CatalogDefinition catalog, CatalogElement element, IReadOnlyDictionary<string, string> parameters)
     {
@@ -407,9 +463,10 @@ public sealed partial class InfobaseSqlBuilder
         if (NeedsAncestors(catalog, element))
         {
             var parent = parameters["parent"];
+            var owner = catalog.IsOwned ? $" AND \"owner\" = {parameters["owner"]}" : string.Empty;
             checks.Add(catalog.HasGroups
-                ? $"EXISTS (SELECT 1 FROM {table} WHERE \"id\" = {parent} AND \"is_group\")"
-                : $"EXISTS (SELECT 1 FROM {table} WHERE \"id\" = {parent})");
+                ? $"EXISTS (SELECT 1 FROM {table} WHERE \"id\" = {parent} AND \"is_group\"{owner})"
+                : $"EXISTS (SELECT 1 FROM {table} WHERE \"id\" = {parent}{owner})");
             checks.Add($"NOT EXISTS (SELECT 1 FROM \"above\" WHERE \"id\" = {parameters["id"]})");
         }
 
@@ -430,14 +487,15 @@ public sealed partial class InfobaseSqlBuilder
     /// <summary>
     /// Deletes an element with nothing under it: in a hierarchy, an element with elements or
     /// groups under it answers no row, as in 1C:Enterprise. The elements of the catalogs it owns
-    /// go with an owner, by <see cref="DeleteOwned"/>.
+    /// go with an owner, by <see cref="DeleteOwned"/>. A version other than zero makes the
+    /// statement answer no row when the stored element is not of it.
     /// </summary>
-    internal SqlStatement Delete(CatalogDefinition catalog, Guid id)
+    internal SqlStatement Delete(CatalogDefinition catalog, Guid id, long version = 0)
     {
         var sql = new SqlText();
         var table = catalog.QuotedTableName;
         var parameter = sql.Param(id);
-        sql.Append($"DELETE FROM {table} WHERE \"id\" = {parameter}");
+        sql.Append($"DELETE FROM {table} WHERE \"id\" = {parameter}{OfVersion(sql, version)}");
         if (catalog.IsHierarchical)
         {
             sql.Append($"\n    AND NOT EXISTS (SELECT 1 FROM {table} \"child\" WHERE \"child\".\"parent\" = {parameter})");
@@ -462,13 +520,17 @@ public sealed partial class InfobaseSqlBuilder
     /// <summary>
     /// Sets or clears the deletion mark of an element, of everything under it in a hierarchy, and
     /// of the elements of the catalogs owned by the element and by everything under it, and of
-    /// those they own. The first statement answers no row when the element is not stored.
+    /// those they own. The first statement answers no row when the element is not stored, or
+    /// when a version other than zero is given and the stored element is not of it.
     /// </summary>
-    internal IReadOnlyList<SqlStatement> SetDeletionMark(CatalogDefinition catalog, Guid id, bool mark)
+    internal IReadOnlyList<SqlStatement> SetDeletionMark(CatalogDefinition catalog, Guid id, bool mark, long version = 0)
     {
         var statements = new List<SqlStatement>
         {
-            Mark(catalog, sql => $"SELECT \"id\" FROM {catalog.QuotedTableName} WHERE \"id\" = {sql.Param(id)}", mark),
+            Mark(
+                catalog,
+                sql => $"SELECT \"id\" FROM {catalog.QuotedTableName} WHERE \"id\" = {sql.Param(id)}{OfVersion(sql, version)}",
+                mark),
         };
 
         // Everything under the element gets the mark, and so do the elements of the catalogs it owns.
@@ -476,6 +538,9 @@ public sealed partial class InfobaseSqlBuilder
             Mark(owned, sql => $"SELECT \"id\" FROM {owned.QuotedTableName} WHERE {OwnedBy(owned, catalog, IdsOf(catalog, sql.Param(id), wholeTree: true))}", mark)));
         return statements;
     }
+
+    // The condition of the version of a row, when one is given: zero is no version.
+    private static string OfVersion(SqlText sql, long version) => version == 0 ? string.Empty : $" AND {RowVersion} = {sql.Param(version)}";
 
     // Marks the elements of a select of ids and, in a hierarchy, everything under them.
     private static SqlStatement Mark(CatalogDefinition catalog, Func<SqlText, string> ids, bool mark)
@@ -559,47 +624,72 @@ public sealed partial class InfobaseSqlBuilder
 
     /// <summary>
     /// What made an insert or an update of an element answer no row: whether the element is
-    /// stored and of what kind, and whether its parent and its owner exist and can stand above it.
+    /// stored and of what kind and version, whether its parent and its owner exist and can stand
+    /// above it, and whether what is under it is of the owner the element would have.
     /// </summary>
     internal SqlStatement Refusals(CatalogDefinition catalog, CatalogElement element)
     {
         var sql = new SqlText();
         var table = catalog.QuotedTableName;
         var id = sql.Param(element.Id);
-        var columns = new List<string> { $"EXISTS (SELECT 1 FROM {table} WHERE \"id\" = {id}) AS \"stored\"" };
+        var version = sql.Param(element.Version);
+        var parent = NeedsAncestors(catalog, element) ? sql.Param(element.Parent) : null;
+        var owner = catalog.IsOwned ? sql.Param(element.Owner) : null;
+        var columns = new List<string>
+        {
+            $"EXISTS (SELECT 1 FROM {table} WHERE \"id\" = {id}) AS \"stored\"",
+            $"EXISTS (SELECT 1 FROM {table} WHERE \"id\" = {id} AND {RowVersion} = {version}) AS \"unchanged\"",
+        };
         if (catalog.HasGroups)
         {
             columns.Add($"COALESCE((SELECT \"is_group\" FROM {table} WHERE \"id\" = {id}), false) AS \"stored_is_group\"");
         }
 
-        if (NeedsAncestors(catalog, element))
+        if (parent is not null)
         {
-            var parent = sql.Param(element.Parent);
             columns.Add($"EXISTS (SELECT 1 FROM {table} WHERE \"id\" = {parent}) AS \"parent_exists\"");
             if (catalog.HasGroups)
             {
                 columns.Add($"COALESCE((SELECT \"is_group\" FROM {table} WHERE \"id\" = {parent}), false) AS \"parent_is_group\"");
             }
 
+            if (owner is not null)
+            {
+                columns.Add($"EXISTS (SELECT 1 FROM {table} WHERE \"id\" = {parent} AND \"owner\" = {owner}) AS \"parent_owner\"");
+            }
+
             columns.Add($"EXISTS ({Above(catalog, parent).TrimEnd()} SELECT 1 FROM \"above\" WHERE \"id\" = {id}) AS \"cycle\"");
         }
 
-        if (catalog.IsOwned)
+        if (owner is not null)
         {
-            columns.Add($"EXISTS (SELECT 1 FROM {catalog.Owner!.QuotedTableName} WHERE \"id\" = {sql.Param(element.Owner)}) AS \"owner_exists\"");
+            columns.Add($"EXISTS (SELECT 1 FROM {catalog.Owner!.QuotedTableName} WHERE \"id\" = {owner}) AS \"owner_exists\"");
+            if (catalog.IsHierarchical)
+            {
+                columns.Add(
+                    $"EXISTS (SELECT 1 FROM {table} WHERE \"parent\" = {id} AND \"owner\" IS DISTINCT FROM {owner}) AS \"children_of_another_owner\"");
+            }
         }
 
         sql.Append("SELECT ").Append(string.Join(", ", columns));
         return sql.Build();
     }
 
-    /// <summary>What made a delete answer no row: whether the element is stored, and whether it has children.</summary>
-    internal SqlStatement DeleteRefusals(CatalogDefinition catalog, Guid id)
+    /// <summary>
+    /// What made a delete or a mark by id answer no row: whether the element is stored, whether
+    /// it is still of the version given, and whether it has children.
+    /// </summary>
+    internal SqlStatement RowRefusals(CatalogDefinition catalog, Guid id, long version = 0)
     {
         var sql = new SqlText();
         var table = catalog.QuotedTableName;
         var parameter = sql.Param(id);
         var columns = new List<string> { $"EXISTS (SELECT 1 FROM {table} WHERE \"id\" = {parameter}) AS \"stored\"" };
+        if (version != 0)
+        {
+            columns.Add($"EXISTS (SELECT 1 FROM {table} WHERE \"id\" = {parameter} AND {RowVersion} = {sql.Param(version)}) AS \"unchanged\"");
+        }
+
         if (catalog.IsHierarchical)
         {
             columns.Add($"EXISTS (SELECT 1 FROM {table} \"child\" WHERE \"child\".\"parent\" = {parameter}) AS \"has_children\"");
@@ -650,6 +740,19 @@ public sealed partial class InfobaseSqlBuilder
     }
 
     // The order of the rows of a catalog: by code, else by description, else by id; the id ends a tie.
-    private static string Order(CatalogDefinition catalog) =>
-        catalog.HasCode ? "\"code\", \"id\"" : catalog.HasDescription ? "\"description\", \"id\"" : "\"id\"";
+    // A row without a code, which only a group can be, comes first, by its description: it sorts as if its code were empty.
+    private static string Order(CatalogDefinition catalog)
+    {
+        if (!catalog.HasCode)
+        {
+            return catalog.HasDescription ? "\"description\", \"id\"" : "\"id\"";
+        }
+
+        if (catalog.HasGroups)
+        {
+            return $"COALESCE(\"code\", ''){(catalog.HasDescription ? ", \"description\"" : string.Empty)}, \"id\"";
+        }
+
+        return "\"code\", \"id\"";
+    }
 }

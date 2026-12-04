@@ -142,6 +142,25 @@ public sealed class MaterializerTests
     }
 
     [Fact]
+    public async Task A_column_named_version_fills_the_version_of_an_element()
+    {
+        var table = new DataTable();
+        table.Columns.Add("id", typeof(Guid));
+        table.Columns.Add("version", typeof(long));
+        var id = Guid.NewGuid();
+        table.Rows.Add(id, 42L);
+        using var store = new InfobaseStore(options => options
+            .WithConnectionString("Host=localhost")
+            .Catalog<Partner>());
+
+        var rows = await Materializer.ReadAsync<Partner>(table.CreateDataReader(), store.Model.GetCatalog<Partner>(), Ct);
+
+        // The version is no column of the table: it is the system column of the row, answered under this name.
+        Assert.Equal(42L, Assert.Single(rows).Version);
+        Assert.Equal(0L, new Partner().Version);
+    }
+
+    [Fact]
     public async Task A_column_of_an_enumeration_requisite_is_read_back_as_its_value()
     {
         var table = new DataTable();

@@ -14,7 +14,12 @@ public static class CatalogTypeInspector
     // The longest name derived from it is "ix_<name>_parent", and PostgreSQL cuts an identifier at 63 bytes.
     private static readonly Regex NamePattern = new("^[a-z][a-z0-9_]{0,52}$", RegexOptions.Compiled);
 
-    private static readonly HashSet<string> StandardColumns = ["id", "code", "description", "parent", "is_group", "owner", "deletion_mark"];
+    private static readonly HashSet<string> StandardColumns = ["id", "code", "description", "parent", "is_group", "owner", "deletion_mark", "version"];
+
+    // The reader of a hierarchy selects every column of the catalog into a recursive query, and gives names of its own
+    // to what it adds there: the path that orders the tree, and the mark and the trail of its CYCLE clause. PostgreSQL
+    // refuses the query when a column of the table carries one of these names, so the name is refused here instead.
+    private static readonly HashSet<string> QueryColumns = ["path", "visited", "trail"];
 
     /// <exception cref="InvalidOperationException">The class is not a catalog that can be stored.</exception>
     public static CatalogDefinition Inspect(Type type)
@@ -77,7 +82,7 @@ public static class CatalogTypeInspector
         var requisites = type.GetProperties(BindingFlags.Public | BindingFlags.Instance)
             .Where(property => property.IsDefined(typeof(FieldAttribute), inherit: false))
             .OrderBy(property => property.MetadataToken)
-            .Select(CreateField)
+            .Select(property => CreateField(type, property))
             .ToList();
 
         var repeatedColumn = requisites.GroupBy(field => field.ColumnName).FirstOrDefault(group => group.Count() > 1)?.Key;
@@ -92,9 +97,16 @@ public static class CatalogTypeInspector
             type, name, attribute.Hierarchy, attribute.Owner, attribute.CodeLength, attribute.DescriptionLength, codeSeries, requisites);
     }
 
-    private static CatalogField CreateField(PropertyInfo property)
+    private static CatalogField CreateField(Type type, PropertyInfo property)
     {
         var column = MappedColumn.Of(property, StandardColumns, "every catalog table");
+        if (QueryColumns.Contains(column.ColumnName))
+        {
+            throw new InvalidOperationException(
+                $"The field '{property.Name}' of '{type.FullName}' maps to the column '{column.ColumnName}', which the reader of a hierarchy "
+                + "of the library gives to a column of its own query: give the field another ColumnName.");
+        }
+
         if (column.Attribute is not RequisiteAttribute)
         {
             throw new NotSupportedException(
