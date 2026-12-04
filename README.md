@@ -22,6 +22,7 @@ The first public version, 0.1.0. It holds the registers and the catalogs; docume
 - Catalogs: flat, hierarchical (groups and elements, or elements alone) and owned by another catalog; a code unique by its series; the deletion mark.
 - Elements: inserted, updated, deleted and marked, with the parent and the owner checked by the library; read by id, code, description, owner, parent, hierarchy and condition.
 - Schema: a creation script and `EnsureCreated`.
+- Tenants: a store can keep them. Every table starts with the tenant, which PostgreSQL fills from a setting of the transaction, and the row-level security of every table keeps the rows of tenants apart.
 
 ## Install
 
@@ -253,6 +254,44 @@ Periodic registers with dimensions get an index `ix_<name>_dims` on the dimensio
 
 The catalogs are in the schema `cat`, one table per catalog, named after it. The columns `id`, `deletion_mark` and the requisites are always there; `code` (`varchar(CodeLength)`), `description` (`varchar(DescriptionLength)`), `parent`, `is_group` and `owner` come when the catalog has them. The primary key is `id`. A hierarchical catalog gets `ix_<name>_parent`, an owned one `ix_<name>_owner`, and one with a code series the unique index `ux_<name>_code`. A catalog name has at most 53 characters, so that every index name fits in 63 bytes. The part of the script that creates the catalogs comes only when the model has one.
 
+A store that keeps tenants starts every table with the column `tenant_id`, and every key and index with it: see [Tenants](#tenants).
+
+## Tenants
+
+A store can keep tenants: the rows of one customer of the application are never seen or changed on behalf of another, and PostgreSQL itself enforces it. Tenancy is a setting of the store; without it nothing of this section exists.
+
+```csharp
+await using var store = new InfobaseStore(options => options
+    .WithConnectionString(connectionString)
+    .WithTenancy()                              // the column tenant_id and the setting infobase.tenant_id
+    .Register<Price>()
+    .Catalog<Nomenclature>());
+
+// The application sets the tenant inside its transaction, before it reads or writes.
+await using var connection = new NpgsqlConnection(connectionString);
+await connection.OpenAsync();
+await using var transaction = await connection.BeginTransactionAsync();
+await using (var set = new NpgsqlCommand("SELECT set_config('infobase.tenant_id', $1, true)", connection, transaction))
+{
+    set.Parameters.AddWithValue(tenantId.ToString());
+    await set.ExecuteNonQueryAsync();
+}
+
+// The session rides the connection and the transaction of the application.
+await using var session = await store.OpenSessionAsync(connection, transaction);
+var prices = await session.SliceLastAsync<Price>(date);
+await transaction.CommitAsync();
+```
+
+- The tenant is the standard column `tenant_id` of every table. A record and an element have no field for it: it is no dimension, and it takes no part in a slice or in a grouping.
+- PostgreSQL fills the column and lets a session see the rows of the tenant of its transaction alone, by the setting `infobase.tenant_id`. Set it inside the transaction, with `set_config(..., true)`: a setting of the session outlives the transaction and reaches the next user of the pooled connection.
+- Every key and index starts with `tenant_id`. A code, an id and a recorder are unique within a tenant, and two tenants can hold one key of a register.
+- `CreateScript` and `EnsureCreated` enable and force the row-level security of every table and create its policy `tenant`. A superuser and a role with `BYPASSRLS` see every tenant: run the application under neither. A policy the application replaced is kept when the script runs again.
+- A session of such a store works in the transaction of the caller and owns nothing of it: `OpenSessionAsync(connection, transaction)` neither closes the connection nor commits or rolls back the transaction. Without a transaction the session refuses to read and to write, because nothing would be read and nothing written: the column takes no NULL and the policy shows no row.
+- The totals are those of the tenant of the transaction. Their table is locked as a whole: a recalculation, or the first write of a tenant without totals, pauses the writes of the register in every tenant while it runs.
+- The names are yours: `WithTenancy("customer_id", "app.customer_id")`. No field can map to the column of the tenant.
+- `EnsureCreated` adds nothing to a table that exists: tenancy is for a new store.
+
 ## Differences from 1C
 
 - Totals are opt-in, per register, and only a balance register keeps them: `TotalsPeriodicity` of the attribute. There are no splitters of the totals, and the recalculation is run by the application, never by the library on its own.
@@ -263,7 +302,6 @@ The catalogs are in the schema `cat`, one table per catalog, named after it. The
 - A condition is a lambda over the fields of the record, and a `having` a lambda over the columns of a virtual table. There is no query language and no joins.
 - A virtual table groups by all the dimensions, or by those a `grouping` names; 1C:Enterprise needs a query over the virtual table for a part of them.
 - `BalanceAndTurnoversAsync` is not split by recorder: only as a whole or by intervals.
-- Multi-tenancy is not built in: add the tenant id as a dimension of every register and name it in the conditions.
 - The ordinary .NET runtime only: the mapping of rows and the translation of conditions rely on reflection and expression trees; NativeAOT and trimming are not supported.
 
 ## Testing
@@ -289,6 +327,7 @@ src/Infobase/Registers/           the registers
 src/Infobase/Catalogs/            the catalogs
 tests/Infobase.Tests/             unit tests: the model, the SQL, the translation of conditions, the rounding of periods
 tests/Infobase.IntegrationTests/  against a real PostgreSQL
+CONTEXT.md, docs/adr/             the language of the domain, and the decisions that are hard to reverse
 ```
 
 The [Wiki](#documentation) is a repository of its own, `infobase.wiki`.

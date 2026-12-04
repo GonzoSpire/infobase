@@ -39,6 +39,8 @@ public sealed partial class InfobaseSession
     /// from the beginning, to the interval after the current one. Run it once when a register
     /// gets its totals, and when its movements were changed without the library: a write keeps
     /// the totals correct, but cannot rebuild them. The writes of the register wait until it ends.
+    /// In a store that keeps tenants, the totals are those of the tenant of the transaction, and
+    /// the writes of the register wait in every tenant.
     /// </summary>
     /// <typeparam name="T">Record class of the register.</typeparam>
     /// <param name="from">Start of the first interval to build; the totals of the earlier intervals stay.</param>
@@ -341,10 +343,13 @@ public sealed partial class InfobaseSession
 
     /// <summary>
     /// Runs an action in the transaction of the session or, without one, in a transaction of its
-    /// own that it commits; when that one fails, it is rolled back and the failure is thrown.
+    /// own that it commits; when that one fails, it is rolled back and the failure is thrown. A
+    /// store that keeps tenants has no transaction of its own to run in: the session needs one.
     /// </summary>
+    /// <exception cref="InvalidOperationException">The store keeps tenants and the session has no transaction.</exception>
     private async Task RunInTransactionAsync(Func<CancellationToken, Task> action, CancellationToken cancellationToken)
     {
+        RequireTransaction();
         if (Transaction is not null)
         {
             await action(cancellationToken);

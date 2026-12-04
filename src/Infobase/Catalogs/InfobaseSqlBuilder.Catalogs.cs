@@ -36,14 +36,25 @@ public sealed partial class InfobaseSqlBuilder
             {
                 sql.AppendLine(CreateCodeIndex(catalog));
             }
+
+            if (_tenancy is not null)
+            {
+                sql.AppendLine(RowSecurity("cat", catalog.Name));
+            }
         }
 
         return sql.Build().Text;
     }
 
-    private static string CreateCatalogTable(CatalogDefinition catalog)
+    private string CreateCatalogTable(CatalogDefinition catalog)
     {
-        var columns = new List<string> { "    \"id\" uuid NOT NULL" };
+        var columns = new List<string>();
+        if (_tenancy is not null)
+        {
+            columns.Add($"    {_tenancy.QuotedColumnName} uuid NOT NULL");
+        }
+
+        columns.Add("    \"id\" uuid NOT NULL");
         if (catalog.HasCode)
         {
             columns.Add($"    \"code\" varchar({catalog.CodeLength})");
@@ -71,22 +82,25 @@ public sealed partial class InfobaseSqlBuilder
 
         columns.Add("    \"deletion_mark\" boolean NOT NULL");
         columns.AddRange(catalog.Requisites.Select(field => $"    {field.QuotedColumnName} {field.SqlType}"));
-        columns.Add($"    CONSTRAINT {Naming.Quote("pk_" + catalog.Name)} PRIMARY KEY (\"id\")");
+        columns.Add($"    CONSTRAINT {Naming.Quote("pk_" + catalog.Name)} PRIMARY KEY ({QuoteColumns(WithTenant(["id"]))})");
         return $"CREATE TABLE IF NOT EXISTS {catalog.QuotedTableName} (\n{string.Join(",\n", columns)}\n);";
     }
 
     // The parent column serves the children of a parent, and the check that a group has none.
-    private static string CreateParentIndex(CatalogDefinition catalog) =>
-        $"CREATE INDEX IF NOT EXISTS {Naming.Quote("ix_" + catalog.Name + "_parent")} ON {catalog.QuotedTableName} (\"parent\");";
+    private string CreateParentIndex(CatalogDefinition catalog) =>
+        $"CREATE INDEX IF NOT EXISTS {Naming.Quote("ix_" + catalog.Name + "_parent")} ON {catalog.QuotedTableName} ({QuoteColumns(WithTenant(["parent"]))});";
 
-    private static string CreateOwnerIndex(CatalogDefinition catalog) =>
-        $"CREATE INDEX IF NOT EXISTS {Naming.Quote("ix_" + catalog.Name + "_owner")} ON {catalog.QuotedTableName} (\"owner\");";
+    private string CreateOwnerIndex(CatalogDefinition catalog) =>
+        $"CREATE INDEX IF NOT EXISTS {Naming.Quote("ix_" + catalog.Name + "_owner")} ON {catalog.QuotedTableName} ({QuoteColumns(WithTenant(["owner"]))});";
 
     // A NULL is no value to a unique index unless told so, and the elements of the root of a hierarchy have no parent.
-    private static string CreateCodeIndex(CatalogDefinition catalog) =>
-        $"CREATE UNIQUE INDEX IF NOT EXISTS {Naming.Quote("ux_" + catalog.Name + "_code")} ON {catalog.QuotedTableName} ({QuoteColumns(CodeKey(catalog))}) NULLS NOT DISTINCT;";
+    private string CreateCodeIndex(CatalogDefinition catalog) =>
+        $"CREATE UNIQUE INDEX IF NOT EXISTS {Naming.Quote("ux_" + catalog.Name + "_code")} ON {catalog.QuotedTableName} ({QuoteColumns(WithTenant(CodeKey(catalog)))}) NULLS NOT DISTINCT;";
 
-    /// <summary>The columns a code is unique by: the code, and what the series of the catalog puts in front of it.</summary>
+    /// <summary>
+    /// The columns a code is unique by: the code, and what the series of the catalog puts in front
+    /// of it. The tenant of the store comes before them all: a code is unique within a tenant.
+    /// </summary>
     private static List<string> CodeKey(CatalogDefinition catalog) => catalog.CodeSeries switch
     {
         CodeSeries.WithinOwner => ["owner", "code"],
@@ -277,7 +291,7 @@ public sealed partial class InfobaseSqlBuilder
     /// Inserts an element. Its parent and its owner are checked by the statement itself: nothing
     /// is written, and no row is answered, when the parent is missing, is no group where only a
     /// group can stand above, is the element itself or below it, or when the owner is missing.
-    /// An element is never inserted marked.
+    /// An element is never inserted marked, and its tenant is that of the transaction.
     /// </summary>
     internal SqlStatement Insert(CatalogDefinition catalog, CatalogElement element)
     {
@@ -291,8 +305,9 @@ public sealed partial class InfobaseSqlBuilder
             }
         }
 
-        var values = string.Join(", ", catalog.Columns.Select(column => column == "deletion_mark" ? "false" : parameters[column]));
-        var insert = $"INSERT INTO {catalog.QuotedTableName} ({QuoteColumns(catalog.Columns)})";
+        var columns = WithTenant(catalog.Columns);
+        var values = string.Join(", ", columns.Select(Value));
+        var insert = $"INSERT INTO {catalog.QuotedTableName} ({QuoteColumns(columns)})";
         var checks = ReferenceChecks(catalog, element, parameters);
         if (checks.Count == 0)
         {
@@ -307,6 +322,17 @@ public sealed partial class InfobaseSqlBuilder
 
         sql.Append($"{insert}\nSELECT {values}\nWHERE {string.Join("\n  AND ", checks)}");
         return sql.Build();
+
+        // The tenant comes from the transaction as the mark comes from the statement; every other column is a parameter.
+        string Value(string column)
+        {
+            if (_tenancy is not null && column == _tenancy.ColumnName)
+            {
+                return _tenancy.Value;
+            }
+
+            return column == "deletion_mark" ? "false" : parameters[column];
+        }
     }
 
     /// <summary>

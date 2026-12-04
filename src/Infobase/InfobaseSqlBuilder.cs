@@ -5,25 +5,30 @@ namespace Infobase;
 /// <summary>
 /// SQL of the registers and the catalogs of a store: their tables, the record sets and the
 /// virtual tables of the registers, and the elements of the catalogs. The statements are public,
-/// so an application can run them its own way (Dapper, EF Core).
+/// so an application can run them its own way (Dapper, EF Core). In a store that keeps tenants
+/// every table starts with the column of the tenant, every key and index with it too, and the
+/// script secures the rows of every table.
 /// </summary>
 public sealed partial class InfobaseSqlBuilder
 {
     private readonly InfobaseModel _model;
     private readonly TimeZoneInfo _timeZone;
     private readonly string _timeZoneId;
+    private readonly InfobaseTenancy? _tenancy;
 
-    internal InfobaseSqlBuilder(InfobaseModel model, TimeZoneInfo timeZone)
+    internal InfobaseSqlBuilder(InfobaseModel model, TimeZoneInfo timeZone, InfobaseTenancy? tenancy)
     {
         _model = model;
         _timeZone = timeZone;
         _timeZoneId = ToIanaId(timeZone);
+        _tenancy = tenancy;
     }
 
     /// <summary>
     /// Creates the schema <c>reg</c> and the table and the indexes of every register, and the
     /// schema <c>cat</c> and those of every catalog. The part of the catalogs comes only when the
-    /// model has one. Safe to run again.
+    /// model has one. In a store that keeps tenants every table gets its column, and its
+    /// row-level security. Safe to run again.
     /// </summary>
     public string CreateScript() => RegisterScript() + CatalogScript();
 
@@ -46,5 +51,34 @@ public sealed partial class InfobaseSqlBuilder
 
         throw new NotSupportedException(
             $"The time zone '{timeZone.Id}' has no IANA id, which PostgreSQL needs to count days and months of the turnover tables.");
+    }
+
+    /// <summary>The columns with the tenant of the store in front, when it keeps tenants.</summary>
+    private List<string> WithTenant(IEnumerable<string> columns) =>
+        _tenancy is null ? [.. columns] : [_tenancy.ColumnName, .. columns];
+
+    /// <summary>
+    /// The value of the column of the tenant at the head of a list of a SELECT, with its comma;
+    /// nothing when the store keeps no tenants.
+    /// </summary>
+    private string TenantValue => _tenancy is null ? string.Empty : _tenancy.Value + ", ";
+
+    /// <summary>
+    /// Enables and forces the row-level security of a table and creates its policy of the tenant:
+    /// a row is seen and changed in the transaction of its tenant alone. CREATE POLICY has no IF
+    /// NOT EXISTS, so the policy is created when no policy of its name is on the table: a run of
+    /// the script again keeps the policy the application put in its place.
+    /// </summary>
+    private string RowSecurity(string schema, string table)
+    {
+        var target = $"{Naming.Quote(schema)}.{Naming.Quote(table)}";
+        var policy = Naming.Quote(InfobaseTenancy.PolicyName);
+        return $"ALTER TABLE {target} ENABLE ROW LEVEL SECURITY;\n"
+            + $"ALTER TABLE {target} FORCE ROW LEVEL SECURITY;\n"
+            + "DO $infobase$\nBEGIN\n"
+            + $"    IF NOT EXISTS (SELECT 1 FROM pg_policies WHERE schemaname = '{schema}' AND tablename = '{table}' AND policyname = '{InfobaseTenancy.PolicyName}') THEN\n"
+            + $"        CREATE POLICY {policy} ON {target} USING ({_tenancy!.BelongsToTenant});\n"
+            + "    END IF;\n"
+            + "END\n$infobase$;";
     }
 }
