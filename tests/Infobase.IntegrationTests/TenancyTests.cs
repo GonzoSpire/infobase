@@ -1,0 +1,303 @@
+using System.Data;
+using Infobase.IntegrationTests.Support;
+using Infobase.Registers;
+using Infobase.Tests.Samples;
+using Npgsql;
+using Xunit;
+
+namespace Infobase.IntegrationTests;
+
+// The tables of these tests live in the database of the other tests, under names of their own,
+// and go after every test: the tests of the schema expect the tables of their store alone. The
+// rows are read and written under a role that owns no table and bypasses no policy: the login
+// of the tests owns every table, and row-level security does not bind an owner.
+[Collection(PostgresFixture.CollectionName)]
+public sealed class TenancyTests(PostgresFixture fixture) : IAsyncLifetime
+{
+    // What the login of an application is: the policy binds it, whether it is forced or not.
+    private const string AppRole = "infobase_tenant_app";
+
+    private static readonly DateTimeOffset March15 = new(2026, 3, 15, 12, 0, 0, TimeSpan.Zero);
+
+    private static readonly DateTimeOffset March17 = new(2026, 3, 17, 12, 0, 0, TimeSpan.Zero);
+
+    private static CancellationToken Ct => TestContext.Current.CancellationToken;
+
+    public async ValueTask InitializeAsync()
+    {
+        if (!fixture.Available)
+        {
+            return;
+        }
+
+        await using (var store = CreateStore())
+        {
+            // Twice: the second run meets the policy of every table and keeps it.
+            await store.EnsureCreatedAsync(Ct);
+            await store.EnsureCreatedAsync(Ct);
+        }
+
+        await using var connection = new NpgsqlConnection(fixture.ConnectionString);
+        await connection.OpenAsync(Ct);
+        await using var command = new NpgsqlCommand($$"""
+            DO $infobase$
+            BEGIN
+                IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = '{{AppRole}}') THEN
+                    CREATE ROLE {{AppRole}} NOLOGIN;
+                END IF;
+            END
+            $infobase$;
+            GRANT USAGE ON SCHEMA "reg", "cat" TO {{AppRole}};
+            GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA "reg", "cat" TO {{AppRole}};
+            """, connection);
+        await command.ExecuteNonQueryAsync(Ct);
+    }
+
+    // Their policies and indexes go with the tables.
+    public async ValueTask DisposeAsync()
+    {
+        if (!fixture.Available)
+        {
+            return;
+        }
+
+        await using var connection = new NpgsqlConnection(fixture.ConnectionString);
+        await connection.OpenAsync(Ct);
+        await using var command = new NpgsqlCommand(
+            "DROP TABLE IF EXISTS \"reg\".\"tenant_prices\", \"reg\".\"tenant_stock\", \"reg\".\"tenant_stock_totals\", \"cat\".\"tenant_nomenclature\"",
+            connection);
+        await command.ExecuteNonQueryAsync(Ct);
+    }
+
+    [Fact]
+    public async Task Two_tenants_hold_one_key_apart_and_read_their_rows_alone()
+    {
+        Assert.SkipUnless(fixture.Available, "PostgreSQL is not available");
+        await using var store = CreateStore();
+        var nomenclature = Guid.NewGuid();
+        var first = Guid.NewGuid();
+        var second = Guid.NewGuid();
+        await WritePriceAsync(store, first, nomenclature, 10m);
+        await WritePriceAsync(store, second, nomenclature, 20m);
+
+        Assert.Equal(10m, await PriceOfAsync(store, first, nomenclature));
+        Assert.Equal(20m, await PriceOfAsync(store, second, nomenclature));
+
+        // What owns every table sees both: the rows are two, not one written over the other.
+        await using var owner = new NpgsqlConnection(fixture.ConnectionString);
+        await owner.OpenAsync(Ct);
+        await using var command = new NpgsqlCommand(
+            "SELECT count(DISTINCT tenant_id) FROM reg.tenant_prices WHERE nomenclature = $1", owner);
+        command.Parameters.AddWithValue(nomenclature);
+        Assert.Equal(2L, (long)(await command.ExecuteScalarAsync(Ct))!);
+    }
+
+    [Fact]
+    public async Task A_write_by_a_filter_touches_the_tenant_of_its_transaction_alone()
+    {
+        Assert.SkipUnless(fixture.Available, "PostgreSQL is not available");
+        await using var store = CreateStore();
+        var nomenclature = Guid.NewGuid();
+        var first = Guid.NewGuid();
+        var second = Guid.NewGuid();
+        await WritePriceAsync(store, first, nomenclature, 10m);
+        await WritePriceAsync(store, second, nomenclature, 20m);
+
+        // The filter names no tenant: the policy keeps the delete to the tenant of the transaction.
+        var set = PriceOf(nomenclature, 11m);
+        set.Filter = x => x.PriceType == "retail";
+        await InTenantAsync(store, first, session => session.WriteAsync(set, Ct));
+
+        Assert.Equal(11m, await PriceOfAsync(store, first, nomenclature));
+        Assert.Equal(20m, await PriceOfAsync(store, second, nomenclature));
+    }
+
+    [Fact]
+    public async Task A_code_is_unique_within_a_tenant_alone()
+    {
+        Assert.SkipUnless(fixture.Available, "PostgreSQL is not available");
+        await using var store = CreateStore();
+        var first = Guid.NewGuid();
+        var second = Guid.NewGuid();
+        await InTenantAsync(store, first, session => session.InsertAsync(new TenantNomenclature { Code = "00000000001", Description = "Lens" }, Ct));
+        await InTenantAsync(store, second, session => session.InsertAsync(new TenantNomenclature { Code = "00000000001", Description = "Lens" }, Ct));
+
+        var error = await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            InTenantAsync(store, first, session => session.InsertAsync(new TenantNomenclature { Code = "00000000001", Description = "Again" }, Ct)));
+
+        Assert.Contains("is not unique in the catalog 'tenant_nomenclature'", error.Message);
+    }
+
+    [Fact]
+    public async Task A_group_of_another_tenant_is_no_parent()
+    {
+        Assert.SkipUnless(fixture.Available, "PostgreSQL is not available");
+        await using var store = CreateStore();
+        var first = Guid.NewGuid();
+        var second = Guid.NewGuid();
+        var group = new TenantNomenclature { Code = "00000000001", Description = "Lenses", IsGroup = true };
+        await InTenantAsync(store, first, session => session.InsertAsync(group, Ct));
+
+        var error = await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            InTenantAsync(
+                store,
+                second,
+                session => session.InsertAsync(new TenantNomenclature { Code = "00000000001", Description = "Lens 50mm", Parent = group.Id }, Ct)));
+
+        Assert.Contains($"The parent '{group.Id}' of the element", error.Message);
+        Assert.Contains("is not an element of the catalog 'tenant_nomenclature'", error.Message);
+    }
+
+    [Fact]
+    public async Task The_totals_are_kept_per_tenant()
+    {
+        Assert.SkipUnless(fixture.Available, "PostgreSQL is not available");
+        await using var store = CreateStore();
+        var first = Guid.NewGuid();
+        var second = Guid.NewGuid();
+        await ReceiveAsync(store, first, 5m);
+        await ReceiveAsync(store, second, 7m);
+
+        Assert.Equal(5m, await StockOfAsync(store, first));
+        Assert.Equal(7m, await StockOfAsync(store, second));
+    }
+
+    [Fact]
+    public async Task Without_the_setting_of_the_tenant_nothing_is_read_and_nothing_is_written()
+    {
+        Assert.SkipUnless(fixture.Available, "PostgreSQL is not available");
+        await using var store = CreateStore();
+        var nomenclature = Guid.NewGuid();
+        await WritePriceAsync(store, Guid.NewGuid(), nomenclature, 10m);
+
+        var read = await InTenantAsync(store, null, session => session.SliceLastAsync<TenantPrice>(March15, condition: null, cancellationToken: Ct));
+        Assert.Empty(read);
+
+        // The column of the tenant takes no NULL: the insert is refused by the database.
+        await Assert.ThrowsAsync<PostgresException>(
+            () => InTenantAsync(store, null, session => session.InsertAsync(new TenantNomenclature { Code = "00000000001" }, Ct)));
+    }
+
+    [Fact]
+    public async Task Every_table_of_the_store_has_its_policy_of_the_tenant()
+    {
+        Assert.SkipUnless(fixture.Available, "PostgreSQL is not available");
+        await using var connection = new NpgsqlConnection(fixture.ConnectionString);
+        await connection.OpenAsync(Ct);
+        await using var command = new NpgsqlCommand("""
+            SELECT n.nspname, c.relname, c.relrowsecurity, c.relforcerowsecurity,
+                   EXISTS (SELECT 1 FROM pg_policies p
+                           WHERE p.schemaname = n.nspname AND p.tablename = c.relname AND p.policyname = 'tenant')
+            FROM pg_class c
+            JOIN pg_namespace n ON n.oid = c.relnamespace
+            WHERE c.relkind = 'r' AND n.nspname IN ('reg', 'cat') AND c.relname LIKE 'tenant\_%'
+            ORDER BY n.nspname, c.relname
+            """, connection);
+        await using var reader = await command.ExecuteReaderAsync(Ct);
+        var tables = new List<(string Schema, string Table, bool Secured)>();
+        while (await reader.ReadAsync(Ct))
+        {
+            tables.Add((reader.GetString(0), reader.GetString(1), reader.GetBoolean(2) && reader.GetBoolean(3) && reader.GetBoolean(4)));
+        }
+
+        Assert.Equal(
+            new[] { ("cat", "tenant_nomenclature"), ("reg", "tenant_prices"), ("reg", "tenant_stock"), ("reg", "tenant_stock_totals") },
+            tables.Select(table => (table.Schema, table.Table)).ToArray());
+        Assert.All(tables, table => Assert.True(table.Secured, $"{table.Schema}.{table.Table}"));
+    }
+
+    [Fact]
+    public async Task A_session_over_the_connection_of_the_caller_leaves_the_connection_and_the_transaction_to_it()
+    {
+        Assert.SkipUnless(fixture.Available, "PostgreSQL is not available");
+        await using var store = CreateStore();
+        await using var connection = new NpgsqlConnection(fixture.ConnectionString);
+        await connection.OpenAsync(Ct);
+        await using var transaction = await connection.BeginTransactionAsync(Ct);
+        var session = await store.OpenSessionAsync(connection, transaction);
+
+        Assert.Contains("The transaction is the caller's", (await Assert.ThrowsAsync<InvalidOperationException>(() => session.CommitAsync(Ct))).Message);
+        Assert.Contains("The transaction is the caller's", (await Assert.ThrowsAsync<InvalidOperationException>(() => session.RollbackAsync(Ct))).Message);
+
+        await session.DisposeAsync();
+
+        Assert.Equal(ConnectionState.Open, connection.State);
+        await using (var command = new NpgsqlCommand("SELECT 1", connection, transaction))
+        {
+            Assert.Equal(1, (int)(await command.ExecuteScalarAsync(Ct))!);
+        }
+
+        await transaction.CommitAsync(Ct);
+    }
+
+    private InfobaseStore CreateStore() => new(options => options
+        .WithConnectionString(fixture.ConnectionString)
+        .WithTenancy()
+        .Register<TenantPrice>()
+        .Register<TenantStockMovement>()
+        .Catalog<TenantNomenclature>());
+
+    /// <summary>
+    /// Runs an action in a transaction under the role of an application and, for the transaction
+    /// alone, with the setting of the tenant; without a tenant, with no setting at all.
+    /// </summary>
+    private async Task<T> InTenantAsync<T>(InfobaseStore store, Guid? tenant, Func<InfobaseSession, Task<T>> action)
+    {
+        await using var connection = new NpgsqlConnection(fixture.ConnectionString);
+        await connection.OpenAsync(Ct);
+        await using var transaction = await connection.BeginTransactionAsync(Ct);
+        await using (var role = new NpgsqlCommand($"SET LOCAL ROLE {AppRole}", connection, transaction))
+        {
+            await role.ExecuteNonQueryAsync(Ct);
+        }
+
+        if (tenant is { } id)
+        {
+            await using var setting = new NpgsqlCommand("SELECT set_config('infobase.tenant_id', $1, true)", connection, transaction);
+            setting.Parameters.AddWithValue(id.ToString());
+            await setting.ExecuteNonQueryAsync(Ct);
+        }
+
+        await using var session = await store.OpenSessionAsync(connection, transaction);
+        var result = await action(session);
+        await transaction.CommitAsync(Ct);
+        return result;
+    }
+
+    private Task InTenantAsync(InfobaseStore store, Guid? tenant, Func<InfobaseSession, Task> action) =>
+        InTenantAsync<object?>(store, tenant, async session =>
+        {
+            await action(session);
+            return null;
+        });
+
+    private static RegisterSet<TenantPrice> PriceOf(Guid nomenclature, decimal value) => new()
+    {
+        Records = { new TenantPrice { Period = March15, Nomenclature = nomenclature, PriceType = "retail", Value = value } },
+    };
+
+    private Task WritePriceAsync(InfobaseStore store, Guid tenant, Guid nomenclature, decimal value) =>
+        InTenantAsync(store, tenant, session => session.WriteAsync(PriceOf(nomenclature, value), Ct));
+
+    private Task<decimal> PriceOfAsync(InfobaseStore store, Guid tenant, Guid nomenclature) =>
+        InTenantAsync(
+            store,
+            tenant,
+            async session => Assert.Single(await session.RecordsAsync<TenantPrice>(x => x.Nomenclature == nomenclature, Ct)).Value);
+
+    private static RegisterSet<TenantStockMovement> Receipt(decimal quantity) => new()
+    {
+        Recorder = Guid.NewGuid(),
+        Period = March15,
+        Records = { new TenantStockMovement { Movement = MovementType.Income, Store = "main", Quantity = quantity } },
+    };
+
+    private Task ReceiveAsync(InfobaseStore store, Guid tenant, decimal quantity) =>
+        InTenantAsync(store, tenant, session => session.WriteAsync(Receipt(quantity), Ct));
+
+    private Task<decimal> StockOfAsync(InfobaseStore store, Guid tenant) =>
+        InTenantAsync(
+            store,
+            tenant,
+            async session => Assert.Single(await session.BalanceAsync<TenantStockMovement>(March17, cancellationToken: Ct)).Quantity);
+}

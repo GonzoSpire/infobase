@@ -9,6 +9,8 @@ public sealed class RegisterDefinition : IMappedType
 {
     private IReadOnlyList<(string PropertyName, string ColumnName, PropertyInfo Property)>? _mappedProperties;
 
+    private readonly IReadOnlyList<string> _keyColumns;
+
     internal RegisterDefinition(
         Type recordType,
         string name,
@@ -30,7 +32,7 @@ public sealed class RegisterDefinition : IMappedType
         Resources = resources;
         Requisites = requisites;
         Fields = [.. dimensions, .. resources, .. requisites];
-        KeyColumns = HasRecorder
+        _keyColumns = HasRecorder
             ? ["recorder", "line_number"]
             : IsPeriodic ? ["period", .. dimensions.Select(field => field.ColumnName)] : [.. dimensions.Select(field => field.ColumnName)];
     }
@@ -87,10 +89,17 @@ public sealed class RegisterDefinition : IMappedType
     public IReadOnlyList<RegisterField> Fields { get; }
 
     /// <summary>
-    /// Columns of the primary key of the table: the recorder and the line number for a register
-    /// subordinate to a recorder, otherwise the period (of a periodic register) and the dimensions.
+    /// The column of the tenant of the store, which every key of the register starts with; null
+    /// when the store keeps no tenants. The model sets it when the store is built.
     /// </summary>
-    public IReadOnlyList<string> KeyColumns { get; }
+    public string? TenantColumn { get; internal set; }
+
+    /// <summary>
+    /// Columns of the primary key of the table: the tenant of the store when it keeps tenants,
+    /// then the recorder and the line number for a register subordinate to a recorder, otherwise
+    /// the period (of a periodic register) and the dimensions.
+    /// </summary>
+    public IReadOnlyList<string> KeyColumns => TenantColumn is null ? _keyColumns : [TenantColumn, .. _keyColumns];
 
     /// <summary>The table quoted for SQL, for example <c>"reg"."prices"</c>.</summary>
     public string QuotedTableName => $"{Naming.Quote("reg")}.{Naming.Quote(Name)}";

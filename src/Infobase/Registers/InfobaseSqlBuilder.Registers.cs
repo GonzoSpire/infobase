@@ -441,15 +441,29 @@ public sealed partial class InfobaseSqlBuilder
                 sql.AppendLine(CreateTotalsTable(register));
                 sql.AppendLine(CreatePeriodIndex(register));
             }
+
+            if (_tenancy is not null)
+            {
+                sql.AppendLine(RowSecurity("reg", register.Name));
+                if (register.HasTotals)
+                {
+                    sql.AppendLine(RowSecurity("reg", register.Name + "_totals"));
+                }
+            }
         }
 
         return sql.Build().Text;
     }
 
-    internal static string CreateTable(RegisterDefinition register)
+    private string CreateTable(RegisterDefinition register)
     {
         var key = new HashSet<string>(register.KeyColumns, StringComparer.Ordinal);
         var columns = new List<string>();
+        if (_tenancy is not null)
+        {
+            columns.Add($"    {_tenancy.QuotedColumnName} uuid NOT NULL");
+        }
+
         if (register.IsPeriodic)
         {
             columns.Add("    \"period\" timestamptz NOT NULL");
@@ -472,14 +486,20 @@ public sealed partial class InfobaseSqlBuilder
         return $"CREATE TABLE IF NOT EXISTS {register.QuotedTableName} (\n{string.Join(",\n", columns)}\n);";
     }
 
-    private static string CreateIndex(RegisterDefinition register) =>
+    private string CreateIndex(RegisterDefinition register) =>
         $"CREATE INDEX IF NOT EXISTS {Naming.Quote("ix_" + register.Name + "_dims")} ON {register.QuotedTableName} " +
-        $"({QuoteColumns(register.Dimensions.Select(field => field.ColumnName).Concat(["period"]))});";
+        $"({QuoteColumns(WithTenant(register.Dimensions.Select(field => field.ColumnName).Concat(["period"])))});";
 
     // A combination with a NULL dimension has no row of totals, and a balance is never NULL.
-    private static string CreateTotalsTable(RegisterDefinition register)
+    private string CreateTotalsTable(RegisterDefinition register)
     {
-        var columns = new List<string> { "    \"period\" timestamptz NOT NULL" };
+        var columns = new List<string>();
+        if (_tenancy is not null)
+        {
+            columns.Add($"    {_tenancy.QuotedColumnName} uuid NOT NULL");
+        }
+
+        columns.Add("    \"period\" timestamptz NOT NULL");
         columns.AddRange(register.Dimensions.Select(field => $"    {field.QuotedColumnName} {field.SqlType} NOT NULL"));
         columns.AddRange(register.Resources.Select(field => $"    {field.QuotedColumnName} {field.SqlType} NOT NULL"));
         columns.Add($"    CONSTRAINT {Naming.Quote("pk_" + register.Name + "_totals")} PRIMARY KEY ({QuoteColumns(TotalsKey(register))})");
@@ -487,15 +507,18 @@ public sealed partial class InfobaseSqlBuilder
     }
 
     // The movements of one interval, which every balance from the totals reads, are found by the period alone.
-    private static string CreatePeriodIndex(RegisterDefinition register) =>
-        $"CREATE INDEX IF NOT EXISTS {Naming.Quote("ix_" + register.Name + "_period")} ON {register.QuotedTableName} (\"period\");";
+    private string CreatePeriodIndex(RegisterDefinition register) =>
+        $"CREATE INDEX IF NOT EXISTS {Naming.Quote("ix_" + register.Name + "_period")} ON {register.QuotedTableName} ({QuoteColumns(WithTenant(["period"]))});";
 
-    /// <summary>The columns of the key of the totals table: the interval, then the dimensions.</summary>
-    private static List<string> TotalsKey(RegisterDefinition register) =>
-        ["period", .. register.Dimensions.Select(field => field.ColumnName)];
+    /// <summary>
+    /// The columns of the key of the totals table: the tenant of the store when it keeps tenants,
+    /// the interval, then the dimensions.
+    /// </summary>
+    private List<string> TotalsKey(RegisterDefinition register) =>
+        WithTenant(["period", .. register.Dimensions.Select(field => field.ColumnName)]);
 
     /// <summary>The columns of the totals table: the key, then the resources.</summary>
-    private static List<string> TotalsColumns(RegisterDefinition register) =>
+    private List<string> TotalsColumns(RegisterDefinition register) =>
         [.. TotalsKey(register), .. register.Resources.Select(field => field.ColumnName)];
 
     internal SqlStatement DeleteByRecorder(RegisterDefinition register, Guid recorder)
@@ -515,16 +538,22 @@ public sealed partial class InfobaseSqlBuilder
 
     /// <summary>
     /// Inserts prepared records. With <paramref name="overwrite"/>, a record with the key of a
-    /// stored one replaces it, as a register with independent write mode needs.
+    /// stored one replaces it, as a register with independent write mode needs. The tenant of the
+    /// new rows is that of the transaction.
     /// </summary>
     internal SqlStatement Insert(RegisterDefinition register, IReadOnlyList<InformationRecord> records, bool overwrite)
     {
         var sql = new SqlText();
-        var columns = ColumnNames(register);
+        var columns = WithTenant(ColumnNames(register));
         var rows = new List<string>(records.Count);
         foreach (var record in records)
         {
             var values = new List<string>(columns.Count);
+            if (_tenancy is not null)
+            {
+                values.Add(_tenancy.Value);
+            }
+
             if (register.IsPeriodic)
             {
                 values.Add(sql.Param(record.Period));
@@ -602,7 +631,7 @@ public sealed partial class InfobaseSqlBuilder
         var allZero = $"({string.Join(" AND ", register.Resources.Select(field => $"{field.QuotedColumnName} = 0"))})";
 
         sql.Append("WITH \"opened\" AS (\n    ")
-            .Append($"INSERT INTO {register.QuotedTotalsTableName} ({QuoteColumns(TotalsColumns(register))})\n    SELECT {to}, ")
+            .Append($"INSERT INTO {register.QuotedTotalsTableName} ({QuoteColumns(TotalsColumns(register))})\n    SELECT {TenantValue}{to}, ")
             .Append(string.Join(", ", dimensions.Select(Naming.Quote).Concat(register.Resources.Select(field =>
                 $"CAST(COALESCE(SUM({field.QuotedColumnName}), 0) AS {field.SqlType}) AS {field.QuotedColumnName}"))))
             .Append("\n    FROM (\n        SELECT ")
@@ -637,7 +666,13 @@ public sealed partial class InfobaseSqlBuilder
         var values = new List<string>(rows.Count);
         foreach (var row in rows)
         {
-            var cells = new List<string> { sql.Param(row.Period) };
+            var cells = new List<string>();
+            if (_tenancy is not null)
+            {
+                cells.Add(_tenancy.Value);
+            }
+
+            cells.Add(sql.Param(row.Period));
             cells.AddRange(row.Dimensions.Select(sql.Param));
             cells.AddRange(row.Deltas.Select(sql.Param));
             values.Add($"    ({string.Join(", ", cells)})");
@@ -669,8 +704,10 @@ public sealed partial class InfobaseSqlBuilder
             keys.Add($"({string.Join(", ", cells)})");
         }
 
+        // The policy of the table leaves no row of another tenant visible, so the key needs no tenant here.
+        var key = QuoteColumns(["period", .. register.Dimensions.Select(field => field.ColumnName)]);
         var allZero = string.Join(" AND ", register.Resources.Select(field => $"{field.QuotedColumnName} = 0"));
-        return sql.Append($"DELETE FROM {register.QuotedTotalsTableName}\nWHERE ({QuoteColumns(TotalsKey(register))}) IN ({string.Join(", ", keys)})")
+        return sql.Append($"DELETE FROM {register.QuotedTotalsTableName}\nWHERE ({key}) IN ({string.Join(", ", keys)})")
             .Append($" AND \"period\" < {sql.Param(horizon)} AND ({allZero})")
             .Build();
     }
@@ -718,7 +755,13 @@ public sealed partial class InfobaseSqlBuilder
         carried.AddRange(register.Resources.Select(field =>
             $"\"r\".{Naming.Quote(field.ColumnName + "_balance")} + \"r\".{field.QuotedColumnName}"));
 
-        var result = new List<string> { "\"bucket_local\" AT TIME ZONE " + timeZone };
+        var result = new List<string>();
+        if (_tenancy is not null)
+        {
+            result.Add(_tenancy.Value);
+        }
+
+        result.Add("\"bucket_local\" AT TIME ZONE " + timeZone);
         result.AddRange(dimensions.Select(Naming.Quote));
         result.AddRange(balances);
 

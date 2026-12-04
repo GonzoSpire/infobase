@@ -56,7 +56,7 @@ public sealed class InfobaseModelBuilder
         return this;
     }
 
-    internal InfobaseModel Build() => new(_registers, _catalogs);
+    internal InfobaseModel Build(InfobaseTenancy? tenancy) => new(_registers, _catalogs, tenancy);
 
     private static bool IsRegister(Type type) =>
         type.IsClass && !type.IsAbstract

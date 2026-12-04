@@ -9,7 +9,10 @@ public sealed class InfobaseModel
     private readonly Dictionary<Type, RegisterDefinition> _byRecordType;
     private readonly Dictionary<Type, CatalogDefinition> _byElementType;
 
-    internal InfobaseModel(IReadOnlyCollection<RegisterDefinition> definitions, IReadOnlyCollection<CatalogDefinition> catalogs)
+    internal InfobaseModel(
+        IReadOnlyCollection<RegisterDefinition> definitions,
+        IReadOnlyCollection<CatalogDefinition> catalogs,
+        InfobaseTenancy? tenancy)
     {
         var repeatedType = definitions.GroupBy(definition => definition.RecordType).FirstOrDefault(group => group.Count() > 1)?.Key;
         if (repeatedType is not null)
@@ -90,6 +93,12 @@ public sealed class InfobaseModel
                 }
             }
         }
+
+        Tenancy = tenancy;
+        if (tenancy is not null)
+        {
+            KeepTenants(definitions, catalogs, tenancy);
+        }
     }
 
     /// <summary>Every register of the model.</summary>
@@ -97,6 +106,42 @@ public sealed class InfobaseModel
 
     /// <summary>Every catalog of the model.</summary>
     public IReadOnlyCollection<CatalogDefinition> Catalogs { get; }
+
+    /// <summary>The tenancy of the store, or null when it keeps no tenants.</summary>
+    public InfobaseTenancy? Tenancy { get; }
+
+    /// <summary>
+    /// The tenant is a standard column of every table: every key starts with it, and no field of
+    /// a class of the model is stored in it.
+    /// </summary>
+    private static void KeepTenants(
+        IReadOnlyCollection<RegisterDefinition> definitions,
+        IReadOnlyCollection<CatalogDefinition> catalogs,
+        InfobaseTenancy tenancy)
+    {
+        foreach (var register in definitions)
+        {
+            register.TenantColumn = tenancy.ColumnName;
+            var field = register.Fields.FirstOrDefault(candidate => candidate.ColumnName == tenancy.ColumnName);
+            if (field is not null)
+            {
+                throw Taken(register.RecordType, field.PropertyName, tenancy);
+            }
+        }
+
+        foreach (var catalog in catalogs)
+        {
+            var field = catalog.Requisites.FirstOrDefault(candidate => candidate.ColumnName == tenancy.ColumnName);
+            if (field is not null)
+            {
+                throw Taken(catalog.ElementType, field.PropertyName, tenancy);
+            }
+        }
+
+        static InvalidOperationException Taken(Type type, string property, InfobaseTenancy tenancy) => new(
+            $"The field '{property}' of '{type.FullName}' maps to the column '{tenancy.ColumnName}', which is the tenant of the store: "
+            + "every key starts with it, and no field is stored in it.");
+    }
 
     /// <summary>The register of a record class.</summary>
     /// <exception cref="InvalidOperationException">The class is not a register of the model.</exception>

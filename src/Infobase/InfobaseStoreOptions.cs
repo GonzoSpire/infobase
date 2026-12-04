@@ -4,8 +4,8 @@ using Npgsql;
 namespace Infobase;
 
 /// <summary>
-/// Settings of a <see cref="InfobaseStore"/>: the database, the time zone, the registers and the
-/// catalogs.
+/// Settings of a <see cref="InfobaseStore"/>: the database, the time zone, the tenants, the
+/// registers and the catalogs.
 /// </summary>
 public sealed partial class InfobaseStoreOptions
 {
@@ -16,6 +16,9 @@ public sealed partial class InfobaseStoreOptions
     internal NpgsqlDataSource? DataSource { get; private set; }
 
     internal TimeZoneInfo TimeZone { get; private set; } = TimeZoneInfo.Local;
+
+    internal InfobaseTenancy? Tenancy { get; private set; }
+
 
     /// <summary>Collects the registers and the catalogs of the store.</summary>
     internal InfobaseModelBuilder Model => _model;
@@ -42,6 +45,21 @@ public sealed partial class InfobaseStoreOptions
     public InfobaseStoreOptions WithTimeZone(TimeZoneInfo timeZone)
     {
         TimeZone = timeZone;
+        return this;
+    }
+
+    /// <summary>
+    /// The store keeps tenants: the rows of one tenant are never seen or changed on behalf of
+    /// another, which PostgreSQL enforces by the row-level security of every table. The tenant is
+    /// the standard column <paramref name="column"/> of every table, which every key and index
+    /// starts with; a record and an element have no field for it. PostgreSQL fills the column from
+    /// the setting <paramref name="setting"/> of the transaction, which the application sets
+    /// before it reads or writes.
+    /// </summary>
+    /// <exception cref="InvalidOperationException">A name is not one PostgreSQL takes for it.</exception>
+    public InfobaseStoreOptions WithTenancy(string column = "tenant_id", string setting = "infobase.tenant_id")
+    {
+        Tenancy = InfobaseTenancy.Create(column, setting);
         return this;
     }
 }

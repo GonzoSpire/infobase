@@ -1,0 +1,41 @@
+using Infobase.Catalogs;
+using Infobase.Registers;
+
+namespace Infobase.Tests.Samples;
+
+/// <summary>
+/// Prices per nomenclature and price type for one day, written by anyone: the register of the
+/// tests of tenants. The price type is a text, so two tenants can hold one key.
+/// </summary>
+[InformationRegister("tenant_prices", Periodicity = RegisterPeriodicity.Day)]
+public sealed class TenantPrice : InformationRecord
+{
+    [Dimension]
+    public Guid Nomenclature { get; set; }
+
+    [Dimension]
+    public string PriceType { get; set; } = string.Empty;
+
+    [Resource]
+    public decimal Value { get; set; }
+}
+
+/// <summary>
+/// Goods in stores with totals by day: the balance register of the tests of tenants, with a text
+/// dimension too.
+/// </summary>
+[AccumulationRegister("tenant_stock", TotalsPeriodicity = RegisterPeriodicity.Day)]
+public sealed class TenantStockMovement : AccumulationRecord
+{
+    [Dimension]
+    public string Store { get; set; } = string.Empty;
+
+    [Resource]
+    public decimal Quantity { get; set; }
+}
+
+/// <summary>Goods in groups and elements with a code: the catalog of the tests of tenants.</summary>
+[Catalog("tenant_nomenclature", Hierarchy = CatalogHierarchy.GroupsAndElements, CodeLength = 11)]
+public sealed class TenantNomenclature : CatalogElement
+{
+}
