@@ -102,6 +102,15 @@ public static class RegisterTypeInspector
                 $"'{type.FullName}' is a balance register and has a [Requisite]: only a turnover register stores requisites.");
         }
 
+        // A resource is summed, and the values of an enumeration are not amounts to add up.
+        var enumerated = resources.FirstOrDefault(field => IsEnumeration(field.ClrType));
+        if (enumerated is not null)
+        {
+            throw new InvalidOperationException(
+                $"'{type.FullName}' has the resource '{enumerated.PropertyName}' of an enumeration type: a resource is summed, "
+                + "and the values of an enumeration are not summed. Make it a dimension or a requisite.");
+        }
+
         if (accumulation is null
             && writeMode == RegisterWriteMode.Independent
             && periodicity == RegisterPeriodicity.NonPeriodic
@@ -171,6 +180,8 @@ public static class RegisterTypeInspector
                 + $"'{notNumber.ClrType.Name}': a register that keeps totals needs numeric resources.");
         }
     }
+
+    private static bool IsEnumeration(Type type) => (Nullable.GetUnderlyingType(type) ?? type).IsEnum;
 
     private static RegisterField CreateField(PropertyInfo property, bool keyDimension)
     {

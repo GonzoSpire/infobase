@@ -674,6 +674,31 @@ public sealed class CatalogTests(PostgresFixture fixture)
         Assert.NotNull(await session.GetAsync<Contract>(foreign.Id, Ct));
     }
 
+    [Fact]
+    public async Task An_enumeration_requisite_is_written_read_and_compared_as_its_value()
+    {
+        Assert.SkipUnless(fixture.Available, "PostgreSQL is not available");
+        await using var store = fixture.CreateStore();
+        await using var session = await store.OpenSessionAsync(Ct);
+        var work = new Offer { Code = Code(9), Description = "Repair", Kind = OfferKind.Work, Delivery = DeliveryWay.Courier };
+        var service = new Offer { Code = Code(9), Description = "Advice", Kind = OfferKind.Service };
+        await session.InsertAsync(work, Ct);
+        await session.InsertAsync(service, Ct);
+
+        var stored = (await session.GetAsync<Offer>(work.Id, Ct))!;
+        Assert.Equal(OfferKind.Work, stored.Kind);
+        Assert.Equal(DeliveryWay.Courier, stored.Delivery);
+        Assert.Null((await session.GetAsync<Offer>(service.Id, Ct))!.Delivery);
+
+        work.Kind = OfferKind.Goods;
+        work.Delivery = null;
+        await session.UpdateAsync(work, Ct);
+
+        Assert.Equal(OfferKind.Goods, (await session.GetAsync<Offer>(work.Id, Ct))!.Kind);
+        var mine = new[] { work.Id, service.Id };
+        Assert.Equal(new[] { work.Id }, (await session.SelectAsync<Offer>(x => mine.Contains(x.Id) && x.Kind == OfferKind.Goods, Ct)).Select(element => element.Id).ToArray());
+    }
+
     // A code of a length with a random start: unique over the runs on one server.
     private static string Code(int length) => Guid.NewGuid().ToString("N").Substring(0, length);
 }

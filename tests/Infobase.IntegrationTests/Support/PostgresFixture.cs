@@ -74,7 +74,8 @@ public sealed class PostgresFixture : IAsyncLifetime
         .Catalog<Job>()
         .Catalog<Country>()
         .Catalog<Partner>()
-        .Catalog<Contract>());
+        .Catalog<Contract>()
+        .Catalog<Offer>());
 }
 
 [CollectionDefinition(PostgresFixture.CollectionName)]
