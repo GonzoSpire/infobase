@@ -115,6 +115,13 @@ public sealed class CatalogDefinition : IMappedType
 
     Type IMappedType.ClrType => ElementType;
 
+    // The version is no column of the table: the readers answer the version of the row under the name "version".
+    private static readonly PropertyInfo VersionProperty = typeof(CatalogElement).GetProperty(nameof(CatalogElement.Version))!;
+
     IReadOnlyList<(string PropertyName, string ColumnName, PropertyInfo Property)> IMappedType.MappedProperties =>
-        _mappedProperties ??= Requisites.Select(stored => (stored.PropertyName, stored.ColumnName, stored.Property)).ToArray();
+        _mappedProperties ??=
+        [
+            (nameof(CatalogElement.Version), "version", VersionProperty),
+            .. Requisites.Select(stored => (stored.PropertyName, stored.ColumnName, stored.Property)),
+        ];
 }

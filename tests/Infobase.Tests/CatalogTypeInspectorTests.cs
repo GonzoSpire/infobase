@@ -130,6 +130,22 @@ public sealed class CatalogTypeInspectorTests
         Assert.Contains("which every catalog table uses for its own columns", Error(typeof(StandardColumn)));
 
     [Fact]
+    public void A_requisite_cannot_take_the_column_under_which_the_readers_answer_the_version() =>
+        Assert.Contains(
+            "The field 'Stamp' maps to the column 'version', which every catalog table uses for its own columns.",
+            Error(typeof(VersionColumn)));
+
+    [Theory]
+    [InlineData(typeof(PathColumn), "Path", "path")]
+    [InlineData(typeof(VisitedColumn), "Seen", "visited")]
+    [InlineData(typeof(TrailColumn), "Route", "trail")]
+    public void A_requisite_cannot_take_the_name_the_reader_of_a_hierarchy_gives_a_column_of_its_own(Type type, string field, string column) =>
+        Assert.Equal(
+            $"The field '{field}' of '{type.FullName}' maps to the column '{column}', which the reader of a hierarchy of the library gives "
+            + "to a column of its own query: give the field another ColumnName.",
+            Error(type));
+
+    [Fact]
     public void Two_requisites_cannot_share_a_column() => Assert.Contains("more than one field with the column 'first'", Error(typeof(Twice)));
 
     [Fact]
@@ -228,6 +244,37 @@ public sealed class CatalogTypeInspectorTests
     {
         [Requisite(ColumnName = "code")]
         public string? Number { get; set; }
+    }
+
+    // The readers answer the version of a row under this name.
+    [Catalog("version_column")]
+    private sealed class VersionColumn : CatalogElement
+    {
+        [Requisite(ColumnName = "version")]
+        public long Stamp { get; set; }
+    }
+
+    // The reader of a hierarchy gives these names to the columns of its own recursive query: the snake_case form of the
+    // property hits the first without a ColumnName of its own.
+    [Catalog("path_column")]
+    private sealed class PathColumn : CatalogElement
+    {
+        [Requisite]
+        public string? Path { get; set; }
+    }
+
+    [Catalog("visited_column")]
+    private sealed class VisitedColumn : CatalogElement
+    {
+        [Requisite(ColumnName = "visited")]
+        public bool Seen { get; set; }
+    }
+
+    [Catalog("trail_column")]
+    private sealed class TrailColumn : CatalogElement
+    {
+        [Requisite(ColumnName = "trail")]
+        public string? Route { get; set; }
     }
 
     [Catalog("twice")]

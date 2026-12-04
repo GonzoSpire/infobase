@@ -43,4 +43,11 @@ public abstract class CatalogElement
     /// change it. A marked element is read like any other.
     /// </summary>
     public bool DeletionMark { get; set; }
+
+    /// <summary>
+    /// The version of the element as it was read, which an update checks: the element is written
+    /// only while the stored one is still of this version. An element that was not read has
+    /// none, and an update refuses it; an insert sets it.
+    /// </summary>
+    public long Version { get; set; }
 }

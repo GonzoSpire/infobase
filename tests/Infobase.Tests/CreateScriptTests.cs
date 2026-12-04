@@ -142,7 +142,7 @@ public sealed class CreateScriptTests
                 CONSTRAINT "pk_nomenclature" PRIMARY KEY ("id")
             );
             CREATE INDEX IF NOT EXISTS "ix_nomenclature_parent" ON "cat"."nomenclature" ("parent");
-            CREATE UNIQUE INDEX IF NOT EXISTS "ux_nomenclature_code" ON "cat"."nomenclature" ("code") NULLS NOT DISTINCT;
+            CREATE UNIQUE INDEX IF NOT EXISTS "ux_nomenclature_code" ON "cat"."nomenclature" ("code") NULLS NOT DISTINCT WHERE "code" IS NOT NULL;
             CREATE TABLE IF NOT EXISTS "cat"."units" (
                 "id" uuid NOT NULL,
                 "code" varchar(5),
@@ -202,7 +202,7 @@ public sealed class CreateScriptTests
             );
             CREATE INDEX IF NOT EXISTS "ix_contracts_parent" ON "cat"."contracts" ("parent");
             CREATE INDEX IF NOT EXISTS "ix_contracts_owner" ON "cat"."contracts" ("owner");
-            CREATE UNIQUE INDEX IF NOT EXISTS "ux_contracts_code" ON "cat"."contracts" ("owner", "code") NULLS NOT DISTINCT;
+            CREATE UNIQUE INDEX IF NOT EXISTS "ux_contracts_code" ON "cat"."contracts" ("owner", "code") NULLS NOT DISTINCT WHERE "code" IS NOT NULL;
 
             """, store.Sql.CreateScript());
     }

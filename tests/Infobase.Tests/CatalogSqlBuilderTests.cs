@@ -11,7 +11,16 @@ public sealed class CatalogSqlBuilderTests
 
     private static readonly Guid Owner = Guid.Parse("33333333-3333-3333-3333-333333333333");
 
+    // The version of an element as it was read.
+    private const long Read = 7;
+
     private const string NomenclatureColumns = "\"id\", \"code\", \"description\", \"parent\", \"is_group\", \"deletion_mark\", \"article\", \"default_unit\", \"service\"";
+
+    // Every reader answers the version of the row after the columns of the catalog.
+    private const string Version = "(\"xmin\"::text)::bigint AS \"version\"";
+
+    // Every insert and update answers the version of the written row.
+    private const string Returning = "RETURNING (\"xmin\"::text)::bigint";
 
     private const string Above = """
         WITH RECURSIVE "above" AS (
@@ -44,17 +53,18 @@ public sealed class CatalogSqlBuilderTests
         Article = "A-1",
         DefaultUnit = Owner,
         Service = true,
+        Version = Read,
     };
 
     [Fact]
-    public void An_element_is_read_by_its_id()
+    public void An_element_is_read_by_its_id_with_its_version()
     {
         using var store = CreateStore();
 
         var statement = store.Sql.Get<Nomenclature>(Id);
 
         Assert.Equal($"""
-            SELECT {NomenclatureColumns}
+            SELECT {NomenclatureColumns}, {Version}
             FROM "cat"."nomenclature"
             WHERE "id" = @p0
             """, statement.Text);
@@ -68,8 +78,8 @@ public sealed class CatalogSqlBuilderTests
 
         var statement = store.Sql.FindByCode<Unit>("00001", Owner);
 
-        Assert.Equal("""
-            SELECT "id", "code", "description", "owner", "deletion_mark", "factor"
+        Assert.Equal($"""
+            SELECT "id", "code", "description", "owner", "deletion_mark", "factor", {Version}
             FROM "cat"."units"
             WHERE "code" = @p0 AND "owner" = @p1
             ORDER BY "code", "id"
@@ -101,8 +111,8 @@ public sealed class CatalogSqlBuilderTests
     {
         using var store = CreateStore();
 
-        Assert.Equal("""
-            SELECT "id", "description", "deletion_mark"
+        Assert.Equal($"""
+            SELECT "id", "description", "deletion_mark", {Version}
             FROM "cat"."countries"
             WHERE "description" = @p0
             ORDER BY "description", "id"
@@ -148,8 +158,8 @@ public sealed class CatalogSqlBuilderTests
 
         var statement = store.Sql.Select<Partner>(x => x.Code == "A" && x.Lead == Owner);
 
-        Assert.Equal("""
-            SELECT "id", "code", "description", "deletion_mark", "manager_id"
+        Assert.Equal($"""
+            SELECT "id", "code", "description", "deletion_mark", "manager_id", {Version}
             FROM "cat"."partners"
             WHERE (("code" = @p0) AND ("manager_id" = @p1))
             ORDER BY "code", "id"
@@ -162,8 +172,8 @@ public sealed class CatalogSqlBuilderTests
     {
         using var store = CreateStore();
 
-        Assert.Equal("""
-            SELECT "id", "description", "deletion_mark"
+        Assert.Equal($"""
+            SELECT "id", "description", "deletion_mark", {Version}
             FROM "cat"."countries"
             ORDER BY "description", "id"
             """, store.Sql.Select<Country>().Text);
@@ -175,10 +185,10 @@ public sealed class CatalogSqlBuilderTests
         using var store = CreateStore();
 
         Assert.Equal($"""
-            SELECT {NomenclatureColumns}
+            SELECT {NomenclatureColumns}, {Version}
             FROM "cat"."nomenclature"
             WHERE "parent" = @p0
-            ORDER BY "code", "id"
+            ORDER BY COALESCE("code", ''), "description", "id"
             """, store.Sql.SelectByParent<Nomenclature>(Parent).Text);
         Assert.Contains("WHERE \"parent\" IS NULL", store.Sql.SelectByParent<Nomenclature>().Text);
     }
@@ -190,8 +200,8 @@ public sealed class CatalogSqlBuilderTests
 
         var statement = store.Sql.SelectByOwner<Package>(Owner);
 
-        Assert.Equal("""
-            SELECT "id", "description", "owner", "deletion_mark", "pieces"
+        Assert.Equal($"""
+            SELECT "id", "description", "owner", "deletion_mark", "pieces", {Version}
             FROM "cat"."packages"
             WHERE "owner" = @p0
             ORDER BY "description", "id"
@@ -220,15 +230,15 @@ public sealed class CatalogSqlBuilderTests
 
         Assert.Equal($"""
             WITH RECURSIVE "tree" AS (
-                SELECT {NomenclatureColumns}, ARRAY["code", "id"::text] AS "path"
+                SELECT {NomenclatureColumns}, {Version}, ARRAY[COALESCE("code", ''), "description", "id"::text] AS "path"
                 FROM "cat"."nomenclature"
                 WHERE "parent" = @p0
                 UNION ALL
-                SELECT "element"."id", "element"."code", "element"."description", "element"."parent", "element"."is_group", "element"."deletion_mark", "element"."article", "element"."default_unit", "element"."service", "tree"."path" || ARRAY["element"."code", "element"."id"::text]
+                SELECT "element"."id", "element"."code", "element"."description", "element"."parent", "element"."is_group", "element"."deletion_mark", "element"."article", "element"."default_unit", "element"."service", ("element"."xmin"::text)::bigint, "tree"."path" || ARRAY[COALESCE("element"."code", ''), "element"."description", "element"."id"::text]
                 FROM "cat"."nomenclature" "element"
                     JOIN "tree" ON "element"."parent" = "tree"."id"
             ) CYCLE "id" SET "visited" TO true DEFAULT false USING "trail"
-            SELECT {NomenclatureColumns}
+            SELECT {NomenclatureColumns}, "version"
             FROM "tree"
             WHERE NOT "visited"
             ORDER BY "path"
@@ -248,6 +258,68 @@ public sealed class CatalogSqlBuilderTests
     }
 
     [Fact]
+    public void A_row_without_a_code_comes_first_by_its_description_as_if_its_code_were_empty()
+    {
+        using var store = CreateStore();
+
+        // A group may have no code, and a catalog with groups orders its rows by that empty code first.
+        Assert.Contains("ORDER BY COALESCE(\"code\", ''), \"description\", \"id\"", store.Sql.Select<Nomenclature>().Text);
+        Assert.Contains("ORDER BY COALESCE(\"code\", ''), \"description\", \"id\"", store.Sql.SelectByParent<Nomenclature>().Text);
+        Assert.Contains("ARRAY[COALESCE(\"code\", ''), \"description\", \"id\"::text] AS \"path\"", store.Sql.SelectInHierarchy<Nomenclature>().Text);
+
+        // A catalog without groups has no row without a code, and keeps its order by the code.
+        Assert.Contains("ORDER BY \"code\", \"id\"", store.Sql.Select<Job>().Text);
+        Assert.Contains("ARRAY[\"code\", \"id\"::text] AS \"path\"", store.Sql.SelectInHierarchy<Job>().Text);
+    }
+
+    [Fact]
+    public void A_catalog_with_groups_and_a_code_and_no_description_orders_its_rows_by_the_code_alone()
+    {
+        using var store = new InfobaseStore(options => options
+            .WithConnectionString("Host=localhost")
+            .Catalog<Terse>());
+
+        Assert.Contains("ORDER BY COALESCE(\"code\", ''), \"id\"", store.Sql.Select<Terse>().Text);
+        Assert.Contains("ARRAY[COALESCE(\"code\", ''), \"id\"::text] AS \"path\"", store.Sql.SelectInHierarchy<Terse>().Text);
+        Assert.Contains("\"ux_terse_code\" ON \"cat\".\"terse\" (\"code\") NULLS NOT DISTINCT WHERE \"code\" IS NOT NULL;", store.Sql.CreateScript());
+    }
+
+    [Fact]
+    public void The_elements_under_a_parent_and_of_an_owner_are_selected_by_a_condition()
+    {
+        using var store = CreateStore();
+
+        Assert.Equal($"""
+            SELECT {NomenclatureColumns}, {Version}
+            FROM "cat"."nomenclature"
+            WHERE "parent" = @p0 AND "is_group"
+            ORDER BY COALESCE("code", ''), "description", "id"
+            """, store.Sql.SelectByParent<Nomenclature>(Parent, x => x.IsGroup).Text);
+        Assert.Contains("WHERE \"parent\" IS NULL AND \"is_group\"", store.Sql.SelectByParent<Nomenclature>(condition: x => x.IsGroup).Text);
+        Assert.Equal($"""
+            SELECT "id", "description", "owner", "deletion_mark", "pieces", {Version}
+            FROM "cat"."packages"
+            WHERE "owner" = @p0 AND ("pieces" > @p1)
+            ORDER BY "description", "id"
+            """, store.Sql.SelectByOwner<Package>(Owner, x => x.Pieces > 0).Text);
+    }
+
+    [Fact]
+    public void The_hierarchy_under_a_parent_is_read_by_a_condition_through_the_whole_tree()
+    {
+        using var store = CreateStore();
+
+        var statement = store.Sql.SelectInHierarchy<Nomenclature>(Parent, x => !x.DeletionMark);
+
+        // The condition selects the rows that are answered; the traversal still goes through every row.
+        Assert.StartsWith(
+            "WITH RECURSIVE \"tree\" AS (\n    SELECT " + NomenclatureColumns + ", " + Version + ", ARRAY[COALESCE(\"code\", ''), \"description\", \"id\"::text] AS \"path\"\n"
+            + "    FROM \"cat\".\"nomenclature\"\n    WHERE \"parent\" = @p0\n",
+            statement.Text);
+        Assert.EndsWith("WHERE NOT \"visited\" AND NOT (\"deletion_mark\")\nORDER BY \"path\"", statement.Text);
+    }
+
+    [Fact]
     public void An_element_at_the_root_is_inserted_by_a_plain_insert()
     {
         using var store = CreateStore();
@@ -255,10 +327,11 @@ public sealed class CatalogSqlBuilderTests
 
         var statement = store.Sql.Insert(store.Model.GetCatalog<Country>(), element);
 
-        Assert.Equal("""
+        Assert.Equal($"""
             INSERT INTO "cat"."countries" ("id", "description", "deletion_mark")
             VALUES
                 (@p0, @p1, false)
+            {Returning}
             """, statement.Text);
         // The mark is set by SetDeletionMarkAsync alone: an element is never inserted marked.
         Assert.Equal(new object?[] { Id, "Belarus" }, statement.Parameters.Select(parameter => parameter.Value).ToArray());
@@ -272,10 +345,11 @@ public sealed class CatalogSqlBuilderTests
 
         var statement = store.Sql.Insert(store.Model.GetCatalog<Offer>(), element);
 
-        Assert.Equal("""
+        Assert.Equal($"""
             INSERT INTO "cat"."offers" ("id", "code", "description", "deletion_mark", "kind", "delivery")
             VALUES
                 (@p0, @p1, @p2, false, @p3, @p4)
+            {Returning}
             """, statement.Text);
         Assert.Equal(new object?[] { Id, "000000001", "Repair", 1, (short)1 }, statement.Parameters.Select(parameter => parameter.Value).ToArray());
     }
@@ -293,6 +367,7 @@ public sealed class CatalogSqlBuilderTests
             SELECT @p0, @p1, @p2, @p3, @p4, false, @p5, @p6, @p7
             WHERE EXISTS (SELECT 1 FROM "cat"."nomenclature" WHERE "id" = @p3 AND "is_group")
               AND NOT EXISTS (SELECT 1 FROM "above" WHERE "id" = @p0)
+            {Returning}
             """, statement.Text);
         Assert.Equal(
             new object?[] { Id, "00000000001", "Lens", Parent, false, "A-1", Owner, true },
@@ -305,7 +380,7 @@ public sealed class CatalogSqlBuilderTests
         using var store = CreateStore();
         var element = new Job { Id = Id, Code = "A", Parent = Parent };
 
-        Assert.Equal("""
+        Assert.Equal($"""
             WITH RECURSIVE "above" AS (
                 SELECT "id", "parent" FROM "cat"."jobs" WHERE "id" = @p3
                 UNION ALL
@@ -316,6 +391,7 @@ public sealed class CatalogSqlBuilderTests
             SELECT @p0, @p1, @p2, @p3, false, @p4
             WHERE EXISTS (SELECT 1 FROM "cat"."jobs" WHERE "id" = @p3)
               AND NOT EXISTS (SELECT 1 FROM "above" WHERE "id" = @p0)
+            {Returning}
             """, store.Sql.Insert(store.Model.GetCatalog<Job>(), element).Text);
     }
 
@@ -327,10 +403,11 @@ public sealed class CatalogSqlBuilderTests
 
         var statement = store.Sql.Insert(store.Model.GetCatalog<Unit>(), element);
 
-        Assert.Equal("""
+        Assert.Equal($"""
             INSERT INTO "cat"."units" ("id", "code", "description", "owner", "deletion_mark", "factor")
             SELECT @p0, @p1, @p2, @p3, false, @p4
             WHERE EXISTS (SELECT 1 FROM "cat"."nomenclature" WHERE "id" = @p3)
+            {Returning}
             """, statement.Text);
     }
 
@@ -348,12 +425,14 @@ public sealed class CatalogSqlBuilderTests
             UPDATE "cat"."nomenclature" AS "stored"
             SET "code" = @p0, "description" = @p1, "parent" = @p2, "article" = @p3, "default_unit" = @p4, "service" = @p5
             WHERE "stored"."id" = @p6
-              AND "stored"."is_group" = @p7
+              AND ("stored"."xmin"::text)::bigint = @p7
+              AND "stored"."is_group" = @p8
               AND EXISTS (SELECT 1 FROM "cat"."nomenclature" WHERE "id" = @p2 AND "is_group")
               AND NOT EXISTS (SELECT 1 FROM "above" WHERE "id" = @p6)
+            {Returning}
             """, statement.Text);
         Assert.Equal(
-            new object?[] { "00000000001", "Lens", Parent, "A-1", Owner, true, Id, true },
+            new object?[] { "00000000001", "Lens", Parent, "A-1", Owner, true, Id, Read, true },
             statement.Parameters.Select(parameter => parameter.Value).ToArray());
     }
 
@@ -362,17 +441,46 @@ public sealed class CatalogSqlBuilderTests
     {
         using var store = CreateStore();
 
-        Assert.Equal("""
+        Assert.Equal($"""
             UPDATE "cat"."units" AS "stored"
             SET "code" = @p0, "description" = @p1, "owner" = @p2, "factor" = @p3
             WHERE "stored"."id" = @p4
+              AND ("stored"."xmin"::text)::bigint = @p5
               AND EXISTS (SELECT 1 FROM "cat"."nomenclature" WHERE "id" = @p2)
-            """, store.Sql.Update(store.Model.GetCatalog<Unit>(), new Unit { Id = Id, Code = "1", Owner = Owner }).Text);
-        Assert.Equal("""
+            {Returning}
+            """, store.Sql.Update(store.Model.GetCatalog<Unit>(), new Unit { Id = Id, Code = "1", Owner = Owner, Version = Read }).Text);
+        Assert.Equal($"""
             UPDATE "cat"."countries" AS "stored"
             SET "description" = @p0
             WHERE "stored"."id" = @p1
-            """, store.Sql.Update(store.Model.GetCatalog<Country>(), new Country { Id = Id }).Text);
+              AND ("stored"."xmin"::text)::bigint = @p2
+            {Returning}
+            """, store.Sql.Update(store.Model.GetCatalog<Country>(), new Country { Id = Id, Version = Read }).Text);
+    }
+
+    [Fact]
+    public void A_group_is_written_with_no_code_as_null()
+    {
+        using var store = CreateStore();
+        var group = new Nomenclature { Id = Id, Description = "Lenses", IsGroup = true, Version = Read };
+
+        var inserted = store.Sql.Insert(store.Model.GetCatalog<Nomenclature>(), group);
+        var updated = store.Sql.Update(store.Model.GetCatalog<Nomenclature>(), group);
+
+        Assert.Equal($"""
+            INSERT INTO "cat"."nomenclature" ({NomenclatureColumns})
+            VALUES
+                (@p0, @p1, @p2, @p3, @p4, false, @p5, @p6, @p7)
+            {Returning}
+            """, inserted.Text);
+        // A NULL goes to PostgreSQL as DBNull: the code of the group, its parent at the root, and a requisite left empty.
+        Assert.Equal(
+            new object?[] { Id, DBNull.Value, "Lenses", DBNull.Value, true, DBNull.Value, Guid.Empty, false },
+            inserted.Parameters.Select(parameter => parameter.Value).ToArray());
+        Assert.StartsWith(
+            "UPDATE \"cat\".\"nomenclature\" AS \"stored\"\nSET \"code\" = @p0, \"description\" = @p1, \"parent\" = @p2,",
+            updated.Text);
+        Assert.Equal(DBNull.Value, updated.Parameters[0].Value);
     }
 
     [Fact]
@@ -396,6 +504,26 @@ public sealed class CatalogSqlBuilderTests
                 AND NOT EXISTS (SELECT 1 FROM "cat"."nomenclature" "child" WHERE "child"."parent" = @p0)
             """, store.Sql.Delete(store.Model.GetCatalog<Nomenclature>(), Id).Text);
         Assert.Equal("DELETE FROM \"cat\".\"countries\" WHERE \"id\" = @p0", store.Sql.Delete(store.Model.GetCatalog<Country>(), Id).Text);
+    }
+
+    [Fact]
+    public void A_delete_and_a_mark_check_the_version_when_one_is_given()
+    {
+        using var store = CreateStore();
+
+        var mark = store.Sql.SetDeletionMark(store.Model.GetCatalog<Partner>(), Id, mark: true, version: Read);
+
+        Assert.Equal("""
+            DELETE FROM "cat"."nomenclature" WHERE "id" = @p0 AND ("xmin"::text)::bigint = @p1
+                AND NOT EXISTS (SELECT 1 FROM "cat"."nomenclature" "child" WHERE "child"."parent" = @p0)
+            """, store.Sql.Delete(store.Model.GetCatalog<Nomenclature>(), Id, Read).Text);
+        Assert.Equal("""
+            UPDATE "cat"."partners" SET "deletion_mark" = @p2
+            WHERE "id" IN (
+                SELECT "id" FROM "cat"."partners" WHERE "id" = @p0 AND ("xmin"::text)::bigint = @p1
+            )
+            """, mark[0].Text);
+        Assert.Equal(new object?[] { Id, Read, true }, mark[0].Parameters.Select(parameter => parameter.Value).ToArray());
     }
 
     [Fact]
@@ -548,31 +676,48 @@ public sealed class CatalogSqlBuilderTests
         using var store = CreateStore();
         var element = new Unit { Id = Id, Owner = Owner };
 
-        Assert.Equal("""
-            SELECT EXISTS (SELECT 1 FROM "cat"."units" WHERE "id" = @p0) AS "stored", EXISTS (SELECT 1 FROM "cat"."nomenclature" WHERE "id" = @p1) AS "owner_exists"
-            """, store.Sql.Refusals(store.Model.GetCatalog<Unit>(), element).Text);
+        Assert.Equal(
+            "SELECT EXISTS (SELECT 1 FROM \"cat\".\"units\" WHERE \"id\" = @p0) AS \"stored\", "
+            + "EXISTS (SELECT 1 FROM \"cat\".\"units\" WHERE \"id\" = @p0 AND (\"xmin\"::text)::bigint = @p1) AS \"unchanged\", "
+            + "EXISTS (SELECT 1 FROM \"cat\".\"nomenclature\" WHERE \"id\" = @p2) AS \"owner_exists\"",
+            store.Sql.Refusals(store.Model.GetCatalog<Unit>(), element).Text);
         Assert.Equal(
             "SELECT EXISTS (SELECT 1 FROM \"cat\".\"nomenclature\" WHERE \"id\" = @p0) AS \"stored\", "
             + "EXISTS (SELECT 1 FROM \"cat\".\"nomenclature\" \"child\" WHERE \"child\".\"parent\" = @p0) AS \"has_children\"",
-            store.Sql.DeleteRefusals(store.Model.GetCatalog<Nomenclature>(), Id).Text);
+            store.Sql.RowRefusals(store.Model.GetCatalog<Nomenclature>(), Id).Text);
     }
 
     [Fact]
-    public void The_refusals_of_a_write_under_a_parent_name_the_parent_its_kind_and_the_ancestors()
+    public void The_reasons_of_a_refused_delete_or_mark_name_the_version_when_one_is_given()
+    {
+        using var store = CreateStore();
+
+        Assert.Equal(
+            "SELECT EXISTS (SELECT 1 FROM \"cat\".\"countries\" WHERE \"id\" = @p0) AS \"stored\", "
+            + "EXISTS (SELECT 1 FROM \"cat\".\"countries\" WHERE \"id\" = @p0 AND (\"xmin\"::text)::bigint = @p1) AS \"unchanged\"",
+            store.Sql.RowRefusals(store.Model.GetCatalog<Country>(), Id, Read).Text);
+    }
+
+    [Fact]
+    public void The_refusals_of_a_write_under_a_parent_name_the_version_the_parent_its_kind_and_the_ancestors()
     {
         using var store = CreateStore();
 
         var statement = store.Sql.Refusals(store.Model.GetCatalog<Nomenclature>(), Lens());
 
-        Assert.Contains("AS \"stored\", COALESCE((SELECT \"is_group\" FROM \"cat\".\"nomenclature\" WHERE \"id\" = @p0), false) AS \"stored_is_group\"", statement.Text);
-        Assert.Contains("EXISTS (SELECT 1 FROM \"cat\".\"nomenclature\" WHERE \"id\" = @p1) AS \"parent_exists\"", statement.Text);
+        Assert.Contains(
+            "SELECT EXISTS (SELECT 1 FROM \"cat\".\"nomenclature\" WHERE \"id\" = @p0) AS \"stored\", "
+            + "EXISTS (SELECT 1 FROM \"cat\".\"nomenclature\" WHERE \"id\" = @p0 AND (\"xmin\"::text)::bigint = @p1) AS \"unchanged\", "
+            + "COALESCE((SELECT \"is_group\" FROM \"cat\".\"nomenclature\" WHERE \"id\" = @p0), false) AS \"stored_is_group\", "
+            + "EXISTS (SELECT 1 FROM \"cat\".\"nomenclature\" WHERE \"id\" = @p2) AS \"parent_exists\"",
+            statement.Text);
         Assert.Contains("AS \"parent_is_group\"", statement.Text);
         Assert.Contains("EXISTS (WITH RECURSIVE \"above\" AS (", statement.Text);
         Assert.Contains("SELECT 1 FROM \"above\" WHERE \"id\" = @p0) AS \"cycle\"", statement.Text);
     }
 
     [Fact]
-    public void An_insert_into_a_catalog_that_is_hierarchical_and_owned_checks_the_parent_and_the_owner_together()
+    public void An_insert_into_a_catalog_that_is_hierarchical_and_owned_checks_that_the_parent_has_the_owner_of_the_element()
     {
         using var store = CreateStore();
         var element = new Contract { Id = Id, Code = "C-00001", Description = "Supply", Parent = Parent, Owner = Owner, Signed = new DateOnly(2026, 1, 2) };
@@ -588,9 +733,10 @@ public sealed class CatalogSqlBuilderTests
             ) CYCLE "id" SET "visited" TO true DEFAULT false USING "trail"
             INSERT INTO "cat"."contracts" ("id", "code", "description", "parent", "is_group", "owner", "deletion_mark", "signed")
             SELECT @p0, @p1, @p2, @p3, @p4, @p5, false, @p6
-            WHERE EXISTS (SELECT 1 FROM "cat"."contracts" WHERE "id" = @p3 AND "is_group")
+            WHERE EXISTS (SELECT 1 FROM "cat"."contracts" WHERE "id" = @p3 AND "is_group" AND "owner" = @p5)
               AND NOT EXISTS (SELECT 1 FROM "above" WHERE "id" = @p0)
               AND EXISTS (SELECT 1 FROM "cat"."partners" WHERE "id" = @p5)
+            RETURNING ("xmin"::text)::bigint
             """, statement.Text);
         Assert.Equal(
             new object?[] { Id, "C-00001", "Supply", Parent, false, Owner, new DateOnly(2026, 1, 2) },
@@ -598,14 +744,15 @@ public sealed class CatalogSqlBuilderTests
     }
 
     [Fact]
-    public void An_update_of_an_element_with_a_parent_and_an_owner_checks_both()
+    public void An_update_of_an_element_with_a_parent_and_an_owner_checks_the_version_the_parent_the_owner_and_what_is_under()
     {
         using var store = CreateStore();
-        var element = new Contract { Id = Id, Code = "C-00001", Parent = Parent, Owner = Owner };
+        var element = new Contract { Id = Id, Code = "C-00001", Parent = Parent, Owner = Owner, Version = Read };
 
         var statement = store.Sql.Update(store.Model.GetCatalog<Contract>(), element);
 
-        Assert.Equal("""
+        // What is under the element keeps its owner: the owner of the element does not change under elements of another owner.
+        Assert.Equal($"""
             WITH RECURSIVE "above" AS (
                 SELECT "id", "parent" FROM "cat"."contracts" WHERE "id" = @p2
                 UNION ALL
@@ -615,10 +762,13 @@ public sealed class CatalogSqlBuilderTests
             UPDATE "cat"."contracts" AS "stored"
             SET "code" = @p0, "description" = @p1, "parent" = @p2, "owner" = @p3, "signed" = @p4
             WHERE "stored"."id" = @p5
-              AND "stored"."is_group" = @p6
-              AND EXISTS (SELECT 1 FROM "cat"."contracts" WHERE "id" = @p2 AND "is_group")
+              AND ("stored"."xmin"::text)::bigint = @p6
+              AND "stored"."is_group" = @p7
+              AND EXISTS (SELECT 1 FROM "cat"."contracts" WHERE "id" = @p2 AND "is_group" AND "owner" = @p3)
               AND NOT EXISTS (SELECT 1 FROM "above" WHERE "id" = @p5)
               AND EXISTS (SELECT 1 FROM "cat"."partners" WHERE "id" = @p3)
+              AND NOT EXISTS (SELECT 1 FROM "cat"."contracts" WHERE "parent" = @p5 AND "owner" IS DISTINCT FROM @p3)
+            {Returning}
             """, statement.Text);
     }
 
@@ -632,14 +782,17 @@ public sealed class CatalogSqlBuilderTests
 
         Assert.StartsWith(
             "SELECT EXISTS (SELECT 1 FROM \"cat\".\"contracts\" WHERE \"id\" = @p0) AS \"stored\", "
+            + "EXISTS (SELECT 1 FROM \"cat\".\"contracts\" WHERE \"id\" = @p0 AND (\"xmin\"::text)::bigint = @p1) AS \"unchanged\", "
             + "COALESCE((SELECT \"is_group\" FROM \"cat\".\"contracts\" WHERE \"id\" = @p0), false) AS \"stored_is_group\", "
-            + "EXISTS (SELECT 1 FROM \"cat\".\"contracts\" WHERE \"id\" = @p1) AS \"parent_exists\", "
-            + "COALESCE((SELECT \"is_group\" FROM \"cat\".\"contracts\" WHERE \"id\" = @p1), false) AS \"parent_is_group\", "
+            + "EXISTS (SELECT 1 FROM \"cat\".\"contracts\" WHERE \"id\" = @p2) AS \"parent_exists\", "
+            + "COALESCE((SELECT \"is_group\" FROM \"cat\".\"contracts\" WHERE \"id\" = @p2), false) AS \"parent_is_group\", "
+            + "EXISTS (SELECT 1 FROM \"cat\".\"contracts\" WHERE \"id\" = @p2 AND \"owner\" = @p3) AS \"parent_owner\", "
             + "EXISTS (WITH RECURSIVE \"above\" AS (",
             statement.Text);
         Assert.EndsWith(
             "SELECT 1 FROM \"above\" WHERE \"id\" = @p0) AS \"cycle\", "
-            + "EXISTS (SELECT 1 FROM \"cat\".\"partners\" WHERE \"id\" = @p2) AS \"owner_exists\"",
+            + "EXISTS (SELECT 1 FROM \"cat\".\"partners\" WHERE \"id\" = @p3) AS \"owner_exists\", "
+            + "EXISTS (SELECT 1 FROM \"cat\".\"contracts\" WHERE \"parent\" = @p0 AND \"owner\" IS DISTINCT FROM @p3) AS \"children_of_another_owner\"",
             statement.Text);
     }
 
@@ -682,6 +835,7 @@ public sealed class CatalogSqlBuilderTests
             INSERT INTO "cat"."nomenclature" ({NomenclatureColumns})
             VALUES
                 (@p0, @p1, @p2, @p3, @p4, false, @p5, @p6, @p7)
+            {Returning}
             """, statement.Text);
         // A NULL goes to PostgreSQL as DBNull: the parent of a group at the root, and a requisite left empty.
         Assert.Equal(
@@ -694,7 +848,7 @@ public sealed class CatalogSqlBuilderTests
     {
         using var store = CreateStore();
 
-        Assert.Equal("""
+        Assert.Equal($"""
             WITH RECURSIVE "above" AS (
                 SELECT "id", "parent" FROM "cat"."jobs" WHERE "id" = @p2
                 UNION ALL
@@ -704,14 +858,18 @@ public sealed class CatalogSqlBuilderTests
             UPDATE "cat"."jobs" AS "stored"
             SET "code" = @p0, "description" = @p1, "parent" = @p2, "due" = @p3
             WHERE "stored"."id" = @p4
+              AND ("stored"."xmin"::text)::bigint = @p5
               AND EXISTS (SELECT 1 FROM "cat"."jobs" WHERE "id" = @p2)
               AND NOT EXISTS (SELECT 1 FROM "above" WHERE "id" = @p4)
-            """, store.Sql.Update(store.Model.GetCatalog<Job>(), new Job { Id = Id, Code = "A", Parent = Parent }).Text);
-        Assert.Equal("""
+            {Returning}
+            """, store.Sql.Update(store.Model.GetCatalog<Job>(), new Job { Id = Id, Code = "A", Parent = Parent, Version = Read }).Text);
+        Assert.Equal($"""
             UPDATE "cat"."jobs" AS "stored"
             SET "code" = @p0, "description" = @p1, "parent" = @p2, "due" = @p3
             WHERE "stored"."id" = @p4
-            """, store.Sql.Update(store.Model.GetCatalog<Job>(), new Job { Id = Id, Code = "A" }).Text);
+              AND ("stored"."xmin"::text)::bigint = @p5
+            {Returning}
+            """, store.Sql.Update(store.Model.GetCatalog<Job>(), new Job { Id = Id, Code = "A", Version = Read }).Text);
     }
 
     [Fact]
@@ -724,8 +882,8 @@ public sealed class CatalogSqlBuilderTests
         Assert.Equal(CodeSeries.None, store.Model.GetCatalog<Loose>().CodeSeries);
         Assert.Contains("\"code\" varchar(4)", store.Sql.CreateScript());
         Assert.DoesNotContain("ux_loose_code", store.Sql.CreateScript());
-        Assert.Equal("""
-            SELECT "id", "code", "description", "deletion_mark"
+        Assert.Equal($"""
+            SELECT "id", "code", "description", "deletion_mark", {Version}
             FROM "cat"."loose"
             WHERE "code" = @p0
             ORDER BY "code", "id"
@@ -746,6 +904,12 @@ public sealed class CatalogSqlBuilderTests
 
     [Catalog("loose", CodeLength = 4, CodeSeries = CodeSeries.None)]
     private sealed class Loose : CatalogElement
+    {
+    }
+
+    // Groups and elements with a code and no description.
+    [Catalog("terse", Hierarchy = CatalogHierarchy.GroupsAndElements, CodeLength = 5, DescriptionLength = 0)]
+    private sealed class Terse : CatalogElement
     {
     }
 }

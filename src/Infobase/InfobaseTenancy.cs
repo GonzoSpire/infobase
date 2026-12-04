@@ -13,9 +13,10 @@ public sealed class InfobaseTenancy
 
     private static readonly Regex SettingPattern = new("^[a-z][a-z0-9_]*(\\.[a-z][a-z0-9_]*)*$", RegexOptions.Compiled);
 
-    // A table of the registers or of the catalogs already has these columns for its own.
+    // A table of the registers or of the catalogs already has these columns for its own, and "version" is the name
+    // under which the readers of the catalogs answer the version of a row.
     private static readonly HashSet<string> StandardColumns =
-        ["period", "recorder", "line_number", "movement", "id", "code", "description", "parent", "is_group", "owner", "deletion_mark"];
+        ["period", "recorder", "line_number", "movement", "id", "code", "description", "parent", "is_group", "owner", "deletion_mark", "version"];
 
     /// <summary>The name of the policy of the tenant, the same on every table.</summary>
     public const string PolicyName = "tenant";

@@ -4,10 +4,117 @@ The kernel of a business application on .NET and PostgreSQL with the semantics o
 
 ## Language
 
-**Requisite**:
-Additional data of an element of a catalog or of a record of a register, beyond its standard attributes; it takes no part in calculations. A requisite belongs to the catalog as a whole, never to a part of its elements alone: an element that has no use for one leaves it empty.
-_Avoid_: Attribute, extension, additional attribute
+### The store
+
+**Infobase**:
+The data of one application together with the description of its objects, as 1C:Enterprise calls it: the registers and the catalogs of the application.
+
+**Store**:
+`InfobaseStore`: one for the application, the owner of its model and of its SQL.
+
+**Session**:
+`InfobaseSession`: one connection, through which records are written and read.
+
+**Model**:
+`InfobaseModel`: the registers and the catalogs of a store.
 
 **Tenant**:
 A part of a store that holds the rows of one customer of the application. On behalf of one tenant the rows of another are neither seen nor changed.
 _Avoid_: Organization, company, account
+
+### Registers
+
+**Register**:
+One table in the schema `reg` that stores the records of one record class. Its kind is information, or accumulation: a balance register or a turnover register.
+
+**Record**:
+An object of the record class: a class marked with `[InformationRegister]` or `[AccumulationRegister]` that inherits `InformationRecord` or `AccumulationRecord`.
+
+**Record set**:
+`RegisterSet<T>`: the records of one register written in one call, like a record set of 1C:Enterprise.
+
+**Recorder**:
+The `Guid` that owns the records of a register subordinate to it: the document that wrote them.
+
+**Dimension**:
+A part of the key of a record, marked `[Dimension]`. The virtual tables group by all the dimensions, or by those of a grouping.
+
+**Resource**:
+The value that balances and turnovers are calculated for, marked `[Resource]`.
+
+**Requisite**:
+Additional data of an element of a catalog or of a record of a register, beyond its standard attributes; it takes no part in calculations. A requisite belongs to the catalog as a whole, never to a part of its elements alone: an element that has no use for one leaves it empty.
+_Avoid_: Attribute, extension, additional attribute
+
+**Period**:
+The `Period` of a record: a `DateTimeOffset`, rounded down to the periodicity of its register when the record is written.
+
+**Moment, boundary**:
+The point of time a slice or a balance is built on, a `RegisterMoment`. `At` is a moment, which includes the records of that period; `StartOf` is a boundary, which leaves them after it.
+
+**Movement**:
+The income (`1`) or the expense (`2`) of a record of a balance register.
+
+**Balance, turnover**:
+The sum of the incomes minus the expenses up to a moment; the income and the expense of a period, the plain sum for a turnover register.
+
+**Filter**:
+The lambda of a record set, `RegisterSet<T>.Filter`: it deletes records before the write. Not a condition.
+
+### Virtual tables
+
+**Virtual table**:
+A query of the library that aggregates records: a slice, `Balance`, `Turnovers`, `BalanceAndTurnovers`.
+
+**Slice**:
+The last or the first record of a combination of dimensions: `SliceLast`, `SliceFirst`.
+
+**Condition**:
+The typed lambda of a virtual table or of a reader of a catalog, `Expression<Func<T, bool>>`. In a virtual table it selects the records before they are summed; in a catalog it selects the elements that are answered.
+
+**Grouping**:
+The lambda that names the dimensions a virtual table groups by, `Expression<Func<T, object?>>`: a dimension, `x => x.Warehouse`, or an object of dimensions, `x => new { x.Warehouse, x.Kind }`. Without one, all the dimensions.
+
+**Having**:
+The typed lambda over the columns a virtual table answers: it selects the rows after they are summed. Not a condition.
+
+**Totals**:
+The balance of a balance register at the start of an interval, per combination of dimensions, kept in the table `<name>_totals`.
+
+**Horizon**:
+The latest start of an interval the totals of a register cover: the start of the interval after the current one.
+
+**Recalculation**:
+`RecalculateTotalsAsync`: the totals of a register built again from its movements.
+
+### Catalogs
+
+**Catalog**:
+One table in the schema `cat` that stores the elements of one element class: a class marked with `[Catalog]` that inherits `CatalogElement`.
+
+**Element**:
+An object of the element class, with its standard attributes and its requisites. An item, in the English interface of 1C.
+
+**Group**:
+An element with `IsGroup` = true, a folder in the English interface of 1C. Only a catalog with the hierarchy `GroupsAndElements` has them, and there only a group can be a parent.
+
+**Parent**:
+The `Parent` of an element: a group in a hierarchy of groups and elements, an element in a hierarchy of elements, and null at the root. In an owned catalog a parent has the owner of the element under it.
+
+**Owner**:
+The catalog whose elements own the elements of an owned catalog: the `Owner` of its attribute.
+
+**Owned catalog**:
+A catalog with an owner. It has one, and every element and group of it has an owner.
+
+**Code, description**:
+The `Code` and the `Description` of an element: strings of at most `CodeLength` and `DescriptionLength` characters, and a length of zero means the catalog has none. In a catalog with a code every element has one; a group may have none, and when it has one it is unique in the code series like the code of an element.
+
+**Code series**:
+The scope in which the codes of a catalog are unique, `CodeSeries`: the whole catalog, the owner or the parent. `None`: they are not checked.
+
+**Deletion mark**:
+The `DeletionMark` of an element, set and cleared by `SetDeletionMarkAsync` for the element, everything under it and the elements of the catalogs owned by it and by everything under it. A marked element is read like any other.
+
+**Version**:
+The `Version` of an element: what tells the element as it was read from the same element changed since. It is read with the element, set by an insert and an update, and required by an update: a write refuses an element whose stored row is of another version, as the optimistic lock of 1C:Enterprise does.
