@@ -18,6 +18,7 @@ public sealed class CatalogDefinition : IMappedType
         int codeLength,
         int descriptionLength,
         CodeSeries codeSeries,
+        bool autonumbering,
         IReadOnlyList<CatalogField> requisites)
     {
         ElementType = elementType;
@@ -27,6 +28,7 @@ public sealed class CatalogDefinition : IMappedType
         CodeLength = codeLength;
         DescriptionLength = descriptionLength;
         CodeSeries = codeSeries;
+        HasAutonumbering = autonumbering;
         Requisites = requisites;
 
         var columns = new List<string> { "id" };
@@ -85,6 +87,12 @@ public sealed class CatalogDefinition : IMappedType
 
     /// <summary>The scope in which the codes of the catalog are unique.</summary>
     public CodeSeries CodeSeries { get; }
+
+    /// <summary>
+    /// Whether the library gives a code to an element written without one: the prefix of the
+    /// element and the next number of the code series in all the remaining digits.
+    /// </summary>
+    public bool HasAutonumbering { get; }
 
     /// <summary>Whether an element can stand above another.</summary>
     public bool IsHierarchical => Hierarchy != CatalogHierarchy.None;

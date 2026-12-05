@@ -19,7 +19,7 @@ The first public version, 0.1.0. It holds the registers and the catalogs; docume
 - Totals: a balance register keeps the balance of every combination per interval, a write corrects them by its difference, and `RecalculateTotalsAsync` builds them.
 - Record sets: replacing by key, replacing the records of a recorder, deleting by the filter of the set, transactions.
 - Conditions of the virtual tables are typed lambdas that become SQL with parameters: over the records before they are summed, and over the rows after it. A virtual table groups by all the dimensions, or by those a grouping names.
-- Catalogs: flat, hierarchical (groups and elements, or elements alone) and owned by another catalog; a code unique by its series; the deletion mark.
+- Catalogs: flat, hierarchical (groups and elements, or elements alone) and owned by another catalog; a code unique by its series; autonumbering of codes, as in 1C; the deletion mark.
 - Elements: inserted, updated, deleted and marked, with the parent and the owner checked by the library and the version of the row kept, as the optimistic lock of 1C does; read by id, code, description, owner, parent, hierarchy and condition, and every tree by a condition too; the four readers that answer several rows answer a page by an offset and a limit.
 - Schema: a creation script and `EnsureCreated`.
 - Tenants: a store can keep them. Every table starts with the tenant, which PostgreSQL fills from a setting of the transaction, and the row-level security of every table keeps the rows of tenants apart.
@@ -69,8 +69,9 @@ public sealed class Nomenclature : CatalogElement
     [Requisite] public bool Service { get; set; }
 }
 
-// A catalog owned by another: every unit has a nomenclature as its owner, and codes are unique within the owner.
-[Catalog("units", Owner = typeof(Nomenclature), CodeLength = 5, CodeSeries = CodeSeries.WithinOwner)]
+// A catalog owned by another: every unit has a nomenclature as its owner, codes are unique within the owner,
+// and the library numbers a unit written without a code.
+[Catalog("units", Owner = typeof(Nomenclature), CodeLength = 5, CodeSeries = CodeSeries.WithinOwner, Autonumbering = true)]
 public sealed class Unit : CatalogElement
 {
     [Requisite] public decimal Factor { get; set; }
@@ -151,6 +152,10 @@ await session.InsertAsync(lenses);                                      // lense
 var lens = new Nomenclature { Code = "00000000001", Description = "Lens 50mm", Parent = lenses.Id };
 await session.InsertAsync(lens);
 await session.InsertAsync(new Unit { Code = "00001", Description = "pcs", Owner = lens.Id, Factor = 1m });
+
+// Written without a code, a unit gets the next one of its owner, after the greatest code stored there.
+var box = new Unit { Description = "Box", Owner = lens.Id, Factor = 10m };
+await session.InsertAsync(box);
 
 // A set of elements goes in one statement, as a whole: one refused element refuses the set,
 // and CatalogWriteException names each of them with its reason. A parent is stored first.
@@ -245,6 +250,7 @@ A catalog is an element class marked with `[Catalog]`. Its standard attributes a
 - `Owner`: the element class of the catalog that owns this one. Every element and group of an owned catalog has an owner, and so does its parent: an element and its parent have one owner.
 - `CodeLength` (0: no code) and `DescriptionLength` (150 by default). In a catalog with a code every element has one, and an empty code is refused; a group may have none, and comes before the coded elements of its parent. A longer code or description is refused before the database is touched.
 - `CodeSeries`: where codes are unique. `WholeCatalog` by default, `WithinOwner`, `WithinParent` (the elements of the root share one series), or `None` to turn the check off.
+- `Autonumbering`: the library gives a code to an element written without one, a group too: `CodePrefix` of the element and the next number of the code series, with leading zeros in all the digits the code has left after the prefix (`00000000001`, `AB000000001`). As in 1C, the next number is one more than the greatest code stored, so a code given by hand moves the numbering past it, a transaction that is rolled back gives its number back, and the number of a deleted element that was the greatest is taken again. A numbered write locks its series until the transaction ends, so two writes never take one number, and runs in `ReadCommitted` alone. No table and no column are added for it.
 - `InsertAsync` gives an element without an id one; `UpdateAsync` writes a stored element and refuses one that is not stored. The kind of a stored element, a group or an element, cannot change.
 - `InsertManyAsync`, `UpdateManyAsync` and `DeleteManyAsync` write a set of elements in one statement, as a whole: one refused element refuses the set and nothing is written, in the transaction of the caller too, and `CatalogWriteException` names every refused element with its reason. The elements of a set do not refer to one another: a group is written before what goes under it. In a set, an id or a code that is stored already is a refusal with its reason, not the exception of PostgreSQL.
 - `Version` is set by an insert and an update, and answered by every reader. An update writes only while the stored row is of that version: an element that was not read, or one changed by another session since, is refused. `DeleteAsync` and `SetDeletionMarkAsync` take the version as well when you want the same check there, and a mark changes the version of everything it reaches.
@@ -282,7 +288,7 @@ Periodic registers with dimensions get an index `ix_<name>_dims` on the dimensio
 
 The catalogs are in the schema `cat`, one table per catalog, named after it. The columns `id`, `deletion_mark` and the requisites are always there; `code` (`varchar(CodeLength)`), `description` (`varchar(DescriptionLength)`), `parent`, `is_group` and `owner` come when the catalog has them. The primary key is `id`. A hierarchical catalog gets `ix_<name>_parent`, an owned one `ix_<name>_owner`, and one with a code series the unique index `ux_<name>_code`, on the rows with a code alone where a group may have none. An index that exists is not altered: the partial index is for a new store, as tenancy is, and on an older one a second group without a code is refused as a duplicate. No column stores the version of an element: it is the system column `xmin` of its row. A catalog name has at most 53 characters, so that every index name fits in 63 bytes. The part of the script that creates the catalogs comes only when the model has one.
 
-A store that keeps tenants starts every table with the column `tenant_id`, and every key and index with it: see [Tenants](#tenants).
+A store that keeps tenants starts every table with the column `tenant_id`, and every key and index with it: see [Tenants](#tenants). Autonumbering adds no table, no sequence and no column: the next number is read from the codes stored.
 
 ## Tenants
 
@@ -314,6 +320,7 @@ await transaction.CommitAsync();
 - The tenant is the standard column `tenant_id` of every table. A record and an element have no field for it: it is no dimension, and it takes no part in a slice or in a grouping.
 - PostgreSQL fills the column and lets a session see the rows of the tenant of its transaction alone, by the setting `infobase.tenant_id`. Set it inside the transaction, with `set_config(..., true)`: a setting of the session outlives the transaction and reaches the next user of the pooled connection.
 - Every key and index starts with `tenant_id`. A code, an id and a recorder are unique within a tenant, and two tenants can hold one key of a register.
+- The autonumbering numbers every tenant apart, from the codes of that tenant alone, and its lock is that of the tenant's own series: a tenant does not wait for the numbering of another.
 - `CreateScript` and `EnsureCreated` enable and force the row-level security of every table and create its policy `tenant`. A superuser and a role with `BYPASSRLS` see every tenant: run the application under neither. A policy the application replaced is kept when the script runs again.
 - A session of such a store works in the transaction of the caller and owns nothing of it: `OpenSessionAsync(connection, transaction)` neither closes the connection nor commits or rolls back the transaction. Without a transaction the session refuses to read and to write, because nothing would be read and nothing written: the column takes no NULL and the policy shows no row.
 - The totals are those of the tenant of the transaction. Their table is locked as a whole: a recalculation, or the first write of a tenant without totals, pauses the writes of the register in every tenant while it runs.
@@ -324,7 +331,7 @@ await transaction.CommitAsync();
 
 - Totals are opt-in, per register, and only a balance register keeps them: `TotalsPeriodicity` of the attribute. There are no splitters of the totals, and the recalculation is run by the application, never by the library on its own.
 - No documents: a recorder is a `Guid`, and the application stores the document behind it itself. There is no accounting register and no calculation register either.
-- A catalog has no predefined elements, no tabular sections and no autonumbering of codes: the application gives the codes. A code is a string of variable length; there is no numeric code and no fixed length. A catalog has one owner, and the elements of a set do not refer to one another: a group is written before what goes under it.
+- A catalog has no predefined elements and no tabular sections. A code is a string of variable length; there is no numeric code and no fixed length. The autonumbering counts only the codes of its own form, the prefix and a number in all the remaining digits, where 1C:Enterprise increases the right numeric part of any greatest code. A catalog has one owner, and the elements of a set do not refer to one another: a group is written before what goes under it.
 - Every requisite of a catalog belongs to every element of it: there are no requisites that belong to one type of item alone, as the additional attributes by a kind of item in 1C:Enterprise configurations do. Which requisites an element fills is the application's business, and an element that has no use for one leaves it empty. In 1C:Enterprise those attributes are made by the Properties subsystem of the standard library, not by the platform.
 - The parent and the owner of an element are checked by the library alone: the tables have no foreign keys, and the application's own SQL can write what the library refuses. Nothing checks the references to an element from a register or from another element: a dimension is a `Guid`, and a deleted element leaves them as they are. In 1C:Enterprise the deletion of marked objects checks where an object is used.
 - The owner of an element cannot change while something under it has another owner: what is under a parent has the owner of the parent, and 1C:Enterprise does not carry a new owner down to what is under it. Move what is under it out first.
@@ -370,5 +377,5 @@ The [Wiki](#documentation) is a repository of its own, `infobase.wiki`.
 
 1. An extension for `Microsoft.Extensions.DependencyInjection`.
 2. Documents: a recorder refers to a stored document, and a document is written together with the records it puts in the registers, in one transaction.
-3. The rest of the catalogs: predefined elements, tabular sections and the autonumbering of codes.
+3. The rest of the catalogs: predefined elements and tabular sections.
 4. Queries over the virtual tables, joined with catalogs and grouped as the application asks.

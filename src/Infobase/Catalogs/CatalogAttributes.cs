@@ -32,4 +32,12 @@ public sealed class CatalogAttribute(string name) : Attribute
     /// the only series of a catalog without a code.
     /// </summary>
     public CodeSeries CodeSeries { get; init; } = CodeSeries.WholeCatalog;
+
+    /// <summary>
+    /// Whether the library gives a code to an element written without one, a group too: the
+    /// prefix of the element, <see cref="CatalogElement.CodePrefix"/>, and the next number of
+    /// the code series in all the digits the code has left after the prefix. False by default:
+    /// the application gives every code.
+    /// </summary>
+    public bool Autonumbering { get; init; }
 }

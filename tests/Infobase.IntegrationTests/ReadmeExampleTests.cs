@@ -27,6 +27,10 @@ public sealed class ReadmeExampleTests(PostgresFixture fixture)
         await session.InsertAsync(lens, Ct);
         await session.InsertAsync(new Unit { Code = "00001", Description = "pcs", Owner = lens.Id, Factor = 1m }, Ct);
 
+        // Written without a code, a unit gets the next one of its owner, after the greatest code stored there.
+        var box = new Unit { Description = "Box", Owner = lens.Id, Factor = 10m };
+        await session.InsertAsync(box, Ct);
+
         // A set of elements goes in one statement, as a whole: one refused element refuses the set,
         // and CatalogWriteException names each of them with its reason. A parent is stored first.
         var filters = new Nomenclature { Description = "Filters " + token, IsGroup = true };
@@ -65,6 +69,7 @@ public sealed class ReadmeExampleTests(PostgresFixture fixture)
         Assert.NotEqual(Guid.Empty, lenses.Id);
         Assert.NotEqual(0L, lens.Version);
         Assert.NotNull(pcs);
+        Assert.Equal("00002", box.Code);
         Assert.Equal([lens.Id], children.Select(element => element.Id));
         Assert.Equal([lens.Id], tree.Select(element => element.Id));
         Assert.Empty(services);
@@ -73,6 +78,7 @@ public sealed class ReadmeExampleTests(PostgresFixture fixture)
         Assert.Null(await session.GetAsync<Nomenclature>(filters.Id, Ct));
         Assert.Null(await session.GetAsync<Nomenclature>(lens.Id, Ct));
         Assert.Null(await session.GetAsync<Unit>(pcs!.Id, Ct));
+        Assert.Null(await session.GetAsync<Unit>(box.Id, Ct));
         Assert.Null(await session.GetAsync<Nomenclature>(lenses.Id, Ct));
     }
 

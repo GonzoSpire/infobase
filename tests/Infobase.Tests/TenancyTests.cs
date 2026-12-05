@@ -309,6 +309,29 @@ public sealed class TenancyTests
             error.Message));
     }
 
+    [Fact]
+    public void The_code_series_a_numbered_write_locks_are_those_of_the_tenant_of_the_transaction()
+    {
+        using var store = new InfobaseStore(options => options
+            .WithConnectionString("Host=localhost")
+            .WithTenancy("customer_id", "app.customer_id")
+            .Catalog<Nomenclature>()
+            .Catalog<Unit>()
+            .Catalog<TenantNomenclature>());
+
+        // The tenant comes from the setting of the transaction, and the whole catalog is one series in it alone.
+        Assert.Equal(
+            "SELECT pg_advisory_xact_lock(hashtextextended('cat.tenant_nomenclature|' "
+            + "|| coalesce(NULLIF(current_setting('app.customer_id', true), '')::uuid::text, ''), 0))",
+            store.Sql.LockSeries(store.Model.GetCatalog<TenantNomenclature>(), []).Text);
+
+        Assert.Equal(
+            "SELECT pg_advisory_xact_lock(hashtextextended('cat.units|' "
+            + "|| coalesce(NULLIF(current_setting('app.customer_id', true), '')::uuid::text, '') || '|' || \"source\".\"owner\"::text, 0))\n"
+            + "FROM unnest(@p0) AS \"source\" (\"owner\")",
+            store.Sql.LockSeries(store.Model.GetCatalog<Unit>(), [Guid.NewGuid()]).Text);
+    }
+
     // The row-level security the script writes after a table and its indexes: the policy is created only when no policy of its name is on the table.
     private static string Security(string schema, string table) =>
         $"ALTER TABLE \"{schema}\".\"{table}\" ENABLE ROW LEVEL SECURITY;\n"

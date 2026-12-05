@@ -48,7 +48,10 @@ public sealed class CatalogSqlBuilderTests
         .Catalog<Contract>()
         .Catalog<Bare>()
         .Catalog<Label>()
-        .Catalog<Offer>());
+        .Catalog<Offer>()
+        .Catalog<Warehouse>()
+        .Catalog<Division>()
+        .Catalog<Project>());
 
     private static Nomenclature Lens() => new()
     {
@@ -1317,6 +1320,120 @@ public sealed class CatalogSqlBuilderTests
 
         Assert.Contains($"INSERT INTO \"cat\".\"nomenclature\" (\"tenant_id\", {NomenclatureColumns})", statement.Text);
         Assert.Contains("SELECT NULLIF(current_setting('infobase.tenant_id', true), '')::uuid, \"id\", \"code\", \"description\", \"parent\", \"is_group\", false, \"article\", \"default_unit\", \"service\"", statement.Text);
+    }
+
+    [Fact]
+    public void The_code_series_of_the_elements_to_number_are_locked_by_an_advisory_lock_of_the_transaction()
+    {
+        using var store = CreateStore();
+
+        // An owned catalog locks the series of every owner, in the order the scopes are given.
+        var owners = store.Sql.LockSeries(store.Model.GetCatalog<Unit>(), [Other, Owner]);
+        Assert.Equal("""
+            SELECT pg_advisory_xact_lock(hashtextextended('cat.units|' || "source"."owner"::text, 0))
+            FROM unnest(@p0) AS "source" ("owner")
+            """, owners.Text);
+        Assert.Equal(new[] { Other, Owner }, (Guid[]?)owners.Parameters[0].Value);
+
+        // In a hierarchy the root is a series among the others, told by a parent that is NULL.
+        var parents = store.Sql.LockSeries(store.Model.GetCatalog<Project>(), [null, Parent]);
+        Assert.Equal("""
+            SELECT pg_advisory_xact_lock(hashtextextended('cat.projects|' || coalesce("source"."parent"::text, ''), 0))
+            FROM unnest(@p0) AS "source" ("parent")
+            """, parents.Text);
+        Assert.Equal(new Guid?[] { null, Parent }, (Guid?[]?)parents.Parameters[0].Value);
+
+        // The whole catalog is one series: one key, and no parameter.
+        var whole = store.Sql.LockSeries(store.Model.GetCatalog<Warehouse>(), []);
+        Assert.Equal("SELECT pg_advisory_xact_lock(hashtextextended('cat.warehouses', 0))", whole.Text);
+        Assert.Empty(whole.Parameters);
+    }
+
+    [Fact]
+    public void The_greatest_code_stored_is_read_under_each_prefix_and_series_from_the_room_the_prefix_leaves()
+    {
+        using var store = CreateStore();
+
+        Assert.Equal("""
+            SELECT "series"."owner", "series"."prefix", "greatest"."code"
+            FROM (SELECT DISTINCT "owner", "prefix" FROM unnest(@p0, @p1) AS "source" ("owner", "prefix")) AS "series"
+            LEFT JOIN LATERAL (
+                SELECT "stored"."code"
+                FROM "cat"."units" "stored"
+                WHERE "stored"."owner" = "series"."owner"
+                  AND "stored"."code" >= "series"."prefix" || repeat('0', 5 - char_length("series"."prefix"))
+                  AND "stored"."code" <= "series"."prefix" || repeat('9', 5 - char_length("series"."prefix"))
+                ORDER BY "stored"."code" DESC
+                LIMIT 1
+            ) AS "greatest" ON true
+            """, store.Sql.GreatestCodes(store.Model.GetCatalog<Unit>(), [(Owner, ""), (Owner, "AB")]).Text);
+
+        Assert.Equal("""
+            SELECT "series"."prefix", "greatest"."code"
+            FROM (SELECT DISTINCT "prefix" FROM unnest(@p0) AS "source" ("prefix")) AS "series"
+            LEFT JOIN LATERAL (
+                SELECT "stored"."code"
+                FROM "cat"."warehouses" "stored"
+                WHERE "stored"."code" >= "series"."prefix" || repeat('0', 6 - char_length("series"."prefix"))
+                  AND "stored"."code" <= "series"."prefix" || repeat('9', 6 - char_length("series"."prefix"))
+                ORDER BY "stored"."code" DESC
+                LIMIT 1
+            ) AS "greatest" ON true
+            """, store.Sql.GreatestCodes(store.Model.GetCatalog<Warehouse>(), [(null, "")]).Text);
+
+        // The root has no parent to be equal to: its rows are read by the whole key of the index, backwards.
+        Assert.Equal("""
+            SELECT "series"."parent", "series"."prefix", "greatest"."code"
+            FROM (SELECT DISTINCT "parent", "prefix" FROM unnest(@p0, @p1) AS "source" ("parent", "prefix") WHERE "parent" IS NOT NULL) AS "series"
+            LEFT JOIN LATERAL (
+                SELECT "stored"."code"
+                FROM "cat"."projects" "stored"
+                WHERE "stored"."parent" = "series"."parent"
+                  AND "stored"."code" >= "series"."prefix" || repeat('0', 6 - char_length("series"."prefix"))
+                  AND "stored"."code" <= "series"."prefix" || repeat('9', 6 - char_length("series"."prefix"))
+                ORDER BY "stored"."code" DESC
+                LIMIT 1
+            ) AS "greatest" ON true
+            UNION ALL
+            SELECT NULL, "series"."prefix", "greatest"."code"
+            FROM (SELECT DISTINCT "prefix" FROM unnest(@p0, @p1) AS "source" ("parent", "prefix") WHERE "parent" IS NULL) AS "series"
+            LEFT JOIN LATERAL (
+                SELECT "stored"."code"
+                FROM "cat"."projects" "stored"
+                WHERE "stored"."parent" IS NULL
+                  AND "stored"."code" >= "series"."prefix" || repeat('0', 6 - char_length("series"."prefix"))
+                  AND "stored"."code" <= "series"."prefix" || repeat('9', 6 - char_length("series"."prefix"))
+                ORDER BY "stored"."parent" DESC, "stored"."code" DESC
+                LIMIT 1
+            ) AS "greatest" ON true
+            """, store.Sql.GreatestCodes(store.Model.GetCatalog<Project>(), [(Parent, ""), (null, "AB")]).Text);
+
+        var statement = store.Sql.GreatestCodes(store.Model.GetCatalog<Unit>(), [(Owner, ""), (Other, "AB")]);
+        Assert.Equal(new[] { Owner, Other }, (Guid[]?)statement.Parameters[0].Value);
+        Assert.Equal(new[] { "", "AB" }, (string[]?)statement.Parameters[1].Value);
+    }
+
+    [Fact]
+    public void The_greatest_code_is_read_again_in_the_numbered_form_alone_where_the_first_read_found_another()
+    {
+        using var store = CreateStore();
+
+        Assert.Equal("""
+            SELECT "series"."owner", "series"."prefix", "greatest"."code"
+            FROM (SELECT DISTINCT "owner", "prefix" FROM unnest(@p0, @p1) AS "source" ("owner", "prefix")) AS "series"
+            LEFT JOIN LATERAL (
+                SELECT "stored"."code"
+                FROM "cat"."units" "stored"
+                WHERE "stored"."owner" = "series"."owner"
+                  AND "stored"."code" >= "series"."prefix" || repeat('0', 5 - char_length("series"."prefix"))
+                  AND "stored"."code" <= "series"."prefix" || repeat('9', 5 - char_length("series"."prefix"))
+                  AND char_length("stored"."code") = 5
+                  AND left("stored"."code", char_length("series"."prefix")) = "series"."prefix"
+                  AND substring("stored"."code" from char_length("series"."prefix") + 1) ~ '^[0-9]+$'
+                ORDER BY "stored"."code" DESC
+                LIMIT 1
+            ) AS "greatest" ON true
+            """, store.Sql.GreatestExactCodes(store.Model.GetCatalog<Unit>(), [(Owner, "AB")]).Text);
     }
 
     [Catalog("bare", DescriptionLength = 0)]

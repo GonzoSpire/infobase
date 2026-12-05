@@ -280,6 +280,48 @@ public sealed class TenancyTests(PostgresFixture fixture) : IAsyncLifetime
             (await session.SelectAsync<TenantNomenclature>(cancellationToken: Ct)).Count));
     }
 
+    [Fact]
+    public async Task Tenants_number_their_codes_apart()
+    {
+        Assert.SkipUnless(fixture.Available, "PostgreSQL is not available");
+        await using var store = CreateStore();
+        var first = Guid.NewGuid();
+        var second = Guid.NewGuid();
+
+        // The greatest code is read among the rows of the tenant alone, and the lock is that of its series alone.
+        Assert.Equal("00000000001", await NumberAsync(store, first));
+        Assert.Equal("00000000001", await NumberAsync(store, second));
+        Assert.Equal("00000000002", await NumberAsync(store, first));
+    }
+
+    [Fact]
+    public async Task A_tenant_does_not_wait_for_the_numbering_of_another()
+    {
+        Assert.SkipUnless(fixture.Available, "PostgreSQL is not available");
+        await using var store = CreateStore();
+        var first = Guid.NewGuid();
+        var second = Guid.NewGuid();
+
+        // The first tenant holds the lock of its series with a transaction left open.
+        await using var application = await ApplicationTransactionAsync(first);
+        await using var holding = await store.OpenSessionAsync(application.Connection, application.Transaction);
+        var held = new TenantNomenclature { Description = "Held" };
+        await holding.InsertAsync(held, Ct);
+
+        Assert.Equal("00000000001", await NumberAsync(store, second).WaitAsync(TimeSpan.FromSeconds(10), Ct));
+        await application.Transaction.CommitAsync(Ct);
+        Assert.Equal("00000000001", held.Code);
+    }
+
+    // The code the library gave to an element written without one, in the transaction of its tenant.
+    private Task<string?> NumberAsync(InfobaseStore store, Guid tenant) =>
+        InTenantAsync(store, tenant, async session =>
+        {
+            var element = new TenantNomenclature { Description = "Numbered" };
+            await session.InsertAsync(element, Ct);
+            return element.Code;
+        });
+
     private InfobaseStore CreateStore() => new(options => options
         .WithConnectionString(fixture.ConnectionString)
         .WithTenancy()
@@ -293,9 +335,22 @@ public sealed class TenancyTests(PostgresFixture fixture) : IAsyncLifetime
     /// </summary>
     private async Task<T> InTenantAsync<T>(InfobaseStore store, Guid? tenant, Func<InfobaseSession, Task<T>> action)
     {
-        await using var connection = new NpgsqlConnection(fixture.ConnectionString);
+        await using var application = await ApplicationTransactionAsync(tenant);
+        await using var session = await store.OpenSessionAsync(application.Connection, application.Transaction);
+        var result = await action(session);
+        await application.Transaction.CommitAsync(Ct);
+        return result;
+    }
+
+    /// <summary>
+    /// A transaction under the role of an application and, for the transaction alone, with the
+    /// setting of the tenant; without a tenant, with no setting at all. The caller commits it.
+    /// </summary>
+    private async Task<ApplicationTransaction> ApplicationTransactionAsync(Guid? tenant)
+    {
+        var connection = new NpgsqlConnection(fixture.ConnectionString);
         await connection.OpenAsync(Ct);
-        await using var transaction = await connection.BeginTransactionAsync(Ct);
+        var transaction = await connection.BeginTransactionAsync(Ct);
         await using (var role = new NpgsqlCommand($"SET LOCAL ROLE {AppRole}", connection, transaction))
         {
             await role.ExecuteNonQueryAsync(Ct);
@@ -308,10 +363,17 @@ public sealed class TenancyTests(PostgresFixture fixture) : IAsyncLifetime
             await setting.ExecuteNonQueryAsync(Ct);
         }
 
-        await using var session = await store.OpenSessionAsync(connection, transaction);
-        var result = await action(session);
-        await transaction.CommitAsync(Ct);
-        return result;
+        return new ApplicationTransaction(connection, transaction);
+    }
+
+    // What is left open goes with it: disposing of the transaction closes its connection, and what was not committed rolls back.
+    private sealed class ApplicationTransaction(NpgsqlConnection connection, NpgsqlTransaction transaction) : IAsyncDisposable
+    {
+        public NpgsqlConnection Connection { get; } = connection;
+
+        public NpgsqlTransaction Transaction { get; } = transaction;
+
+        public async ValueTask DisposeAsync() => await Connection.DisposeAsync();
     }
 
     private Task InTenantAsync(InfobaseStore store, Guid? tenant, Func<InfobaseSession, Task> action) =>

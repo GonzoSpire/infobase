@@ -34,8 +34,11 @@ public sealed class TenantStockMovement : AccumulationRecord
     public decimal Quantity { get; set; }
 }
 
-/// <summary>Goods in groups and elements with a code: the catalog of the tests of tenants.</summary>
-[Catalog("tenant_nomenclature", Hierarchy = CatalogHierarchy.GroupsAndElements, CodeLength = 11)]
+/// <summary>
+/// Goods in groups and elements with a code, numbered by the library: the catalog of the tests
+/// of tenants, where every tenant numbers its codes apart.
+/// </summary>
+[Catalog("tenant_nomenclature", Hierarchy = CatalogHierarchy.GroupsAndElements, CodeLength = 11, Autonumbering = true)]
 public sealed class TenantNomenclature : CatalogElement
 {
 }

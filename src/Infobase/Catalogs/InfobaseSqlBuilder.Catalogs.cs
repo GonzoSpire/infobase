@@ -1059,6 +1059,126 @@ public sealed partial class InfobaseSqlBuilder
         return sql.Build();
     }
 
+    /// <summary>
+    /// Locks the code series of the elements a write is to number until the end of the
+    /// transaction: the whole catalog, the owner, or the parent, where the root is one series.
+    /// The write reads the greatest code stored after the lock, so that two writes never take
+    /// one number. The scopes are locked in the order given: every session sorts them the same
+    /// way, so that two sets never wait for each other.
+    /// </summary>
+    /// <param name="catalog">The catalog with autonumbering whose code series are locked.</param>
+    /// <param name="scopes">
+    /// The owners, or the parents, of the elements to number, each once and in ascending order,
+    /// the root first. Nothing is read from it where the whole catalog is one series.
+    /// </param>
+    internal SqlStatement LockSeries(CatalogDefinition catalog, IReadOnlyList<Guid?> scopes)
+    {
+        var sql = new SqlText();
+
+        // The tenant is the setting of the transaction: the series of one tenant do not wait for those of another.
+        var tenant = _tenancy is null ? string.Empty : $"coalesce({_tenancy.Value}::text, '')";
+        if (catalog.CodeSeries == CodeSeries.WholeCatalog)
+        {
+            var whole = _tenancy is null ? $"'cat.{catalog.Name}'" : $"'cat.{catalog.Name}|' || {tenant}";
+            sql.Append($"SELECT pg_advisory_xact_lock(hashtextextended({whole}, 0))");
+            return sql.Build();
+        }
+
+        var byOwner = catalog.CodeSeries == CodeSeries.WithinOwner;
+        var key = byOwner ? "\"source\".\"owner\"::text" : "coalesce(\"source\".\"parent\"::text, '')";
+        var series = _tenancy is null ? string.Empty : $"{tenant} || '|' || ";
+        sql.Append($"SELECT pg_advisory_xact_lock(hashtextextended('cat.{catalog.Name}|' || {series}{key}, 0))\n")
+            .Append($"FROM unnest({sql.ParamArray(byOwner ? typeof(Guid) : typeof(Guid?), scopes.Select(scope => (object?)scope).ToArray())}) AS \"source\" (\"{(byOwner ? "owner" : "parent")}\")");
+        return sql.Build();
+    }
+
+    /// <summary>
+    /// The greatest code stored under each prefix in each code series of the elements a write is
+    /// to number: one row per series and prefix, with null when the series has no code in the
+    /// room the prefix leaves. The code is read backwards from the top of that room, by the
+    /// index of the code series. It can be of another form than the ones the library gives: the
+    /// write checks it, and asks <see cref="GreatestExactCodes"/> for the series where it is.
+    /// </summary>
+    internal SqlStatement GreatestCodes(CatalogDefinition catalog, IReadOnlyList<(Guid? Scope, string Prefix)> targets) =>
+        Greatest(catalog, targets, exact: false);
+
+    /// <summary>
+    /// The greatest code stored under each prefix in each code series among the codes of the
+    /// form the library gives: the prefix and a number in all the remaining digits. One row per
+    /// series and prefix, with null when there is none. The form is checked row by row, which
+    /// makes the planner expect few rows and read the whole series: <see cref="GreatestCodes"/>
+    /// answers first, and this one only for what it found of another form.
+    /// </summary>
+    internal SqlStatement GreatestExactCodes(CatalogDefinition catalog, IReadOnlyList<(Guid? Scope, string Prefix)> targets) =>
+        Greatest(catalog, targets, exact: true);
+
+    private SqlStatement Greatest(CatalogDefinition catalog, IReadOnlyList<(Guid? Scope, string Prefix)> targets, bool exact)
+    {
+        var sql = new SqlText();
+        var byOwner = catalog.CodeSeries == CodeSeries.WithinOwner;
+        var source = Naming.Quote("source");
+        var series = Naming.Quote("series");
+        var prefix = $"{series}.{Naming.Quote("prefix")}";
+        var length = catalog.CodeLength;
+        var form = new List<string>();
+        if (exact)
+        {
+            form.Add($"char_length(\"stored\".\"code\") = {length}");
+            form.Add($"left(\"stored\".\"code\", char_length({prefix})) = {prefix}");
+            form.Add($"substring(\"stored\".\"code\" from char_length({prefix}) + 1) ~ '^[0-9]+$'");
+        }
+
+        var scopes = catalog.CodeSeries == CodeSeries.WholeCatalog
+            ? null
+            : sql.ParamArray(byOwner ? typeof(Guid) : typeof(Guid?), targets.Select(target => (object?)target.Scope).ToArray());
+        var prefixes = sql.ParamArray(typeof(string), targets.Select(target => (object?)target.Prefix).ToArray());
+
+        // The room a prefix leaves runs from the prefix and zeroes to the prefix and nines: no code of any other form stands below its lower bound.
+        string Lookup(string? where, string order)
+        {
+            var conditions = new List<string>();
+            if (where is not null)
+            {
+                conditions.Add(where);
+            }
+
+            conditions.Add($"\"stored\".\"code\" >= {prefix} || repeat('0', {length} - char_length({prefix}))");
+            conditions.Add($"\"stored\".\"code\" <= {prefix} || repeat('9', {length} - char_length({prefix}))");
+            conditions.AddRange(form);
+            return "LEFT JOIN LATERAL (\n"
+                + $"    SELECT \"stored\".\"code\"\n    FROM {catalog.QuotedTableName} \"stored\"\n"
+                + $"    WHERE {string.Join("\n      AND ", conditions)}\n"
+                + $"    ORDER BY {order}\n    LIMIT 1\n) AS \"greatest\" ON true";
+        }
+
+        if (catalog.CodeSeries == CodeSeries.WholeCatalog)
+        {
+            sql.Append($"SELECT {prefix}, \"greatest\".\"code\"\n")
+                .Append($"FROM (SELECT DISTINCT \"prefix\" FROM unnest({prefixes}) AS {source} (\"prefix\")) AS {series}\n")
+                .Append(Lookup(null, "\"stored\".\"code\" DESC"));
+            return sql.Build();
+        }
+
+        var pairs = $"unnest({scopes}, {prefixes}) AS {source} (\"{(byOwner ? "owner" : "parent")}\", \"prefix\")";
+        if (byOwner)
+        {
+            sql.Append($"SELECT {series}.\"owner\", {prefix}, \"greatest\".\"code\"\n")
+                .Append($"FROM (SELECT DISTINCT \"owner\", \"prefix\" FROM {pairs}) AS {series}\n")
+                .Append(Lookup("\"stored\".\"owner\" = \"series\".\"owner\"", "\"stored\".\"code\" DESC"));
+            return sql.Build();
+        }
+
+        // The root has no parent to be equal to, and the planner orders by the code alone only under an equality: its rows are read by the whole key of the index, backwards, where they come first.
+        sql.Append($"SELECT {series}.\"parent\", {prefix}, \"greatest\".\"code\"\n")
+            .Append($"FROM (SELECT DISTINCT \"parent\", \"prefix\" FROM {pairs} WHERE \"parent\" IS NOT NULL) AS {series}\n")
+            .Append(Lookup("\"stored\".\"parent\" = \"series\".\"parent\"", "\"stored\".\"code\" DESC"))
+            .Append("\nUNION ALL\n")
+            .Append($"SELECT NULL, {prefix}, \"greatest\".\"code\"\n")
+            .Append($"FROM (SELECT DISTINCT \"prefix\" FROM {pairs} WHERE \"parent\" IS NULL) AS {series}\n")
+            .Append(Lookup("\"stored\".\"parent\" IS NULL", "\"stored\".\"parent\" DESC, \"stored\".\"code\" DESC"));
+        return sql.Build();
+    }
+
     // The rows of a set with "ok", whether every check of the row passes: the write of the set stands on all of them passing.
     private static string Checked(IEnumerable<string> columns, IEnumerable<string> checks)
     {

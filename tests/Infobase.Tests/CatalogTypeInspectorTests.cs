@@ -119,6 +119,22 @@ public sealed class CatalogTypeInspectorTests
         Assert.Contains("WithinParent and no hierarchy", Error(typeof(ParentSeriesWithoutHierarchy)));
 
     [Fact]
+    public void A_catalog_with_autonumbering_is_known_to_number_its_elements()
+    {
+        Assert.True(CatalogTypeInspector.Inspect(typeof(Warehouse)).HasAutonumbering);
+        Assert.True(CatalogTypeInspector.Inspect(typeof(Unit)).HasAutonumbering);
+        Assert.False(CatalogTypeInspector.Inspect(typeof(Partner)).HasAutonumbering);
+    }
+
+    [Fact]
+    public void Autonumbering_without_a_code_is_rejected() =>
+        Assert.Contains("has autonumbering and no code", Error(typeof(AutonumberingWithoutCode)));
+
+    [Fact]
+    public void Autonumbering_with_the_series_None_is_rejected() =>
+        Assert.Contains("has autonumbering and the code series None", Error(typeof(NumberingWithoutSeries)));
+
+    [Fact]
     public void A_negative_length_is_rejected() => Assert.Contains("has a negative length", Error(typeof(NegativeLength)));
 
     [Fact]
@@ -224,6 +240,16 @@ public sealed class CatalogTypeInspectorTests
 
     [Catalog("parent_series_without_hierarchy", CodeLength = 5, CodeSeries = CodeSeries.WithinParent)]
     private sealed class ParentSeriesWithoutHierarchy : CatalogElement
+    {
+    }
+
+    [Catalog("autonumbering_without_code", Autonumbering = true)]
+    private sealed class AutonumberingWithoutCode : CatalogElement
+    {
+    }
+
+    [Catalog("numbering_without_series", CodeLength = 5, CodeSeries = CodeSeries.None, Autonumbering = true)]
+    private sealed class NumberingWithoutSeries : CatalogElement
     {
     }
 

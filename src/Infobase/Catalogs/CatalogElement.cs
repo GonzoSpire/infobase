@@ -13,8 +13,20 @@ public abstract class CatalogElement
     /// </summary>
     public Guid Id { get; set; }
 
-    /// <summary>Code of the element. Only a catalog with a code stores it.</summary>
+    /// <summary>
+    /// Code of the element. Only a catalog with a code stores it. In a catalog with
+    /// autonumbering an element written without one gets the next of its code series, and the
+    /// code is set on the object.
+    /// </summary>
     public string? Code { get; set; }
+
+    /// <summary>
+    /// Prefix of the code the library gives an element of a catalog with autonumbering written
+    /// without a code: the number follows it in all the digits the code has left. Null by
+    /// default: the number fills the code. Only an insert into a catalog with autonumbering
+    /// reads it; a catalog without autonumbering stores no prefix, and it is left out there.
+    /// </summary>
+    public string? CodePrefix { get; set; }
 
     /// <summary>Description of the element. Only a catalog with a description stores it.</summary>
     public string? Description { get; set; }
