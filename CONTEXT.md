@@ -119,6 +119,13 @@ The `DeletionMark` of an element, set and cleared by `SetDeletionMarkAsync` for 
 **Version**:
 The `Version` of an element: what tells the element as it was read from the same element changed since. It is read with the element, set by an insert and an update, and required by an update: a write refuses an element whose stored row is of another version, as the optimistic lock of 1C:Enterprise does.
 
+**Set of elements**:
+The elements of one catalog written, updated or deleted in one call, `InsertManyAsync`, `UpdateManyAsync` or `DeleteManyAsync`: one statement, and written as a whole. One element refused refuses the set, and nothing is written. The elements of a set do not refer to one another: the parent of an element of a set is stored before the set is written.
+_Avoid_: Batch, bulk write
+
+**Refused element**:
+An element of a set that fails a check, with the reason: the sentence the write of that element alone would be refused with. The refused elements of a set are the `Refused` of the `CatalogWriteException` it throws.
+
 **Page**:
 A part of the rows a reader of a catalog answers, asked by an offset and a limit: the elements and groups from the `offset`-th on, at most `limit` of them, in the order of the catalog and after the condition. A page is a place in that order, not a set of elements: an element written before the place shifts the rows of the page read next. No reader counts the rows.
 

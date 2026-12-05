@@ -14,6 +14,19 @@ public sealed partial class InfobaseSqlBuilder
     private const string StoredVersion = "(\"stored\".\"xmin\"::text)::bigint";
     private const string RowVersion = "(\"xmin\"::text)::bigint";
 
+    // The cycle clause of the walk of a set: a row of the walk is told by the element of the set and by its ancestor,
+    // and PostgreSQL 18 compares the columns of the clause as one record.
+    private const string VisitedByElement = " CYCLE \"id\", \"ancestor\" SET \"visited\" TO true DEFAULT false USING \"trail\"\n";
+
+    // How the walk of a set reads the parent of an element: the one the set gives it, a null at the root included, else the stored one.
+    private const string ParentAsLeft = "CASE WHEN \"written\".\"id\" IS NULL THEN \"element\".\"parent\" ELSE \"written\".\"parent\" END";
+
+    // A set is written as a whole or not at all: every write of a set stands on this, so that no error of the database aborts the transaction of the caller.
+    private const string AllOrNothing = "(SELECT bool_and(\"ok\") FROM \"checked\")";
+
+    /// <summary>One column of the rows of a set: its name, the type of the elements of its array and the value of every row.</summary>
+    private sealed record SetColumn(string Name, Type ElementType, object?[] Values);
+
     /// <summary>The schema of the catalogs and the table and the indexes of every catalog.</summary>
     private string CatalogScript()
     {
@@ -491,7 +504,10 @@ public sealed partial class InfobaseSqlBuilder
         return sql.Build();
     }
 
-    /// <summary>The value a column of its table stores for an element.</summary>
+    /// <summary>
+    /// The value a column takes for an element: a column of its table, or the version the
+    /// element was read with, which the rows of an update carry.
+    /// </summary>
     private static object? Stored(CatalogDefinition catalog, CatalogElement element, string column) => column switch
     {
         "id" => element.Id,
@@ -501,6 +517,7 @@ public sealed partial class InfobaseSqlBuilder
         "is_group" => element.IsGroup,
         "owner" => element.Owner,
         "deletion_mark" => element.DeletionMark,
+        "version" => element.Version,
         _ => catalog.Requisites.First(field => field.ColumnName == column).Property.GetValue(element),
     };
 
@@ -544,7 +561,7 @@ public sealed partial class InfobaseSqlBuilder
     /// <summary>
     /// Deletes an element with nothing under it: in a hierarchy, an element with elements or
     /// groups under it answers no row, as in 1C:Enterprise. The elements of the catalogs it owns
-    /// go with an owner, by <see cref="DeleteOwned"/>. A version other than zero makes the
+    /// go with an owner, by <see cref="DeleteOwned(CatalogDefinition, Guid)"/>. A version other than zero makes the
     /// statement answer no row when the stored element is not of it.
     /// </summary>
     internal SqlStatement Delete(CatalogDefinition catalog, Guid id, long version = 0)
@@ -754,6 +771,399 @@ public sealed partial class InfobaseSqlBuilder
 
         sql.Append("SELECT ").Append(string.Join(", ", columns));
         return sql.Build();
+    }
+
+    /// <summary>
+    /// Inserts a set of elements in one statement, as a whole: nothing is written when one
+    /// element is refused, and no error of the database aborts the transaction. Every element
+    /// is checked as <see cref="Insert(CatalogDefinition, CatalogElement)"/> checks one, and its id and its code are free among
+    /// the stored rows: a violation of uniqueness would abort the transaction without naming
+    /// the element. The parent of an element of the set is stored before the set is written,
+    /// so there are no ancestors to walk. The statement answers the id and the version of
+    /// every new row.
+    /// </summary>
+    internal SqlStatement InsertMany<T>(CatalogDefinition catalog, IReadOnlyList<T> elements)
+        where T : CatalogElement
+    {
+        var sql = new SqlText();
+        var table = catalog.QuotedTableName;
+        var columns = catalog.Columns.Where(column => column != "deletion_mark").ToList();
+        var checks = new List<string> { $"NOT {IdTaken(catalog)}" };
+        if (CodeTaken(catalog, updating: false) is { } code)
+        {
+            checks.Add($"NOT {code}");
+        }
+
+        if (catalog.IsHierarchical)
+        {
+            checks.Add(ParentStands(catalog));
+        }
+
+        if (catalog.IsOwned)
+        {
+            checks.Add(OwnerExists(catalog));
+        }
+
+        // Every column of the table is written, the mark as false: an element is never inserted marked.
+        var values = catalog.Columns.Select(column => column == "deletion_mark" ? "false" : Naming.Quote(column));
+        sql.Append("WITH ").Append(SetCte(sql, ColumnsOf(catalog, elements, columns))).Append(",\n")
+            .Append(Checked(columns, checks)).Append('\n')
+            .Append($"INSERT INTO {table} ({QuoteColumns(WithTenant(catalog.Columns))})\nSELECT {TenantValue}{string.Join(", ", values)}\nFROM \"checked\"\nWHERE {AllOrNothing}\nRETURNING \"id\", {RowVersion}");
+        return sql.Build();
+    }
+
+    /// <summary>
+    /// Updates a set of stored elements in one statement, as a whole: nothing is written when
+    /// one element is refused, and no error of the database aborts the transaction. Every
+    /// element is checked as <see cref="Update(CatalogDefinition, CatalogElement)"/> checks one, with what a set alone needs: the
+    /// parent is looked for among the ancestors of the element in the tree as the set would
+    /// leave it, as two moves that pass alone can make a cycle together. A parent of the set
+    /// is stored before the set is written. The statement answers the id and the version of
+    /// every written row.
+    /// </summary>
+    /// <exception cref="NotSupportedException">The catalog stores nothing an update could change.</exception>
+    internal SqlStatement UpdateMany<T>(CatalogDefinition catalog, IReadOnlyList<T> elements)
+        where T : CatalogElement
+    {
+        var changed = catalog.Columns.Where(column => column != "id" && column != "is_group" && column != "deletion_mark").ToList();
+        if (changed.Count == 0)
+        {
+            throw new NotSupportedException(
+                $"The catalog '{catalog.Name}' stores no code, no description, no parent, no owner and no requisite: "
+                + "an element of it has nothing to update.");
+        }
+
+        var sql = new SqlText();
+        var table = catalog.QuotedTableName;
+        List<string> columns = ["id", .. changed];
+        if (catalog.HasGroups)
+        {
+            columns.Add("is_group");
+        }
+
+        columns.Add("version");
+        sql.Append("WITH ");
+        if (catalog.IsHierarchical)
+        {
+            sql.Append("RECURSIVE ");
+        }
+
+        sql.Append(SetCte(sql, ColumnsOf(catalog, elements, columns)));
+        if (catalog.IsHierarchical)
+        {
+            sql.Append(",\n").Append(AboveOfSet(catalog).TrimEnd());
+        }
+
+        var checks = new List<string>
+        {
+            $"EXISTS (SELECT 1 FROM {table} \"stored\" WHERE \"stored\".\"id\" = \"set\".\"id\" AND {StoredVersion} = \"set\".\"version\")",
+        };
+        if (catalog.HasGroups)
+        {
+            // The kind of a stored element cannot change: a group stays a group, an element an element.
+            checks.Add($"EXISTS (SELECT 1 FROM {table} \"stored\" WHERE \"stored\".\"id\" = \"set\".\"id\" AND \"stored\".\"is_group\" = \"set\".\"is_group\")");
+        }
+
+        if (catalog.IsHierarchical)
+        {
+            checks.Add(ParentStands(catalog));
+            checks.Add($"NOT {CycleInSet}");
+        }
+
+        if (catalog.IsOwned)
+        {
+            checks.Add(OwnerExists(catalog));
+            if (catalog.IsHierarchical)
+            {
+                // What is under the element keeps its owner: under a parent of another owner it could not be written.
+                checks.Add($"NOT {ChildrenOfAnotherOwner(catalog)}");
+            }
+        }
+
+        if (CodeTaken(catalog, updating: true) is { } code)
+        {
+            checks.Add($"NOT {code}");
+        }
+
+        sql.Append(",\n").Append(Checked(columns, checks)).Append('\n')
+            .Append($"UPDATE {table} AS \"stored\"\nSET {string.Join(", ", changed.Select(column => $"{Naming.Quote(column)} = \"checked\".{Naming.Quote(column)}"))}\n")
+            .Append($"FROM \"checked\"\nWHERE \"stored\".\"id\" = \"checked\".\"id\"\n  AND {AllOrNothing}\nRETURNING \"stored\".\"id\", (\"stored\".\"xmin\"::text)::bigint");
+        return sql.Build();
+    }
+
+    /// <summary>
+    /// Deletes a set of elements with nothing under them in one statement, as a whole: nothing
+    /// is deleted when one is refused, and no error of the database aborts the transaction.
+    /// Every element is checked as <see cref="Delete(CatalogDefinition, Guid, long)"/> checks one. The statement answers the
+    /// id of every deleted row.
+    /// </summary>
+    internal SqlStatement DeleteMany(CatalogDefinition catalog, IReadOnlyList<(Guid Id, long Version)> rows)
+    {
+        var sql = new SqlText();
+        var table = catalog.QuotedTableName;
+        var checks = new List<string>
+        {
+            $"EXISTS (SELECT 1 FROM {table} WHERE \"id\" = \"set\".\"id\")",
+            $"(\"set\".\"version\" = 0 OR EXISTS (SELECT 1 FROM {table} WHERE \"id\" = \"set\".\"id\" AND {RowVersion} = \"set\".\"version\"))",
+        };
+        if (catalog.IsHierarchical)
+        {
+            checks.Add($"NOT EXISTS (SELECT 1 FROM {table} \"child\" WHERE \"child\".\"parent\" = \"set\".\"id\")");
+        }
+
+        sql.Append("WITH ").Append(SetCte(sql, ColumnsOf(rows))).Append(",\n")
+            .Append(Checked(["id", "version"], checks)).Append(",\n")
+            .Append($"\"deleted\" AS (\n    DELETE FROM {table}\n    WHERE \"id\" IN (SELECT \"id\" FROM \"checked\")\n      AND {AllOrNothing}\n    RETURNING \"id\"\n)\n")
+            .Append("SELECT \"id\" FROM \"deleted\"");
+        return sql.Build();
+    }
+
+    /// <summary>
+    /// Deletes the elements of every catalog the catalog owns, of those they own, and so on,
+    /// for every element of a set: an owner takes them with it. One statement per catalog. The
+    /// elements have nothing under them when these run, as the delete answered every row, so
+    /// their ids alone are the source.
+    /// </summary>
+    internal IReadOnlyList<SqlStatement> DeleteOwned(CatalogDefinition catalog, IReadOnlyList<Guid> ids) =>
+        OwnedUnder(catalog).Select(owned =>
+        {
+            var sql = new SqlText();
+            var source = (Sql: $"SELECT \"id\" FROM unnest({sql.ParamArray(typeof(Guid), ids.Select(id => (object?)id).ToArray())}) AS \"source\" (\"id\")", One: false);
+            sql.Append($"DELETE FROM {owned.QuotedTableName} WHERE {OwnedBy(owned, catalog, source)}");
+            return sql.Build();
+        }).ToList();
+
+    /// <summary>
+    /// What made a write of a set answer fewer rows than the set has: one row per element,
+    /// with the flags of the checks of its write, by name. On an insert "id_taken",
+    /// "code_taken" and the flags of the parent and of the owner; on an update what
+    /// <see cref="Refusals(CatalogDefinition, CatalogElement)"/> answers for one element, with
+    /// "code_taken", and "cycle" looked for in the tree as the set would leave it.
+    /// </summary>
+    internal SqlStatement Refusals<T>(CatalogDefinition catalog, IReadOnlyList<T> elements, bool inserting)
+        where T : CatalogElement
+    {
+        var sql = new SqlText();
+        var table = catalog.QuotedTableName;
+        var columns = new List<string> { "id" };
+        if (!inserting)
+        {
+            columns.Add("version");
+        }
+
+        if (catalog.IsHierarchical)
+        {
+            columns.Add("parent");
+        }
+
+        if (catalog.IsOwned)
+        {
+            columns.Add("owner");
+        }
+
+        if (CodeTaken(catalog, updating: !inserting) is not null)
+        {
+            columns.Add("code");
+        }
+
+        sql.Append("WITH ");
+        if (!inserting && catalog.IsHierarchical)
+        {
+            sql.Append("RECURSIVE ");
+        }
+
+        sql.Append(SetCte(sql, ColumnsOf(catalog, elements, columns)));
+        if (!inserting && catalog.IsHierarchical)
+        {
+            sql.Append(",\n").Append(AboveOfSet(catalog));
+        }
+        else
+        {
+            sql.Append('\n');
+        }
+
+        var flags = new List<string>();
+        if (!inserting)
+        {
+            flags.Add($"EXISTS (SELECT 1 FROM {table} WHERE \"id\" = \"set\".\"id\") AS \"stored\"");
+            flags.Add($"EXISTS (SELECT 1 FROM {table} WHERE \"id\" = \"set\".\"id\" AND {RowVersion} = \"set\".\"version\") AS \"unchanged\"");
+            if (catalog.HasGroups)
+            {
+                flags.Add($"COALESCE((SELECT \"is_group\" FROM {table} WHERE \"id\" = \"set\".\"id\"), false) AS \"stored_is_group\"");
+            }
+        }
+
+        if (catalog.IsHierarchical)
+        {
+            // A row at the root has no parent to check: the flag is true for it.
+            flags.Add($"(\"set\".\"parent\" IS NULL OR EXISTS (SELECT 1 FROM {table} WHERE \"id\" = \"set\".\"parent\")) AS \"parent_exists\"");
+            if (catalog.HasGroups)
+            {
+                flags.Add($"(\"set\".\"parent\" IS NULL OR COALESCE((SELECT \"is_group\" FROM {table} WHERE \"id\" = \"set\".\"parent\"), false)) AS \"parent_is_group\"");
+            }
+
+            if (catalog.IsOwned)
+            {
+                flags.Add($"(\"set\".\"parent\" IS NULL OR EXISTS (SELECT 1 FROM {table} WHERE \"id\" = \"set\".\"parent\" AND \"owner\" = \"set\".\"owner\")) AS \"parent_owner\"");
+            }
+        }
+
+        if (catalog.IsOwned)
+        {
+            flags.Add($"{OwnerExists(catalog)} AS \"owner_exists\"");
+            if (catalog.IsHierarchical)
+            {
+                flags.Add($"{ChildrenOfAnotherOwner(catalog)} AS \"children_of_another_owner\"");
+            }
+        }
+
+        if (!inserting && catalog.IsHierarchical)
+        {
+            flags.Add($"{CycleInSet} AS \"cycle\"");
+        }
+
+        if (inserting)
+        {
+            flags.Add($"{IdTaken(catalog)} AS \"id_taken\"");
+        }
+
+        if (CodeTaken(catalog, updating: !inserting) is { } code)
+        {
+            flags.Add($"{code} AS \"code_taken\"");
+        }
+
+        sql.Append("SELECT \"id\",\n    ").Append(string.Join(",\n    ", flags)).Append("\nFROM \"set\"");
+        return sql.Build();
+    }
+
+    /// <summary>
+    /// What made a delete of a set answer fewer rows than the set has: one row per element,
+    /// with "stored", "unchanged" and "has_children".
+    /// </summary>
+    internal SqlStatement RowRefusals(CatalogDefinition catalog, IReadOnlyList<(Guid Id, long Version)> rows)
+    {
+        var sql = new SqlText();
+        var table = catalog.QuotedTableName;
+        var flags = new List<string>
+        {
+            $"EXISTS (SELECT 1 FROM {table} WHERE \"id\" = \"set\".\"id\") AS \"stored\"",
+            $"(\"set\".\"version\" = 0 OR EXISTS (SELECT 1 FROM {table} WHERE \"id\" = \"set\".\"id\" AND {RowVersion} = \"set\".\"version\")) AS \"unchanged\"",
+        };
+        if (catalog.IsHierarchical)
+        {
+            flags.Add($"EXISTS (SELECT 1 FROM {table} \"child\" WHERE \"child\".\"parent\" = \"set\".\"id\") AS \"has_children\"");
+        }
+
+        sql.Append("WITH ").Append(SetCte(sql, ColumnsOf(rows))).Append('\n')
+            .Append("SELECT \"id\",\n    ").Append(string.Join(",\n    ", flags)).Append("\nFROM \"set\"");
+        return sql.Build();
+    }
+
+    // The rows of a set with "ok", whether every check of the row passes: the write of the set stands on all of them passing.
+    private static string Checked(IEnumerable<string> columns, IEnumerable<string> checks)
+    {
+        var list = checks.ToList();
+        return $"\"checked\" AS (\n    SELECT {QuoteColumns(columns)}, "
+            + (list.Count == 1
+                ? $"({list[0]}) AS \"ok\"\n"
+                : $"(\n        {string.Join("\n        AND ", list)}\n    ) AS \"ok\"\n")
+            + "    FROM \"set\"\n)";
+    }
+
+    /// <summary>The CTE "set" of a statement over a set: the rows as <see cref="SetSource"/> gives them.</summary>
+    private static string SetCte(SqlText sql, IReadOnlyList<SetColumn> columns) =>
+        $"\"set\" AS (\n    {SetSource(sql, columns)}\n)";
+
+    // The rows of a set from one array parameter per column, in the order of the set.
+    private static string SetSource(SqlText sql, IReadOnlyList<SetColumn> columns) =>
+        $"SELECT * FROM unnest({string.Join(", ", columns.Select(column => sql.ParamArray(column.ElementType, column.Values)))}) AS \"source\" ({QuoteColumns(columns.Select(column => column.Name))})";
+
+    private static List<SetColumn> ColumnsOf<T>(CatalogDefinition catalog, IReadOnlyList<T> elements, IEnumerable<string> columns)
+        where T : CatalogElement =>
+        columns.Select(column => new SetColumn(column, ArrayType(catalog, column), elements.Select(element => Stored(catalog, element, column)).ToArray())).ToList();
+
+    private static List<SetColumn> ColumnsOf(IReadOnlyList<(Guid Id, long Version)> rows) =>
+    [
+        new("id", typeof(Guid), rows.Select(row => (object?)row.Id).ToArray()),
+        new("version", typeof(long), rows.Select(row => (object?)row.Version).ToArray()),
+    ];
+
+    // The type of the elements of the array of a column: what the property declares, an enumeration as its underlying integer.
+    private static Type ArrayType(CatalogDefinition catalog, string column) => column switch
+    {
+        "id" => typeof(Guid),
+        "code" or "description" => typeof(string),
+        "parent" or "owner" => typeof(Guid?),
+        "is_group" => typeof(bool),
+        "version" => typeof(long),
+        _ => StoredType(catalog.Requisites.First(field => field.ColumnName == column).ClrType),
+    };
+
+    private static Type StoredType(Type clrType)
+    {
+        var declared = Nullable.GetUnderlyingType(clrType) ?? clrType;
+        var stored = declared.IsEnum ? Enum.GetUnderlyingType(declared) : declared;
+        return clrType != declared && stored.IsValueType ? typeof(Nullable<>).MakeGenericType(stored) : stored;
+    }
+
+    // Whether an element of a set has the id of a stored row: the primary key would refuse it.
+    private static string IdTaken(CatalogDefinition catalog) =>
+        $"EXISTS (SELECT 1 FROM {catalog.QuotedTableName} \"stored\" WHERE \"stored\".\"id\" = \"set\".\"id\")";
+
+    /// <summary>
+    /// Whether an element of a set has the code of a stored row, as the index of the code
+    /// series would refuse it: a NULL is no value to tell rows apart, and a group may have no
+    /// code. Null when the catalog checks no codes.
+    /// </summary>
+    private string? CodeTaken(CatalogDefinition catalog, bool updating)
+    {
+        if (!catalog.HasCode || catalog.CodeSeries == CodeSeries.None)
+        {
+            return null;
+        }
+
+        var equal = string.Join(" AND ", CodeKey(catalog).Select(column => $"\"stored\".{Naming.Quote(column)} IS NOT DISTINCT FROM \"set\".{Naming.Quote(column)}"));
+        var another = updating ? " AND \"stored\".\"id\" <> \"set\".\"id\"" : string.Empty;
+        var coded = catalog.HasGroups ? " AND \"set\".\"code\" IS NOT NULL" : string.Empty;
+        return $"EXISTS (SELECT 1 FROM {catalog.QuotedTableName} \"stored\" WHERE {equal}{another}{coded})";
+    }
+
+    // The parent of an element of a set is a stored row, as a set refers to nothing of its own: it exists, and is a group where only a group can stand above.
+    private static string ParentStands(CatalogDefinition catalog)
+    {
+        var table = catalog.QuotedTableName;
+        var owner = catalog.IsOwned ? " AND \"owner\" = \"set\".\"owner\"" : string.Empty;
+        return catalog.HasGroups
+            ? $"(\"set\".\"parent\" IS NULL OR EXISTS (SELECT 1 FROM {table} WHERE \"id\" = \"set\".\"parent\" AND \"is_group\"{owner}))"
+            : $"(\"set\".\"parent\" IS NULL OR EXISTS (SELECT 1 FROM {table} WHERE \"id\" = \"set\".\"parent\"{owner}))";
+    }
+
+    private static string OwnerExists(CatalogDefinition catalog) =>
+        $"EXISTS (SELECT 1 FROM {catalog.Owner!.QuotedTableName} WHERE \"id\" = \"set\".\"owner\")";
+
+    private static string ChildrenOfAnotherOwner(CatalogDefinition catalog) =>
+        $"EXISTS (SELECT 1 FROM {catalog.QuotedTableName} WHERE \"parent\" = \"set\".\"id\" AND \"owner\" IS DISTINCT FROM \"set\".\"owner\")";
+
+    // Whether the element of the set is among the ancestors of its new parent, in the rows of "above".
+    private const string CycleInSet = "EXISTS (SELECT 1 FROM \"above\" WHERE \"id\" = \"set\".\"id\" AND \"ancestor\" = \"set\".\"id\")";
+
+    /// <summary>
+    /// The ancestors of the new parent of every element of a set, in the tree as the set would
+    /// leave it: an element the set writes stands under the parent the set gives it, a null at
+    /// the root included, and every other under the parent it is stored with. A row of the walk
+    /// is told by "id", the element of the set, and by "ancestor".
+    /// </summary>
+    private static string AboveOfSet(CatalogDefinition catalog)
+    {
+        var table = catalog.QuotedTableName;
+        return "\"above\" AS (\n"
+            + $"    SELECT \"set\".\"id\", \"element\".\"id\" AS \"ancestor\", {ParentAsLeft} AS \"parent\"\n"
+            + $"    FROM \"set\"\n        JOIN {table} \"element\" ON \"element\".\"id\" = \"set\".\"parent\"\n"
+            + "        LEFT JOIN \"set\" \"written\" ON \"written\".\"id\" = \"element\".\"id\"\n"
+            + $"    UNION ALL\n    SELECT \"above\".\"id\", \"element\".\"id\", {ParentAsLeft}\n"
+            + $"    FROM \"above\"\n        JOIN {table} \"element\" ON \"element\".\"id\" = \"above\".\"parent\"\n"
+            + "        LEFT JOIN \"set\" \"written\" ON \"written\".\"id\" = \"element\".\"id\"\n"
+            + $"){VisitedByElement}";
     }
 
     /// <summary>

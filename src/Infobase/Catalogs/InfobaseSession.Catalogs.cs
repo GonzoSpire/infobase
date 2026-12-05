@@ -54,6 +54,74 @@ public sealed partial class InfobaseSession
     }
 
     /// <summary>
+    /// Inserts a set of elements in one statement, as a whole: when one element is refused,
+    /// nothing is written, and the transaction of the caller stays usable. Every element
+    /// without an id gets one before the statement, and the version of its row is set on the
+    /// object after it. The statement checks the parent and the owner of every element, as an
+    /// insert of one element does, and that no id and no code of the set is stored already.
+    /// The elements of a set do not refer to one another: the parent of an element of the set
+    /// is stored before the set is written.
+    /// </summary>
+    /// <typeparam name="T">Element class of the catalog.</typeparam>
+    /// <param name="elements">
+    /// The elements to insert, with the standard attributes the catalog does not store left
+    /// out. An empty set writes nothing and does not touch the database.
+    /// </param>
+    /// <param name="cancellationToken">Cancels the insert.</param>
+    /// <exception cref="CatalogWriteException">
+    /// Nothing is written: an element cannot be written, as <see cref="InsertAsync{T}"/> refuses
+    /// one; two elements of the set share an id or a code; the parent of an element is in the
+    /// set; or the statement refused an element, by a check of the parent or of the owner or by
+    /// an id or a code that is stored already. The exception names every element refused with
+    /// its reason.
+    /// </exception>
+    /// <exception cref="InvalidOperationException">
+    /// Another session stored the id or the code of an element of the set while the set was
+    /// being written. Inside a transaction the sentence says that the transaction is aborted.
+    /// </exception>
+    public async Task InsertManyAsync<T>(IEnumerable<T> elements, CancellationToken cancellationToken = default)
+        where T : CatalogElement
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        ArgumentNullException.ThrowIfNull(elements);
+        var catalog = _store.Model.GetCatalog(typeof(T));
+        var set = elements.ToList();
+        if (set.Count == 0)
+        {
+            return;
+        }
+
+        Prepare(catalog, set, inserting: true);
+
+        // The transaction is the session's or the caller's: an error of the database aborts it.
+        var inTransaction = Transaction is not null;
+        await RunInTransactionAsync(async token =>
+        {
+            Dictionary<Guid, long> written;
+            try
+            {
+                written = await ReadVersionsAsync(_store.Sql.InsertMany(catalog, set), token);
+            }
+            catch (PostgresException exception) when (exception.SqlState == UniqueViolation)
+            {
+                // The statement found no stored id or code of the set: another session stored one while the set was being written.
+                throw NotUniqueOfSet(catalog, exception, inTransaction);
+            }
+
+            if (written.Count != set.Count)
+            {
+                // The statement writes a set as a whole or not at all: nothing is written, and the database is asked which elements are refused.
+                throw await RefusedSetAsync(catalog, set, inserting: true, token);
+            }
+
+            foreach (var element in set)
+            {
+                element.Version = written[element.Id];
+            }
+        }, cancellationToken);
+    }
+
+    /// <summary>
     /// Updates a stored element of a catalog: its code, its description, its parent, its owner
     /// and its requisites. Its kind and its deletion mark stay. The element carries the version it
     /// was read with, and nothing is written when the stored element is of another version: it was
@@ -100,6 +168,72 @@ public sealed partial class InfobaseSession
     }
 
     /// <summary>
+    /// Updates a set of stored elements in one statement, as a whole: when one element is
+    /// refused, nothing is written, and the transaction of the caller stays usable. Every
+    /// element is written as <see cref="UpdateAsync{T}"/> writes one, and the version of its
+    /// written row is set on the object after it. The statement checks every element as an
+    /// update of one element does, and the parent of each against the tree as the set would
+    /// leave it: two moves that pass alone can make a cycle together. The elements of a set do
+    /// not refer to one another: the parent of an element of the set is stored before the set
+    /// is written.
+    /// </summary>
+    /// <typeparam name="T">Element class of the catalog.</typeparam>
+    /// <param name="elements">The elements as they are to be stored, as they were read. An empty set writes nothing and does not touch the database.</param>
+    /// <param name="cancellationToken">Cancels the update.</param>
+    /// <exception cref="CatalogWriteException">
+    /// Nothing is written: an element has no id or no version, as it was not read; two elements
+    /// of the set share an id or a code; the parent of an element is in the set; or the
+    /// statement refused an element, as <see cref="UpdateAsync{T}"/> refuses one. The exception
+    /// names every element refused with its reason.
+    /// </exception>
+    /// <exception cref="NotSupportedException">The catalog stores nothing an update could change.</exception>
+    /// <exception cref="InvalidOperationException">
+    /// Another session stored the code of an element of the set while the set was being
+    /// written. Inside a transaction the sentence says that the transaction is aborted.
+    /// </exception>
+    public async Task UpdateManyAsync<T>(IEnumerable<T> elements, CancellationToken cancellationToken = default)
+        where T : CatalogElement
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        ArgumentNullException.ThrowIfNull(elements);
+        var catalog = _store.Model.GetCatalog(typeof(T));
+        var set = elements.ToList();
+        if (set.Count == 0)
+        {
+            return;
+        }
+
+        Prepare(catalog, set, inserting: false);
+
+        // The transaction is the session's or the caller's: an error of the database aborts it.
+        var inTransaction = Transaction is not null;
+        await RunInTransactionAsync(async token =>
+        {
+            Dictionary<Guid, long> written;
+            try
+            {
+                written = await ReadVersionsAsync(_store.Sql.UpdateMany(catalog, set), token);
+            }
+            catch (PostgresException exception) when (exception.SqlState == UniqueViolation)
+            {
+                // The statement found no stored code of the set: another session stored one while the set was being written.
+                throw NotUniqueOfSet(catalog, exception, inTransaction);
+            }
+
+            if (written.Count != set.Count)
+            {
+                // The statement writes a set as a whole or not at all: nothing is written, and the database is asked which elements are refused.
+                throw await RefusedSetAsync(catalog, set, inserting: false, token);
+            }
+
+            foreach (var element in set)
+            {
+                element.Version = written[element.Id];
+            }
+        }, cancellationToken);
+    }
+
+    /// <summary>
     /// Deletes an element with nothing under it: in a hierarchy, an element with elements or
     /// groups under it is not deleted, as in 1C:Enterprise. The elements of the catalogs the
     /// catalog owns go with it, and of those they own. What refers to the element elsewhere, a
@@ -133,6 +267,55 @@ public sealed partial class InfobaseSession
             }
 
             foreach (var statement in _store.Sql.DeleteOwned(catalog, id))
+            {
+                await ExecuteAsync(statement, token);
+            }
+        }, cancellationToken);
+    }
+
+    /// <summary>
+    /// Deletes a set of elements with nothing under them in one statement, as a whole: when
+    /// one element is refused, nothing is deleted, and the transaction of the caller stays
+    /// usable. In a hierarchy, an element with elements or groups under it refuses the set, as
+    /// in 1C:Enterprise. The elements of the catalogs the catalog owns go with every deleted
+    /// element, and of those they own. A version other than zero makes the delete refuse the
+    /// element when the stored one is of another version, as an update does.
+    /// </summary>
+    /// <typeparam name="T">Element class of the catalog.</typeparam>
+    /// <param name="rows">
+    /// The elements to delete, each by its id and by the version it was read with, or by zero
+    /// not to check it. An empty set deletes nothing and does not touch the database.
+    /// </param>
+    /// <param name="cancellationToken">Cancels the delete.</param>
+    /// <exception cref="CatalogWriteException">
+    /// Nothing is deleted: two rows of the set share an id, or an element is not stored, is of
+    /// another version than the one given, or has elements or groups under it. The exception
+    /// names every element refused with its reason.
+    /// </exception>
+    public async Task DeleteManyAsync<T>(IEnumerable<(Guid Id, long Version)> rows, CancellationToken cancellationToken = default)
+        where T : CatalogElement
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        ArgumentNullException.ThrowIfNull(rows);
+        var catalog = _store.Model.GetCatalog(typeof(T));
+        var set = rows.ToList();
+        if (set.Count == 0)
+        {
+            return;
+        }
+
+        Prepare(catalog, set);
+
+        await RunInTransactionAsync(async token =>
+        {
+            if ((await ReadIdsAsync(_store.Sql.DeleteMany(catalog, set), token)).Count != set.Count)
+            {
+                // The statement deletes a set as a whole or not at all: nothing is deleted, and the database is asked which elements are refused.
+                throw await RowsRefusedAsync(catalog, set, token);
+            }
+
+            // Every element went, so the chain of the owned catalogs stands on the ids of the set.
+            foreach (var statement in _store.Sql.DeleteOwned(catalog, set.Select(row => row.Id).ToArray()))
             {
                 await ExecuteAsync(statement, token);
             }
@@ -389,6 +572,108 @@ public sealed partial class InfobaseSession
     }
 
     /// <summary>
+    /// Checks that a set of elements can be written, before the database is touched: every
+    /// element as <see cref="Prepare{T}(CatalogDefinition, T, bool)"/> checks one, with the
+    /// refusals collected rather than the first one thrown; then the set as a whole, whose
+    /// elements have distinct ids and distinct codes in the code series, and none of which is
+    /// the parent of another.
+    /// </summary>
+    /// <exception cref="CatalogWriteException">The set cannot be written. Nothing reaches the database.</exception>
+    internal static void Prepare<T>(CatalogDefinition catalog, IReadOnlyList<T> elements, bool inserting)
+        where T : CatalogElement
+    {
+        // The refusals by the place of the element in the set: an element that fails more than one check is named once for each.
+        var refused = new List<RefusedElement>?[elements.Count];
+        var prepared = new List<(int Position, T Element)>();
+        for (var index = 0; index < elements.Count; index++)
+        {
+            var element = elements[index] ?? throw new InvalidOperationException($"The set has a null element at position {index + 1}.");
+            try
+            {
+                Prepare(catalog, element, inserting);
+                prepared.Add((index, element));
+            }
+            catch (InvalidOperationException error)
+            {
+                Refuse(index, error.Message, element);
+            }
+        }
+
+        // One id, one element: the statement tells the rows of a set apart by the id.
+        foreach (var group in prepared.GroupBy(entry => entry.Element.Id).Where(group => group.Count() > 1))
+        {
+            foreach (var (position, element) in group)
+            {
+                Refuse(position, SameId(catalog, element.Id), element);
+            }
+        }
+
+        if (catalog.HasCode && catalog.CodeSeries != CodeSeries.None)
+        {
+            // The codes are unique as the index of the series makes them: by its key, and a group without a code is no key.
+            var coded = prepared.Where(entry => entry.Element.Code is not null);
+            foreach (var group in coded.GroupBy(entry => CodeKey(catalog, entry.Element)).Where(group => group.Count() > 1))
+            {
+                foreach (var (position, element) in group)
+                {
+                    Refuse(position, SameCode(catalog, element), element);
+                }
+            }
+        }
+
+        if (catalog.IsHierarchical)
+        {
+            // A set refers to nothing of its own: the parent of an element of it is stored before the set is written.
+            var ids = prepared.Select(entry => entry.Element.Id).ToHashSet();
+            foreach (var (position, element) in prepared.Where(entry => entry.Element.Parent is { } parent && ids.Contains(parent)))
+            {
+                Refuse(position, ParentInSet(catalog, element), element);
+            }
+        }
+
+        var reasons = refused.OfType<List<RefusedElement>>().SelectMany(entry => entry).ToList();
+        if (reasons.Count > 0)
+        {
+            throw new CatalogWriteException(catalog.Name, elements.Count, reasons);
+        }
+
+        void Refuse(int position, string reason, T element) => (refused[position] ??= []).Add(new RefusedElement(element.Id, reason, element));
+    }
+
+    /// <summary>Checks that a set of rows can be deleted, before the database is touched: one id, one row.</summary>
+    /// <exception cref="CatalogWriteException">Two rows of the set share an id. Nothing reaches the database.</exception>
+    internal static void Prepare(CatalogDefinition catalog, IReadOnlyList<(Guid Id, long Version)> rows)
+    {
+        var counts = rows.GroupBy(row => row.Id).ToDictionary(group => group.Key, group => group.Count());
+        var refused = rows
+            .Where(row => counts[row.Id] > 1)
+            .Select(row => new RefusedElement(row.Id, SameId(catalog, row.Id), null))
+            .ToList();
+        if (refused.Count > 0)
+        {
+            throw new CatalogWriteException(catalog.Name, rows.Count, refused);
+        }
+    }
+
+    private static string SameId(CatalogDefinition catalog, Guid id) =>
+        $"The set has more than one element with the id '{id}' in the catalog '{catalog.Name}': one id, one element.";
+
+    private static string SameCode(CatalogDefinition catalog, CatalogElement element) =>
+        $"The set has more than one element with the code '{element.Code}' {Scope(catalog, element)}: one code, one element.";
+
+    private static string ParentInSet(CatalogDefinition catalog, CatalogElement element) =>
+        $"The parent '{element.Parent}' of the element '{element.Id}' is written in the same set: "
+        + "write it first, then what goes under it.";
+
+    // The key a code is unique by, as the index of the code series is built: the code, and what the series puts in front of it.
+    private static string CodeKey(CatalogDefinition catalog, CatalogElement element) => catalog.CodeSeries switch
+    {
+        CodeSeries.WithinOwner => $"{element.Owner}\u001f{element.Code}",
+        CodeSeries.WithinParent => $"{element.Parent}\u001f{element.Code}",
+        _ => element.Code!,
+    };
+
+    /// <summary>
     /// The failure that made an insert or an update answer no row. The statement carries its
     /// checks and tells nothing more, so the database is asked which one failed.
     /// </summary>
@@ -399,6 +684,17 @@ public sealed partial class InfobaseSession
         CancellationToken cancellationToken)
     {
         var flags = await ReadFlagsAsync(_store.Sql.Refusals(catalog, element), cancellationToken);
+        // The statement answered no row, and when every check passes now it was refused for what the database no longer shows.
+        return new InvalidOperationException(Refusal(catalog, element, inserting, flags) ?? NotWritten(catalog, element.Id));
+    }
+
+    /// <summary>
+    /// The first check an element fails, as the sentence that names it; null when every check
+    /// passes. The flags are those of <c>Sql.Refusals</c>, for one element or for one row of a
+    /// set, whose statement also tells whether the id and the code are stored already.
+    /// </summary>
+    private static string? Refusal(CatalogDefinition catalog, CatalogElement element, bool inserting, Dictionary<string, object> flags)
+    {
         var stored = Flag(flags, "stored");
         if (!inserting && !stored)
         {
@@ -412,66 +708,130 @@ public sealed partial class InfobaseSession
 
         if (stored && Flag(flags, "stored_is_group") != element.IsGroup)
         {
-            return new InvalidOperationException(
-                $"The element '{element.Id}' is stored as {(element.IsGroup ? "an element" : "a group")} of the catalog '{catalog.Name}' "
-                + $"and cannot become {(element.IsGroup ? "a group" : "an element")}: the kind of a stored element cannot change.");
+            return $"The element '{element.Id}' is stored as {(element.IsGroup ? "an element" : "a group")} of the catalog '{catalog.Name}' "
+                + $"and cannot become {(element.IsGroup ? "a group" : "an element")}: the kind of a stored element cannot change.";
         }
 
         if (flags.ContainsKey("parent_exists") && !Flag(flags, "parent_exists"))
         {
-            return new InvalidOperationException(
-                $"The parent '{element.Parent}' of the element '{element.Id}' is not an element of the catalog '{catalog.Name}'.");
+            return $"The parent '{element.Parent}' of the element '{element.Id}' is not an element of the catalog '{catalog.Name}'.";
         }
 
         if (flags.ContainsKey("parent_is_group") && !Flag(flags, "parent_is_group"))
         {
-            return new InvalidOperationException(
-                $"The parent '{element.Parent}' of the element '{element.Id}' is not a group of the catalog '{catalog.Name}': "
-                + "only a group can be a parent there.");
+            return $"The parent '{element.Parent}' of the element '{element.Id}' is not a group of the catalog '{catalog.Name}': "
+                + "only a group can be a parent there.";
         }
 
         if (Flag(flags, "cycle"))
         {
-            return new InvalidOperationException(
-                $"The parent '{element.Parent}' of the element '{element.Id}' is the element itself or below it in the catalog "
-                + $"'{catalog.Name}': an element cannot be its own ancestor.");
+            return $"The parent '{element.Parent}' of the element '{element.Id}' is the element itself or below it in the catalog "
+                + $"'{catalog.Name}': an element cannot be its own ancestor.";
         }
 
         if (flags.ContainsKey("owner_exists") && !Flag(flags, "owner_exists"))
         {
-            return new InvalidOperationException(
-                $"The owner '{element.Owner}' of the element '{element.Id}' is not an element of the catalog '{catalog.Owner!.Name}'.");
+            return $"The owner '{element.Owner}' of the element '{element.Id}' is not an element of the catalog '{catalog.Owner!.Name}'.";
         }
 
         if (flags.ContainsKey("parent_owner") && !Flag(flags, "parent_owner"))
         {
-            return new InvalidOperationException(
-                $"The parent '{element.Parent}' of the element '{element.Id}' has another owner in the catalog '{catalog.Name}': "
-                + "an element and its parent have one owner.");
+            return $"The parent '{element.Parent}' of the element '{element.Id}' has another owner in the catalog '{catalog.Name}': "
+                + "an element and its parent have one owner.";
         }
 
         if (Flag(flags, "children_of_another_owner"))
         {
-            return new InvalidOperationException(
-                $"The owner of the element '{element.Id}' of the catalog '{catalog.Name}' cannot change: elements or groups under it "
-                + "have another owner. Move what is under it out of it first.");
+            return $"The owner of the element '{element.Id}' of the catalog '{catalog.Name}' cannot change: elements or groups under it "
+                + "have another owner. Move what is under it out of it first.";
         }
 
-        return new InvalidOperationException($"The element '{element.Id}' was not written to the catalog '{catalog.Name}'.");
+        // Only the statement of a set looks for these: one element alone reaches the primary key and the index of the code series.
+        if (Flag(flags, "id_taken"))
+        {
+            return $"The element '{element.Id}' is already stored in the catalog '{catalog.Name}': insert a new element, or update the stored one.";
+        }
+
+        if (Flag(flags, "code_taken"))
+        {
+            return $"The code '{element.Code}' of the element '{element.Id}' is not unique {Scope(catalog, element)}.";
+        }
+
+        return null;
     }
+
+    // The reasons of a set that its statement did not write: the database is asked, for every element, which check failed.
+    private async Task<Exception> RefusedSetAsync<T>(
+        CatalogDefinition catalog,
+        IReadOnlyList<T> set,
+        bool inserting,
+        CancellationToken cancellationToken)
+        where T : CatalogElement
+    {
+        var flags = await ReadFlagsOfRowsAsync(_store.Sql.Refusals(catalog, set, inserting), cancellationToken);
+        var refused = new List<RefusedElement>();
+        foreach (var element in set)
+        {
+            // Only an element that fails a check is refused; the others are not written because a set is written as a whole.
+            if (flags.TryGetValue(element.Id, out var ofRow) && Refusal(catalog, element, inserting, ofRow) is { } reason)
+            {
+                refused.Add(new RefusedElement(element.Id, reason, element));
+            }
+        }
+
+        // The statement wrote nothing, and no check fails now: the set was refused for what the database no longer shows.
+        return refused.Count > 0
+            ? new CatalogWriteException(catalog.Name, set.Count, refused)
+            : new InvalidOperationException($"The set was not written to the catalog '{catalog.Name}'.");
+    }
+
+    // The reasons of a set of rows that the delete did not delete.
+    private async Task<Exception> RowsRefusedAsync(
+        CatalogDefinition catalog,
+        IReadOnlyList<(Guid Id, long Version)> rows,
+        CancellationToken cancellationToken)
+    {
+        var flags = await ReadFlagsOfRowsAsync(_store.Sql.RowRefusals(catalog, rows), cancellationToken);
+        var refused = new List<RefusedElement>();
+        foreach (var row in rows)
+        {
+            if (flags.TryGetValue(row.Id, out var ofRow) && RowRefusal(catalog, row.Id, ofRow) is { } reason)
+            {
+                refused.Add(new RefusedElement(row.Id, reason, null));
+            }
+        }
+
+        return refused.Count > 0
+            ? new CatalogWriteException(catalog.Name, rows.Count, refused)
+            : new InvalidOperationException($"The set was not deleted from the catalog '{catalog.Name}'.");
+    }
+
+    // The first check a row of a delete fails: the element is gone, was changed since it was read, or has children.
+    private static string? RowRefusal(CatalogDefinition catalog, Guid id, Dictionary<string, object> flags) =>
+        !Flag(flags, "stored") ? NotStored(catalog, id)
+        : !Flag(flags, "unchanged") ? Changed(catalog, id)
+        : Flag(flags, "has_children") ? HasChildren(catalog, id)
+        : null;
 
     // The failure that made a delete or a mark by id answer no row: the element is gone, or is not of the version given.
     private static InvalidOperationException? GoneOrChanged(CatalogDefinition catalog, Guid id, Dictionary<string, object> flags) =>
-        !Flag(flags, "stored") ? NotStored(catalog, id)
-        : flags.ContainsKey("unchanged") && !Flag(flags, "unchanged") ? Changed(catalog, id)
+        !Flag(flags, "stored") ? new InvalidOperationException(NotStored(catalog, id))
+        : flags.ContainsKey("unchanged") && !Flag(flags, "unchanged") ? new InvalidOperationException(Changed(catalog, id))
         : null;
 
-    private static InvalidOperationException NotStored(CatalogDefinition catalog, Guid id) =>
-        new($"The element '{id}' is not stored in the catalog '{catalog.Name}'.");
+    private static string NotStored(CatalogDefinition catalog, Guid id) =>
+        $"The element '{id}' is not stored in the catalog '{catalog.Name}'.";
 
-    private static InvalidOperationException Changed(CatalogDefinition catalog, Guid id) =>
-        new($"The element '{id}' of the catalog '{catalog.Name}' was changed by another session since it was read: "
-            + "read it again and repeat the change.");
+    private static string Changed(CatalogDefinition catalog, Guid id) =>
+        $"The element '{id}' of the catalog '{catalog.Name}' was changed by another session since it was read: "
+        + "read it again and repeat the change.";
+
+    private static string NotWritten(CatalogDefinition catalog, Guid id) =>
+        $"The element '{id}' was not written to the catalog '{catalog.Name}'.";
+
+    private static string HasChildren(CatalogDefinition catalog, Guid id) =>
+        $"The element '{id}' of the catalog '{catalog.Name}' has elements or groups under it and cannot be deleted: "
+        + "delete what is under it first.";
 
     /// <summary>
     /// A violation of the primary key or of the index of the code series of a catalog, as a
@@ -487,6 +847,33 @@ public sealed partial class InfobaseSession
             var constraint when constraint == "ux_" + catalog.Name + "_code" =>
                 $"The code '{element.Code}' of the element '{element.Id}' is not unique {Scope(catalog, element)}.",
             _ => $"The element '{element.Id}' of the catalog '{catalog.Name}' is refused by the constraint '{exception.ConstraintName}' of its table.",
+        };
+
+        // An error of the database aborts the transaction: only a rollback can follow, and the sentence says so.
+        if (inTransaction)
+        {
+            message += " The transaction is aborted: roll it back.";
+        }
+
+        return new InvalidOperationException(message, exception);
+    }
+
+    /// <summary>
+    /// A violation of uniqueness that the statement of a set could not see, as a sentence: the
+    /// statement found no stored id and no stored code among the rows of the set, so another
+    /// session stored one while the set was being written. The statement wrote nothing.
+    /// </summary>
+    private static InvalidOperationException NotUniqueOfSet(CatalogDefinition catalog, PostgresException exception, bool inTransaction)
+    {
+        var message = exception.ConstraintName switch
+        {
+            var constraint when constraint == "pk_" + catalog.Name =>
+                $"Another session stored an element with the id of an element of the set in the catalog '{catalog.Name}' "
+                + "while the set was being written. The statement wrote nothing.",
+            var constraint when constraint == "ux_" + catalog.Name + "_code" =>
+                $"Another session stored an element with the code of an element of the set in the catalog '{catalog.Name}' "
+                + "while the set was being written. The statement wrote nothing.",
+            _ => $"The set was refused by the constraint '{exception.ConstraintName}' of the table of the catalog '{catalog.Name}'.",
         };
 
         // An error of the database aborts the transaction: only a rollback can follow, and the sentence says so.
@@ -531,5 +918,50 @@ public sealed partial class InfobaseSession
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
         await reader.ReadAsync(cancellationToken);
         return Enumerable.Range(0, reader.FieldCount).ToDictionary(reader.GetName, reader.GetValue);
+    }
+
+    /// <summary>
+    /// Reads a statement of flags with one row per element, the id of the element first: the
+    /// flags of a row, by the name of their columns, answered by the id of its element.
+    /// </summary>
+    private async Task<Dictionary<Guid, Dictionary<string, object>>> ReadFlagsOfRowsAsync(SqlStatement statement, CancellationToken cancellationToken)
+    {
+        await using var command = statement.ToCommand(Connection, Transaction);
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+        var flags = new Dictionary<Guid, Dictionary<string, object>>();
+        while (await reader.ReadAsync(cancellationToken))
+        {
+            flags.Add(reader.GetGuid(0), Enumerable.Range(1, reader.FieldCount - 1).ToDictionary(reader.GetName, reader.GetValue));
+        }
+
+        return flags;
+    }
+
+    /// <summary>Reads a statement that answers the id and the version of every row of a set it wrote: the versions by the id.</summary>
+    private async Task<Dictionary<Guid, long>> ReadVersionsAsync(SqlStatement statement, CancellationToken cancellationToken)
+    {
+        await using var command = statement.ToCommand(Connection, Transaction);
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+        var versions = new Dictionary<Guid, long>();
+        while (await reader.ReadAsync(cancellationToken))
+        {
+            versions.Add(reader.GetGuid(0), reader.GetInt64(1));
+        }
+
+        return versions;
+    }
+
+    /// <summary>Reads a statement that answers the id of every row of a set it wrote.</summary>
+    private async Task<HashSet<Guid>> ReadIdsAsync(SqlStatement statement, CancellationToken cancellationToken)
+    {
+        await using var command = statement.ToCommand(Connection, Transaction);
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+        var ids = new HashSet<Guid>();
+        while (await reader.ReadAsync(cancellationToken))
+        {
+            ids.Add(reader.GetGuid(0));
+        }
+
+        return ids;
     }
 }

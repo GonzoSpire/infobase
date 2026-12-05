@@ -1,5 +1,6 @@
 using System.Data;
 using System.Linq.Expressions;
+using Infobase.Catalogs;
 using Infobase.IntegrationTests.Support;
 using Infobase.Tests.Samples;
 using Npgsql;
@@ -1186,6 +1187,328 @@ public sealed class CatalogTests(PostgresFixture fixture)
 
         Assert.Equal(new[] { prefix + "1", prefix + "2" }, first.Select(partner => partner.Code).ToArray());
         Assert.Equal(new[] { prefix + "3", prefix + "4" }, second.Select(partner => partner.Code).ToArray());
+    }
+
+    [Fact]
+    public async Task Many_elements_are_inserted_by_one_statement_and_get_their_versions()
+    {
+        Assert.SkipUnless(fixture.Available, "PostgreSQL is not available");
+        await using var store = fixture.CreateStore();
+        await using var session = await store.OpenSessionAsync(Ct);
+        var group = new Nomenclature { IsGroup = true, Description = "Lenses" };
+        await session.InsertAsync(group, Ct);
+        var prefix = Code(9);
+        var lenses = new[]
+        {
+            new Nomenclature { Code = prefix + "1", Description = "Lens 50mm", Parent = group.Id, Article = "A-1", DefaultUnit = Guid.NewGuid(), Service = true },
+            new Nomenclature { Code = prefix + "2", Description = "Lens 85mm", Parent = group.Id },
+        };
+
+        await session.InsertManyAsync(lenses, Ct);
+
+        Assert.All(lenses, lens => Assert.NotEqual(Guid.Empty, lens.Id));
+        Assert.All(lenses, lens => Assert.NotEqual(0L, lens.Version));
+        var stored = await session.SelectByParentAsync<Nomenclature>(group.Id, cancellationToken: Ct);
+        Assert.Equal(["Lens 50mm", "Lens 85mm"], stored.Select(element => element.Description).ToArray());
+        Assert.Equal("A-1", stored[0].Article);
+        Assert.Equal(lenses[0].DefaultUnit, stored[0].DefaultUnit);
+        Assert.True(stored[0].Service);
+        Assert.Null(stored[1].Article);
+        Assert.False(stored[1].Service);
+        Assert.Equal(lenses.Select(lens => lens.Version).ToArray(), stored.Select(element => element.Version).ToArray());
+
+        // An empty set writes nothing, and opens no transaction for it.
+        await session.InsertManyAsync<Nomenclature>([], Ct);
+        Assert.Null(session.Transaction);
+
+        // The tables are shared: what has a requisite the other tests count goes again.
+        await session.DeleteManyAsync<Nomenclature>(lenses.Select(lens => (lens.Id, lens.Version)).ToArray(), Ct);
+        await session.DeleteAsync<Nomenclature>(group.Id, cancellationToken: Ct);
+    }
+
+    [Fact]
+    public async Task A_set_is_written_in_the_transaction_of_the_session()
+    {
+        Assert.SkipUnless(fixture.Available, "PostgreSQL is not available");
+        await using var store = fixture.CreateStore();
+        await using var session = await store.OpenSessionAsync(Ct);
+        await using var other = await store.OpenSessionAsync(Ct);
+        var prefix = Code(7);
+        await session.BeginTransactionAsync(cancellationToken: Ct);
+
+        await session.InsertManyAsync([new Partner { Code = prefix + "1" }, new Partner { Code = prefix + "2" }], Ct);
+
+        Assert.Empty(await other.SelectAsync<Partner>(x => x.Code!.StartsWith(prefix), cancellationToken: Ct));
+        await session.CommitAsync(Ct);
+        Assert.Equal(2, (await other.SelectAsync<Partner>(x => x.Code!.StartsWith(prefix), cancellationToken: Ct)).Count);
+    }
+
+    [Fact]
+    public async Task One_refused_element_refuses_the_whole_set_and_the_exception_names_every_refused_element()
+    {
+        Assert.SkipUnless(fixture.Available, "PostgreSQL is not available");
+        await using var store = fixture.CreateStore();
+        await using var session = await store.OpenSessionAsync(Ct);
+        var taken = new Nomenclature { Code = Code(11), Description = "Taken" };
+        await session.InsertAsync(taken, Ct);
+        var good = new Nomenclature { Code = Code(11), Description = "Lens cap" };
+        var orphan = new Nomenclature { Code = Code(11), Description = "Tripod", Parent = Guid.NewGuid() };
+        var sameCode = new Nomenclature { Code = taken.Code, Description = "Again" };
+        var sameId = new Nomenclature { Id = taken.Id, Code = Code(11), Description = "Twice" };
+
+        var error = await Assert.ThrowsAsync<CatalogWriteException>(
+            () => session.InsertManyAsync(new[] { good, orphan, sameCode, sameId }, Ct));
+
+        Assert.Equal("nomenclature", error.CatalogName);
+        Assert.Equal([orphan.Id, sameCode.Id, sameId.Id], error.Refused.Select(refusal => refusal.Id).ToArray());
+        Assert.Equal($"The parent '{orphan.Parent}' of the element '{orphan.Id}' is not an element of the catalog 'nomenclature'.", error.Refused[0].Reason);
+        Assert.Equal($"The code '{taken.Code}' of the element '{sameCode.Id}' is not unique in the catalog 'nomenclature'.", error.Refused[1].Reason);
+        Assert.Equal(
+            $"The element '{taken.Id}' is already stored in the catalog 'nomenclature': insert a new element, or update the stored one.",
+            error.Refused[2].Reason);
+        Assert.Same(orphan, error.Refused[0].Element);
+        Assert.Equal(
+            $"Nothing was written to the catalog 'nomenclature': 3 of 4 elements are refused. {error.Refused[0].Reason} {error.Refused[1].Reason} {error.Refused[2].Reason}",
+            error.Message);
+        Assert.Equal(0L, good.Version);
+        Assert.Null(await session.GetAsync<Nomenclature>(good.Id, Ct));
+        Assert.Equal("Taken", (await session.GetAsync<Nomenclature>(taken.Id, Ct))!.Description);
+    }
+
+    [Fact]
+    public async Task A_refused_set_leaves_the_transaction_of_the_caller_usable()
+    {
+        Assert.SkipUnless(fixture.Available, "PostgreSQL is not available");
+        await using var store = fixture.CreateStore();
+        await using var connection = new NpgsqlConnection(fixture.ConnectionString);
+        await connection.OpenAsync(Ct);
+        await using var transaction = await connection.BeginTransactionAsync(Ct);
+        await using var session = await store.OpenSessionAsync(connection, transaction);
+        var good = new Nomenclature { Code = Code(11) };
+
+        // The statement raises no error of the database, so the transaction of the caller is not aborted.
+        var error = await Assert.ThrowsAsync<CatalogWriteException>(
+            () => session.InsertManyAsync(new[] { good, new Nomenclature { Code = Code(11), Parent = Guid.NewGuid() } }, Ct));
+
+        Assert.Contains("is not an element of the catalog 'nomenclature'", Assert.Single(error.Refused).Reason);
+        await session.InsertManyAsync(new[] { good }, Ct);
+        await transaction.CommitAsync(Ct);
+        await using var reader = await store.OpenSessionAsync(Ct);
+        Assert.NotNull(await reader.GetAsync<Nomenclature>(good.Id, Ct));
+    }
+
+    [Fact]
+    public async Task A_parent_written_in_the_same_set_is_refused_before_the_database_is_touched()
+    {
+        Assert.SkipUnless(fixture.Available, "PostgreSQL is not available");
+        await using var store = fixture.CreateStore();
+        await using var session = await store.OpenSessionAsync(Ct);
+        var prefix = Code(9);
+        var group = new Nomenclature { Id = Guid.NewGuid(), IsGroup = true, Description = "Tripods" };
+        var element = new Nomenclature { Code = prefix + "1", Parent = group.Id };
+
+        var refused = await Assert.ThrowsAsync<CatalogWriteException>(() => session.InsertManyAsync(new[] { group, element }, Ct));
+
+        Assert.Equal([element.Id], refused.Refused.Select(refusal => refusal.Id).ToArray());
+        Assert.Contains("is written in the same set: write it first, then what goes under it", refused.Refused[0].Reason);
+        Assert.Null(await session.GetAsync<Nomenclature>(group.Id, Ct));
+
+        // The group goes first, then what goes under it.
+        await session.InsertManyAsync(new[] { group }, Ct);
+        await session.InsertManyAsync(new[] { element }, Ct);
+        Assert.Equal(group.Id, (await session.GetAsync<Nomenclature>(element.Id, Ct))!.Parent);
+
+        // An update of a set refers to nothing of the set either.
+        var other = new Nomenclature { Id = Guid.NewGuid(), IsGroup = true };
+        await session.InsertAsync(other, Ct);
+        var moved = (await session.GetAsync<Nomenclature>(element.Id, Ct))!;
+        var target = (await session.GetAsync<Nomenclature>(other.Id, Ct))!;
+        moved.Parent = target.Id;
+        var update = await Assert.ThrowsAsync<CatalogWriteException>(() => session.UpdateManyAsync(new[] { moved, target }, Ct));
+
+        Assert.Equal([moved.Id], update.Refused.Select(refusal => refusal.Id).ToArray());
+        Assert.Equal(group.Id, (await session.GetAsync<Nomenclature>(element.Id, Ct))!.Parent);
+    }
+
+    [Fact]
+    public async Task Many_elements_are_updated_by_one_statement_and_one_changed_since_it_was_read_refuses_the_set()
+    {
+        Assert.SkipUnless(fixture.Available, "PostgreSQL is not available");
+        await using var store = fixture.CreateStore();
+        await using var session = await store.OpenSessionAsync(Ct);
+        await using var other = await store.OpenSessionAsync(Ct);
+        var prefix = Code(7);
+        var partners = Enumerable.Range(1, 3).Select(number => new Partner { Code = prefix + number, Lead = Guid.NewGuid() }).ToArray();
+        await session.InsertManyAsync(partners, Ct);
+        Expression<Func<Partner, bool>> mine = x => x.Code!.StartsWith(prefix);
+
+        // Another session changes one of them after they were written.
+        var changed = (await other.GetAsync<Partner>(partners[1].Id, Ct))!;
+        changed.Lead = Guid.NewGuid();
+        await other.UpdateAsync(changed, Ct);
+        var lead = Guid.NewGuid();
+        foreach (var partner in partners)
+        {
+            partner.Lead = lead;
+        }
+
+        var error = await Assert.ThrowsAsync<CatalogWriteException>(() => session.UpdateManyAsync(partners, Ct));
+
+        Assert.Equal([partners[1].Id], error.Refused.Select(refusal => refusal.Id).ToArray());
+        Assert.Contains("was changed by another session since it was read", error.Refused[0].Reason);
+        Assert.NotEqual(lead, (await session.GetAsync<Partner>(partners[0].Id, Ct))!.Lead);
+
+        // Read again, and the set goes through: every element carries the version of its written row.
+        var again = await session.SelectAsync(mine, cancellationToken: Ct);
+        foreach (var partner in again)
+        {
+            partner.Lead = lead;
+        }
+
+        await session.UpdateManyAsync(again, Ct);
+
+        Assert.All(again, partner => Assert.NotEqual(0L, partner.Version));
+        Assert.Equal([lead, lead, lead], (await session.SelectAsync(mine, cancellationToken: Ct)).Select(partner => partner.Lead).ToArray());
+    }
+
+    [Fact]
+    public async Task A_set_of_moves_that_pass_alone_and_make_a_cycle_together_is_refused()
+    {
+        Assert.SkipUnless(fixture.Available, "PostgreSQL is not available");
+        await using var store = fixture.CreateStore();
+        await using var session = await store.OpenSessionAsync(Ct);
+        var prefix = Code(9);
+        var a = new Nomenclature { Code = prefix + "1", IsGroup = true };
+        var b = new Nomenclature { Code = prefix + "2", IsGroup = true };
+        await session.InsertManyAsync(new[] { a, b }, Ct);
+        var x = new Nomenclature { Code = prefix + "3", IsGroup = true, Parent = b.Id };
+        var y = new Nomenclature { Code = prefix + "4", IsGroup = true, Parent = a.Id };
+        await session.InsertManyAsync(new[] { x, y }, Ct);
+
+        // A under X passes alone, as X is under B and not under A; B under Y passes alone, as Y is under A. Together they close a cycle.
+        var aMoved = (await session.GetAsync<Nomenclature>(a.Id, Ct))!;
+        var bMoved = (await session.GetAsync<Nomenclature>(b.Id, Ct))!;
+        aMoved.Parent = x.Id;
+        bMoved.Parent = y.Id;
+
+        var error = await Assert.ThrowsAsync<CatalogWriteException>(() => session.UpdateManyAsync(new[] { aMoved, bMoved }, Ct));
+
+        Assert.Equal([a.Id, b.Id], error.Refused.Select(refusal => refusal.Id).ToArray());
+        Assert.All(error.Refused, refusal => Assert.Contains("is the element itself or below it", refusal.Reason));
+        Assert.Null((await session.GetAsync<Nomenclature>(a.Id, Ct))!.Parent);
+        Assert.Null((await session.GetAsync<Nomenclature>(b.Id, Ct))!.Parent);
+    }
+
+    [Fact]
+    public async Task A_set_in_a_hierarchy_of_elements_is_checked_against_its_parent_and_against_the_series_within_it()
+    {
+        Assert.SkipUnless(fixture.Available, "PostgreSQL is not available");
+        await using var store = fixture.CreateStore();
+        await using var session = await store.OpenSessionAsync(Ct);
+        var parent = new Job { Id = Guid.NewGuid(), Code = Code(8) };
+        var root = new Job { Code = Code(8) };
+        await session.InsertManyAsync(new[] { parent, root }, Ct);
+        var taken = new Job { Code = Code(8), Parent = parent.Id };
+        await session.InsertAsync(taken, Ct);
+        var under = new Job { Code = root.Code, Parent = parent.Id };
+
+        // The code of an element of the root is a code of another series; the code of an element under the parent is not.
+        // Only the element that fails a check is refused: the other one is not written because the set is a whole.
+        var doubled = new Job { Code = taken.Code, Parent = parent.Id };
+        var error = await Assert.ThrowsAsync<CatalogWriteException>(
+            () => session.InsertManyAsync(new[] { under, doubled }, Ct));
+
+        Assert.Equal(
+            $"Nothing was written to the catalog 'jobs': 1 of 2 elements is refused. The code '{taken.Code}' of the element '{doubled.Id}' "
+            + $"is not unique among the elements of the parent '{parent.Id}' in the catalog 'jobs'.",
+            error.Message);
+        Assert.Equal([doubled.Id], error.Refused.Select(refusal => refusal.Id).ToArray());
+        Assert.Null(await session.GetAsync<Job>(under.Id, Ct));
+        await session.InsertManyAsync(new[] { under }, Ct);
+
+        // At the root the same code is taken: there it is another series.
+        under = (await session.GetAsync<Job>(under.Id, Ct))!;
+        under.Parent = null;
+        var moved = await Assert.ThrowsAsync<CatalogWriteException>(() => session.UpdateManyAsync(new[] { under }, Ct));
+
+        Assert.Equal($"The code '{root.Code}' of the element '{under.Id}' is not unique among the elements of the root of the catalog 'jobs'.", moved.Refused[0].Reason);
+    }
+
+    [Fact]
+    public async Task Many_elements_are_deleted_by_one_statement_with_what_they_owned_and_one_refused_refuses_the_set()
+    {
+        Assert.SkipUnless(fixture.Available, "PostgreSQL is not available");
+        await using var store = fixture.CreateStore();
+        await using var session = await store.OpenSessionAsync(Ct);
+        var goods = Enumerable.Range(1, 3).Select(number => new Nomenclature { Code = Code(11) }).ToArray();
+        await session.InsertManyAsync(goods, Ct);
+        var units = goods.Select(good => new Unit { Code = Code(5), Description = "pcs", Owner = good.Id, Factor = 1m }).ToArray();
+        await session.InsertManyAsync(units, Ct);
+        var packages = units.Select(unit => new Package { Owner = unit.Id, Pieces = 12 }).ToArray();
+        await session.InsertManyAsync(packages, Ct);
+        var parent = new Nomenclature { Code = Code(11), IsGroup = true };
+        await session.InsertAsync(parent, Ct);
+        await session.InsertAsync(new Nomenclature { Code = Code(11), Parent = parent.Id }, Ct);
+        var missing = Guid.NewGuid();
+        var unitIds = units.Select(unit => unit.Id).ToArray();
+        var packageIds = packages.Select(package => package.Id).ToArray();
+        Expression<Func<Unit, bool>> theirUnits = x => unitIds.Contains(x.Id);
+        Expression<Func<Package, bool>> theirPackages = x => packageIds.Contains(x.Id);
+
+        var error = await Assert.ThrowsAsync<CatalogWriteException>(() => session.DeleteManyAsync<Nomenclature>(
+            [(goods[0].Id, goods[0].Version), (goods[1].Id, 0L), (parent.Id, 0L), (missing, 0L)], Ct));
+
+        Assert.Equal([parent.Id, missing], error.Refused.Select(refusal => refusal.Id).ToArray());
+        Assert.Equal(
+            $"The element '{parent.Id}' of the catalog 'nomenclature' has elements or groups under it and cannot be deleted: "
+            + "delete what is under it first.",
+            error.Refused[0].Reason);
+        Assert.Equal($"The element '{missing}' is not stored in the catalog 'nomenclature'.", error.Refused[1].Reason);
+        Assert.Null(error.Refused[0].Element);
+        Assert.Equal(3, (await session.SelectAsync(theirUnits, cancellationToken: Ct)).Count);
+
+        await session.DeleteManyAsync<Nomenclature>([(goods[0].Id, goods[0].Version), (goods[1].Id, 0L)], Ct);
+
+        Assert.Null(await session.GetAsync<Nomenclature>(goods[0].Id, Ct));
+        Assert.Null(await session.GetAsync<Nomenclature>(goods[1].Id, Ct));
+        Assert.Equal([units[2].Id], (await session.SelectAsync(theirUnits, cancellationToken: Ct)).Select(unit => unit.Id).ToArray());
+        Assert.Equal([packages[2].Id], (await session.SelectAsync(theirPackages, cancellationToken: Ct)).Select(package => package.Id).ToArray());
+
+        // A version read before another change refuses the element, and one row of the set twice is refused before the database is touched.
+        var stale = (await session.GetAsync<Nomenclature>(goods[2].Id, Ct))!;
+        await session.SetDeletionMarkAsync<Nomenclature>(goods[2].Id, cancellationToken: Ct);
+        var changed = await Assert.ThrowsAsync<CatalogWriteException>(
+            () => session.DeleteManyAsync<Nomenclature>([(goods[2].Id, stale.Version)], Ct));
+        var twice = await Assert.ThrowsAsync<CatalogWriteException>(
+            () => session.DeleteManyAsync<Nomenclature>([(goods[2].Id, 0L), (goods[2].Id, 0L)], Ct));
+
+        Assert.Contains("was changed by another session since it was read", Assert.Single(changed.Refused).Reason);
+        // Both rows of one id are refused: one id, one element.
+        Assert.Equal(2, twice.Refused.Count);
+        Assert.All(twice.Refused, refusal => Assert.Equal(
+            $"The set has more than one element with the id '{goods[2].Id}' in the catalog 'nomenclature': one id, one element.",
+            refusal.Reason));
+        Assert.NotNull(await session.GetAsync<Unit>(units[2].Id, Ct));
+    }
+
+    [Fact]
+    public async Task A_set_with_enumerations_and_nulls_is_written_as_arrays()
+    {
+        Assert.SkipUnless(fixture.Available, "PostgreSQL is not available");
+        await using var store = fixture.CreateStore();
+        await using var session = await store.OpenSessionAsync(Ct);
+        var prefix = Code(7);
+        var offers = new[]
+        {
+            new Offer { Code = prefix + "1", Description = "Repair", Kind = OfferKind.Work, Delivery = DeliveryWay.Courier },
+            new Offer { Code = prefix + "2", Description = "Delivery", Kind = OfferKind.Service, Delivery = null },
+        };
+
+        await session.InsertManyAsync(offers, Ct);
+        var stored = await session.SelectAsync<Offer>(x => x.Code!.StartsWith(prefix), cancellationToken: Ct);
+
+        Assert.Equal([OfferKind.Work, OfferKind.Service], stored.Select(offer => offer.Kind).ToArray());
+        Assert.Equal([DeliveryWay.Courier, (DeliveryWay?)null], stored.Select(offer => offer.Delivery).Cast<DeliveryWay?>().ToArray());
     }
 
     // A code of a length with a random start: unique over the runs on one server.
