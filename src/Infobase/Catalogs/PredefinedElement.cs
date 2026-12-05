@@ -23,7 +23,9 @@ public sealed class PredefinedElement
 
     /// <summary>
     /// The element as its property answered it when the store was built. It is never written
-    /// itself: every write of the predefined elements writes a copy of it.
+    /// itself: every write of the predefined elements writes a copy of it. The model keeps the
+    /// object as it is, and what is changed on it after the store was built, the next write
+    /// copies.
     /// </summary>
     public CatalogElement Element { get; }
 

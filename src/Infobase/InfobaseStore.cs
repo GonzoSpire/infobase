@@ -56,6 +56,11 @@ public sealed class InfobaseStore : IDisposable, IAsyncDisposable
     /// adds to a table, is refused by PostgreSQL until the application adds the column: the script
     /// then makes the index of the names itself.
     /// </summary>
+    /// <exception cref="Infobase.Catalogs.CatalogWriteException">
+    /// In a store that keeps no tenants, a predefined element is refused where the write of a set
+    /// refuses one: an element of the application holds the id or the code of a declaration already.
+    /// The script stays written, and the write is tried again when what is held is gone.
+    /// </exception>
     public async Task EnsureCreatedAsync(CancellationToken cancellationToken = default)
     {
         await using (var connection = await _dataSource.OpenConnectionAsync(cancellationToken))

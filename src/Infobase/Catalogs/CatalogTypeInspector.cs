@@ -136,7 +136,19 @@ public static class CatalogTypeInspector
             }
 
             // The declaration is read here, once: every write of the predefined elements copies what the property answered now.
-            if (property.GetValue(null) is not CatalogElement element)
+            CatalogElement? answered;
+            try
+            {
+                answered = property.GetValue(null) as CatalogElement;
+            }
+            catch (Exception error)
+            {
+                throw new InvalidOperationException(
+                    $"The predefined element '{property.Name}' of '{type.FullName}' cannot be read from its property: "
+                    + $"{error.InnerException?.Message ?? error.Message}", error);
+            }
+
+            if (answered is not CatalogElement element)
             {
                 throw new InvalidOperationException(
                     $"The predefined element '{property.Name}' of '{type.FullName}' answers null: it is an element of the class, as an insert takes it.");

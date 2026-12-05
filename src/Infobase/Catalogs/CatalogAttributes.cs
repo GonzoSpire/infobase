@@ -46,7 +46,8 @@ public sealed class CatalogAttribute(string name) : Attribute
 /// Marks a static property of an element class as a predefined element of the catalog. The
 /// property answers an element of the class, as an insert takes it, and its name is the name
 /// of the predefined element: the name it is read by, and the name that tells it from a
-/// stored one.
+/// stored one. The declaration stands on the element class of the catalog alone: the
+/// declarations of a base class are not inherited.
 /// </summary>
 [AttributeUsage(AttributeTargets.Property, Inherited = false)]
 public sealed class PredefinedAttribute : Attribute

@@ -244,6 +244,12 @@ public sealed class CatalogTypeInspectorTests
             Error(typeof(NullDeclaration)));
 
     [Fact]
+    public void A_declaration_whose_property_throws_is_rejected_with_the_error_of_the_property() =>
+        Assert.Equal(
+            $"The predefined element 'Broken' of '{typeof(ThrowingDeclaration).FullName}' cannot be read from its property: The property is broken.",
+            Error(typeof(ThrowingDeclaration)));
+
+    [Fact]
     public void A_parent_by_name_needs_a_hierarchical_catalog() =>
         Assert.Equal(
             "The predefined element 'Leaf' of the catalog 'flat_with_parent' has the parent 'Root', and the catalog is not hierarchical.",
@@ -509,6 +515,13 @@ public sealed class CatalogTypeInspectorTests
     {
         [Predefined]
         public static NullDeclaration? Nothing => null;
+    }
+
+    [Catalog("throwing")]
+    private sealed class ThrowingDeclaration : CatalogElement
+    {
+        [Predefined]
+        public static ThrowingDeclaration Broken => throw new InvalidOperationException("The property is broken.");
     }
 
     [Catalog("flat_with_parent")]
