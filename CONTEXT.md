@@ -107,6 +107,13 @@ The catalog whose elements own the elements of an owned catalog: the `Owner` of 
 **Owned catalog**:
 A catalog with an owner. It has one, and every element and group of it has an owner.
 
+**Predefined element**:
+An element declared in the element class, by a static property marked `[Predefined]` whose name it is known by. `EnsureCreatedAsync` and `WritePredefinedAsync` write the ones that are absent, and `GetPredefinedAsync` reads one by its name. It is written, updated and read like any other element. A declaration changes nothing of one that is stored, and the library neither deletes one nor marks it for deletion.
+_Avoid_: System element, fixed element, preset, seed
+
+**Declaration**:
+The static property of an element class marked `[Predefined]`: the predefined element as an insert takes it, and the names of its parent and of its owner among the predefined elements. It is read once, when the store is built, and it is checked there as an insert checks an element.
+
 **Code, description**:
 The `Code` and the `Description` of an element: strings of at most `CodeLength` and `DescriptionLength` characters, and a length of zero means the catalog has none. In a catalog with a code every element has one, given by the application or by the autonumbering of the catalog; a group may have none where there is no autonumbering, and when it has one it is unique in the code series like the code of an element.
 
@@ -124,7 +131,7 @@ The digits of a code given by autonumbering, after the prefix: one more than the
 The `CodePrefix` of an element: what stands before the number of the code given to it by autonumbering. Null by default, and then the number fills the code. Only an insert into a catalog with autonumbering reads it.
 
 **Deletion mark**:
-The `DeletionMark` of an element, set and cleared by `SetDeletionMarkAsync` for the element, everything under it and the elements of the catalogs owned by it and by everything under it. A marked element is read like any other.
+The `DeletionMark` of an element, set and cleared by `SetDeletionMarkAsync` for the element, everything under it and the elements of the catalogs owned by it and by everything under it. A marked element is read like any other. A predefined element is never marked, and neither is an element whose mark would reach one.
 
 **Version**:
 The `Version` of an element: what tells the element as it was read from the same element changed since. It is read with the element, set by an insert and an update, and required by an update: a write refuses an element whose stored row is of another version, as the optimistic lock of 1C:Enterprise does.

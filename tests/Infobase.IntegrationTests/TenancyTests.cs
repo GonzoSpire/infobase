@@ -49,8 +49,18 @@ public sealed class TenancyTests(PostgresFixture fixture) : IAsyncLifetime
             END
             $infobase$;
             GRANT USAGE ON SCHEMA "reg", "cat" TO {{AppRole}};
-            GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA "reg", "cat" TO {{AppRole}};
             """, connection);
+        await command.ExecuteNonQueryAsync(Ct);
+        await GrantAsync();
+    }
+
+    // What a login of an application needs on the tables: a table made again needs it again, as a grant covers the tables that exist when it runs.
+    private async Task GrantAsync()
+    {
+        await using var connection = new NpgsqlConnection(fixture.ConnectionString);
+        await connection.OpenAsync(Ct);
+        await using var command = new NpgsqlCommand(
+            $"GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA \"reg\", \"cat\" TO {AppRole}", connection);
         await command.ExecuteNonQueryAsync(Ct);
     }
 
@@ -65,7 +75,7 @@ public sealed class TenancyTests(PostgresFixture fixture) : IAsyncLifetime
         await using var connection = new NpgsqlConnection(fixture.ConnectionString);
         await connection.OpenAsync(Ct);
         await using var command = new NpgsqlCommand(
-            "DROP TABLE IF EXISTS \"reg\".\"tenant_prices\", \"reg\".\"tenant_stock\", \"reg\".\"tenant_stock_totals\", \"cat\".\"tenant_nomenclature\"",
+            "DROP TABLE IF EXISTS \"reg\".\"tenant_prices\", \"reg\".\"tenant_stock\", \"reg\".\"tenant_stock_totals\", \"cat\".\"tenant_nomenclature\", \"cat\".\"tenant_units\"",
             connection);
         await command.ExecuteNonQueryAsync(Ct);
     }
@@ -202,7 +212,7 @@ public sealed class TenancyTests(PostgresFixture fixture) : IAsyncLifetime
         }
 
         Assert.Equal(
-            new[] { ("cat", "tenant_nomenclature"), ("reg", "tenant_prices"), ("reg", "tenant_stock"), ("reg", "tenant_stock_totals") },
+            new[] { ("cat", "tenant_nomenclature"), ("cat", "tenant_units"), ("reg", "tenant_prices"), ("reg", "tenant_stock"), ("reg", "tenant_stock_totals") },
             tables.Select(table => (table.Schema, table.Table)).ToArray());
         Assert.All(tables, table => Assert.True(table.Secured, $"{table.Schema}.{table.Table}"));
     }
@@ -343,6 +353,59 @@ public sealed class TenancyTests(PostgresFixture fixture) : IAsyncLifetime
         Assert.Equal("00000000001", held.Code);
     }
 
+    [Fact]
+    public async Task EnsureCreatedAsync_writes_no_predefined_element_and_every_tenant_writes_its_own()
+    {
+        Assert.SkipUnless(fixture.Available, "PostgreSQL is not available");
+        await using var store = CreateStore();
+        await using (var connection = new NpgsqlConnection(fixture.ConnectionString))
+        {
+            await connection.OpenAsync(Ct);
+            await using var drop = new NpgsqlCommand("DROP TABLE IF EXISTS \"cat\".\"tenant_units\"", connection);
+            await drop.ExecuteNonQueryAsync(Ct);
+        }
+
+        var first = Guid.NewGuid();
+        var second = Guid.NewGuid();
+
+        // A predefined element is a row of a tenant: the script makes the table and writes none of them.
+        await store.EnsureCreatedAsync(Ct);
+        await GrantAsync();
+        Assert.Equal(0L, await UnitsAsync());
+
+        var pieceOfFirst = await WriteUnitsAsync(store, first);
+        var pieceOfSecond = await WriteUnitsAsync(store, second);
+
+        // Every tenant has its own elements, with ids of its own, and what owns every table sees both.
+        Assert.NotEqual(pieceOfFirst, pieceOfSecond);
+        Assert.Equal(pieceOfFirst, await PieceAsync(store, first));
+        Assert.Equal(pieceOfSecond, await PieceAsync(store, second));
+        Assert.Equal(2L, await UnitsAsync("Piece"));
+
+        // A second write in a tenant finds nothing absent.
+        Assert.Equal(pieceOfFirst, await WriteUnitsAsync(store, first));
+        Assert.Equal(2L, await UnitsAsync("Piece"));
+    }
+
+    [Fact]
+    public async Task A_tenant_does_not_wait_for_the_predefined_write_of_another()
+    {
+        Assert.SkipUnless(fixture.Available, "PostgreSQL is not available");
+        await using var store = CreateStore();
+        var first = Guid.NewGuid();
+        var second = Guid.NewGuid();
+
+        // The first tenant holds the lock of the predefined elements with a transaction left open.
+        await using var application = await ApplicationTransactionAsync(first);
+        await using var holding = await store.OpenSessionAsync(application.Connection, application.Transaction);
+        await holding.WritePredefinedAsync(Ct);
+
+        var pieceOfSecond = await WriteUnitsAsync(store, second).WaitAsync(TimeSpan.FromSeconds(10), Ct);
+        await application.Transaction.CommitAsync(Ct);
+
+        Assert.NotEqual(await PieceAsync(store, first), pieceOfSecond);
+    }
+
     // The code the library gave to an element written without one, in the transaction of its tenant.
     private Task<string?> NumberAsync(InfobaseStore store, Guid tenant) =>
         InTenantAsync(store, tenant, async session =>
@@ -352,12 +415,42 @@ public sealed class TenancyTests(PostgresFixture fixture) : IAsyncLifetime
             return element.Code;
         });
 
+    // The predefined elements of the units written in the transaction of the tenant, and the id of the piece read by name after.
+    private Task<Guid> WriteUnitsAsync(InfobaseStore store, Guid tenant) =>
+        InTenantAsync(store, tenant, async session =>
+        {
+            await session.WritePredefinedAsync(Ct);
+            return (await session.GetPredefinedAsync<TenantUnit>(nameof(TenantUnit.Piece), Ct))!.Id;
+        });
+
+    private Task<Guid> PieceAsync(InfobaseStore store, Guid tenant) =>
+        InTenantAsync(store, tenant, async session => (await session.GetPredefinedAsync<TenantUnit>(nameof(TenantUnit.Piece), Ct))!.Id);
+
+    // How many rows of the units the store keeps, of one predefined name when one is given: what owns every table sees every tenant.
+    private async Task<long> UnitsAsync(string? name = null)
+    {
+        await using var connection = new NpgsqlConnection(fixture.ConnectionString);
+        await connection.OpenAsync(Ct);
+        await using var command = new NpgsqlCommand(
+            name is null
+                ? "SELECT count(*) FROM cat.tenant_units"
+                : "SELECT count(*) FROM cat.tenant_units WHERE predefined = $1",
+            connection);
+        if (name is not null)
+        {
+            command.Parameters.AddWithValue(name);
+        }
+
+        return (long)(await command.ExecuteScalarAsync(Ct))!;
+    }
+
     private InfobaseStore CreateStore() => new(options => options
         .WithConnectionString(fixture.ConnectionString)
         .WithTenancy()
         .Register<TenantPrice>()
         .Register<TenantStockMovement>()
-        .Catalog<TenantNomenclature>());
+        .Catalog<TenantNomenclature>()
+        .Catalog<TenantUnit>());
 
     /// <summary>
     /// Runs an action in a transaction under the role of an application and, for the transaction

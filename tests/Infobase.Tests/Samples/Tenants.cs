@@ -42,3 +42,17 @@ public sealed class TenantStockMovement : AccumulationRecord
 public sealed class TenantNomenclature : CatalogElement
 {
 }
+
+/// <summary>
+/// Units of measurement: a flat catalog with two predefined elements, which every tenant of the
+/// tests of tenants writes its own.
+/// </summary>
+[Catalog("tenant_units", CodeLength = 3)]
+public sealed class TenantUnit : CatalogElement
+{
+    [Predefined]
+    public static TenantUnit Piece => new() { Code = "PCE", Description = "Piece" };
+
+    [Predefined]
+    public static TenantUnit Kilogram => new() { Code = "KG", Description = "Kilogram" };
+}

@@ -251,6 +251,27 @@ public sealed class FilterTranslatorTests
     }
 
     [Fact]
+    public void The_name_of_a_predefined_element_is_a_field_of_a_condition_in_a_catalog_that_declares_some()
+    {
+        using var store = CreateCatalogStore();
+
+        Assert.Equal("""("predefined" = @p0)""", Where(store.Sql.Select<Currency>(x => x.Predefined == "Usd").Text));
+        Assert.Equal(
+            """(("predefined" IS NOT NULL) AND ("code" = @p0))""",
+            Where(store.Sql.Select<Currency>(x => x.Predefined != null && x.Code == "USD").Text));
+    }
+
+    [Fact]
+    public void The_name_of_a_predefined_element_is_no_field_of_a_condition_in_a_catalog_that_declares_none()
+    {
+        using var store = CreateCatalogStore();
+
+        Assert.Equal(
+            "'Predefined' is not a stored field of the catalog 'countries' and cannot be used in its condition.",
+            Assert.Throws<NotSupportedException>(() => store.Sql.Select<Country>(x => x.Predefined == null)).Message);
+    }
+
+    [Fact]
     public void A_standard_attribute_the_catalog_does_not_store_is_no_field_of_its_condition()
     {
         using var store = CreateCatalogStore();
@@ -355,7 +376,8 @@ public sealed class FilterTranslatorTests
         .Catalog<Country>()
         .Catalog<Partner>()
         .Catalog<Offer>()
-        .Catalog<Warehouse>());
+        .Catalog<Warehouse>()
+        .Catalog<Currency>());
 
     // The condition part of a statement: from the first AND to the end of its line.
     private static string Condition(string text)

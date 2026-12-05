@@ -3,7 +3,8 @@ namespace Infobase.Catalogs;
 /// <summary>
 /// Base class of an element of a catalog. Its standard attributes are stored by every catalog
 /// the same way, and which of them a catalog stores follows from its attribute: the code, the
-/// description, the parent, the kind and the owner.
+/// description, the parent, the kind and the owner. The name of a predefined element follows
+/// from the declarations of the class.
 /// </summary>
 public abstract class CatalogElement
 {
@@ -55,6 +56,14 @@ public abstract class CatalogElement
     /// change it. A marked element is read like any other.
     /// </summary>
     public bool DeletionMark { get; set; }
+
+    /// <summary>
+    /// Name of the predefined element the element is, or null when it is not predefined. Only a
+    /// catalog that declares predefined elements stores it, and the library sets it alone, with
+    /// <c>WritePredefinedAsync</c>: an insert stores none whatever the object says, and an update
+    /// never changes it. A predefined element is neither deleted nor marked for deletion.
+    /// </summary>
+    public string? Predefined { get; set; }
 
     /// <summary>
     /// The version of the element as it was read, which an update checks: the element is written

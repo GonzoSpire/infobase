@@ -133,6 +133,7 @@ internal static class FilterTranslator
             nameof(CatalogElement.IsGroup) when catalog.HasGroups => "is_group",
             nameof(CatalogElement.Owner) when catalog.IsOwned => "owner",
             nameof(CatalogElement.DeletionMark) => "deletion_mark",
+            nameof(CatalogElement.Predefined) when catalog.HasPredefined => "predefined",
             _ => catalog.Requisites.FirstOrDefault(field => field.PropertyName == propertyName)?.ColumnName
                 ?? throw new NotSupportedException(
                     $"'{propertyName}' is not a stored field of the catalog '{catalog.Name}' and cannot be used in its condition."),

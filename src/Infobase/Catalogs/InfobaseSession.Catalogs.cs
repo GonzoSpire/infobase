@@ -17,9 +17,11 @@ public sealed partial class InfobaseSession
     /// and the version of its row is set on the object after it. In a catalog with
     /// autonumbering an element written without a code gets the next one of its code series,
     /// the prefix of the element and a number in all the remaining digits; the code is set on
-    /// the object. The statement itself checks the parent and the owner of the element, so
-    /// nothing is written when the parent is missing, is no group where only a group can stand
-    /// above, is of another owner, is the element itself or below it, or when the owner is missing.
+    /// the object. An element is never inserted predefined: a predefined element comes from
+    /// its declaration, by <see cref="WritePredefinedAsync"/>. The statement itself checks the
+    /// parent and the owner of the element, so nothing is written when the parent is missing,
+    /// is no group where only a group can stand above, is of another owner, is the element
+    /// itself or below it, or when the owner is missing.
     /// </summary>
     /// <typeparam name="T">Element class of the catalog.</typeparam>
     /// <param name="element">The element to insert. Its standard attributes the catalog does not store are left out.</param>
@@ -136,11 +138,11 @@ public sealed partial class InfobaseSession
 
     /// <summary>
     /// Updates a stored element of a catalog: its code, its description, its parent, its owner
-    /// and its requisites. Its kind and its deletion mark stay. The element carries the version it
-    /// was read with, and nothing is written when the stored element is of another version: it was
-    /// changed by another session, and the element is to be read again. The version of the written
-    /// row is set on the object after it. The statement itself checks the parent and the owner as
-    /// an insert does.
+    /// and its requisites. Its kind and its deletion mark stay, and a predefined element stays
+    /// predefined. The element carries the version it was read with, and nothing is written when
+    /// the stored element is of another version: it was changed by another session, and the
+    /// element is to be read again. The version of the written row is set on the object after
+    /// it. The statement itself checks the parent and the owner as an insert does.
     /// </summary>
     /// <typeparam name="T">Element class of the catalog.</typeparam>
     /// <param name="element">The element as it is to be stored, as it was read. Its standard attributes the catalog does not store are left out.</param>
@@ -249,18 +251,19 @@ public sealed partial class InfobaseSession
     /// <summary>
     /// Deletes an element with nothing under it: in a hierarchy, an element with elements or
     /// groups under it is not deleted, as in 1C:Enterprise. The elements of the catalogs the
-    /// catalog owns go with it, and of those they own. What refers to the element elsewhere, a
-    /// dimension of a register or a requisite of another element, is not looked at. A version
-    /// other than zero makes the delete refuse the element when the stored one is of another
-    /// version, as an update does.
+    /// catalog owns go with it, and of those they own. A predefined element is never deleted,
+    /// and neither is an element that owns one in the catalogs it owns. What refers to the
+    /// element elsewhere, a dimension of a register or a requisite of another element, is not
+    /// looked at. A version other than zero makes the delete refuse the element when the stored
+    /// one is of another version, as an update does.
     /// </summary>
     /// <typeparam name="T">Element class of the catalog.</typeparam>
     /// <param name="id">Id of the element.</param>
     /// <param name="version">The version of the element as it was read, or zero not to check it.</param>
     /// <param name="cancellationToken">Cancels the delete.</param>
     /// <exception cref="InvalidOperationException">
-    /// Nothing is deleted: the element is not stored or is of another version, or it has elements
-    /// or groups under it.
+    /// Nothing is deleted: the element is not stored or is of another version, it is predefined,
+    /// it owns a predefined element, or it has elements or groups under it.
     /// </exception>
     public async Task DeleteAsync<T>(Guid id, long version = 0, CancellationToken cancellationToken = default)
         where T : CatalogElement
@@ -274,9 +277,8 @@ public sealed partial class InfobaseSession
             {
                 var flags = await ReadFlagsAsync(_store.Sql.RowRefusals(catalog, id, version), token);
                 throw GoneOrChanged(catalog, id, flags)
-                    ?? new InvalidOperationException(
-                        $"The element '{id}' of the catalog '{catalog.Name}' has elements or groups under it and cannot be deleted: "
-                        + "delete what is under it first.");
+                    ?? DeleteRefusal(catalog, id, flags)
+                    ?? new InvalidOperationException(HasChildren(catalog, id));
             }
 
             foreach (var statement in _store.Sql.DeleteOwned(catalog, id))
@@ -290,7 +292,8 @@ public sealed partial class InfobaseSession
     /// Deletes a set of elements with nothing under them in one statement, as a whole: when
     /// one element is refused, nothing is deleted, and the transaction of the caller stays
     /// usable. In a hierarchy, an element with elements or groups under it refuses the set, as
-    /// in 1C:Enterprise. The elements of the catalogs the catalog owns go with every deleted
+    /// in 1C:Enterprise; so does a predefined element, and an element that owns one in the
+    /// catalogs it owns. The elements of the catalogs the catalog owns go with every deleted
     /// element, and of those they own. A version other than zero makes the delete refuse the
     /// element when the stored one is of another version, as an update does.
     /// </summary>
@@ -302,8 +305,8 @@ public sealed partial class InfobaseSession
     /// <param name="cancellationToken">Cancels the delete.</param>
     /// <exception cref="CatalogWriteException">
     /// Nothing is deleted: two rows of the set share an id, or an element is not stored, is of
-    /// another version than the one given, or has elements or groups under it. The exception
-    /// names every element refused with its reason.
+    /// another version than the one given, is predefined, owns a predefined element, or has
+    /// elements or groups under it. The exception names every element refused with its reason.
     /// </exception>
     public async Task DeleteManyAsync<T>(IEnumerable<(Guid Id, long Version)> rows, CancellationToken cancellationToken = default)
         where T : CatalogElement
@@ -339,15 +342,20 @@ public sealed partial class InfobaseSession
     /// Marks an element of a catalog for deletion, or clears the mark: everything under it in a
     /// hierarchy gets the same mark, and so do the elements of the catalogs owned by the element
     /// and by everything under it, and of those they own, as in 1C:Enterprise. A marked element
-    /// is read like any other. A version other than zero makes the mark refuse the element when
-    /// the stored one is of another version, as an update does.
+    /// is read like any other. A predefined element is never marked, and neither is an element
+    /// whose mark would reach one: itself, a predefined element under it, or one among the
+    /// elements of the catalogs it owns. A version other than zero makes the mark refuse the
+    /// element when the stored one is of another version, as an update does.
     /// </summary>
     /// <typeparam name="T">Element class of the catalog.</typeparam>
     /// <param name="id">Id of the element.</param>
     /// <param name="mark">True sets the mark, false clears it.</param>
     /// <param name="version">The version of the element as it was read, or zero not to check it.</param>
     /// <param name="cancellationToken">Cancels the operation.</param>
-    /// <exception cref="InvalidOperationException">Nothing is changed: the element is not stored or is of another version.</exception>
+    /// <exception cref="InvalidOperationException">
+    /// Nothing is changed: the element is not stored or is of another version, it is predefined,
+    /// or a predefined element is under it or among the elements of the catalogs it owns.
+    /// </exception>
     public async Task SetDeletionMarkAsync<T>(Guid id, bool mark = true, long version = 0, CancellationToken cancellationToken = default)
         where T : CatalogElement
     {
@@ -361,6 +369,7 @@ public sealed partial class InfobaseSession
             {
                 var flags = await ReadFlagsAsync(_store.Sql.RowRefusals(catalog, id, version), token);
                 throw GoneOrChanged(catalog, id, flags)
+                    ?? MarkRefusal(catalog, id, flags)
                     ?? new InvalidOperationException($"The element '{id}' was not changed in the catalog '{catalog.Name}'.");
             }
 
@@ -421,12 +430,136 @@ public sealed partial class InfobaseSession
         }, cancellationToken);
     }
 
+    /// <summary>
+    /// Writes the predefined elements that are absent, in every catalog of the store that
+    /// declares some: each as its element class declares it, under the name of its declaration,
+    /// and with a new id when the declaration gives none. A predefined element that is stored
+    /// is left as it is: a declaration changes nothing of it. A catalog is written before the
+    /// catalogs it owns, whose predefined elements have predefined owners, and a predefined
+    /// parent before the elements under it. In a catalog with autonumbering an element declared
+    /// without a code gets the next one of its code series. In a store that keeps tenants these
+    /// are the elements of the tenant of the transaction: the application writes them when it
+    /// creates a tenant, and <c>EnsureCreatedAsync</c> writes none. Nothing happens, and the
+    /// database is not touched, when no catalog declares predefined elements.
+    /// </summary>
+    /// <param name="cancellationToken">Cancels the writing.</param>
+    /// <exception cref="CatalogWriteException">
+    /// Nothing is written to a catalog: one of its predefined elements is refused, as an element
+    /// of a set is by <see cref="InsertManyAsync{T}"/>, and the exception names every element
+    /// refused with its reason. What the catalogs before it wrote stays written in the
+    /// transaction of the caller.
+    /// </exception>
+    /// <exception cref="InvalidOperationException">
+    /// An element is to be numbered and the transaction of the session is of another isolation
+    /// level than ReadCommitted. Or another session stored an id or a code of an element while
+    /// it was being written; inside a transaction the sentence says that the transaction is
+    /// aborted.
+    /// </exception>
+    public async Task WritePredefinedAsync(CancellationToken cancellationToken = default)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        if (_store.Model.Catalogs.All(catalog => !catalog.HasPredefined))
+        {
+            return;
+        }
+
+        await RunInTransactionAsync(async token =>
+        {
+            // What this write stored, by catalog: an owned catalog finds there the ids of the predefined elements of its owner.
+            var stored = new Dictionary<CatalogDefinition, Dictionary<string, Guid>>();
+            foreach (var catalog in _store.Model.Catalogs.OrderBy(OwnersAbove))
+            {
+                if (catalog.HasPredefined)
+                {
+                    await WritePredefinedOfAsync(catalog, stored, token);
+                }
+            }
+        }, cancellationToken);
+
+        // A catalog comes after its owner, and its owner after its own.
+        static int OwnersAbove(CatalogDefinition catalog)
+        {
+            var count = 0;
+            for (var above = catalog.Owner; above is not null; above = above.Owner)
+            {
+                count++;
+            }
+
+            return count;
+        }
+    }
+
+    // Writes the predefined elements of one catalog that are absent, once the catalogs it owns are written.
+    private async Task WritePredefinedOfAsync(
+        CatalogDefinition catalog,
+        Dictionary<CatalogDefinition, Dictionary<string, Guid>> stored,
+        CancellationToken cancellationToken)
+    {
+        // Two sessions that write the same elements wait for one another: the second reads what the first stored, and finds nothing to write.
+        await ExecuteAsync(_store.Sql.LockPredefined(catalog), cancellationToken);
+        var names = await ReadPredefinedAsync(_store.Sql.StoredPredefined(catalog), cancellationToken);
+        stored.Add(catalog, names);
+
+        var inTransaction = Transaction is not null;
+        var ofOwner = catalog.Owner is { } owner && stored.TryGetValue(owner, out var declared) ? declared : new Dictionary<string, Guid>();
+        foreach (var level in Absent(catalog, names, ofOwner))
+        {
+            var elements = level.Select(entry => entry.Element).ToList();
+            Prepare(catalog, elements, inserting: true);
+            foreach (var (name, element) in level)
+            {
+                // Prepare leaves the name out of every insert, as the application never gives one: here the library does.
+                element.Predefined = name;
+            }
+
+            try
+            {
+                await NumberAsync(catalog, elements, cancellationToken);
+
+                // The statement writes a level as a whole or not at all: nothing is written, and the database is asked which elements are refused.
+                if ((await ReadVersionsAsync(_store.Sql.InsertMany(catalog, elements), cancellationToken)).Count != elements.Count)
+                {
+                    throw await RefusedSetAsync(catalog, elements, inserting: true, cancellationToken);
+                }
+            }
+            catch (PostgresException exception) when (exception.SqlState == UniqueViolation)
+            {
+                throw NotUniqueOfSet(catalog, exception, inTransaction);
+            }
+
+            // What this write stored is stored for the levels after and for the catalogs this one owns, which find their owners in it.
+            foreach (var (name, element) in level)
+            {
+                names[name] = element.Id;
+            }
+        }
+    }
+
     /// <summary>The element of a catalog with the id, or null when there is none.</summary>
     public async Task<T?> GetAsync<T>(Guid id, CancellationToken cancellationToken = default)
         where T : CatalogElement
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
         return (await QueryAsync<T>(_store.Sql.Get<T>(id), cancellationToken)).FirstOrDefault();
+    }
+
+    /// <summary>
+    /// The predefined element of a catalog with the name, or null when it is not stored: the
+    /// elements of a store that keeps no tenants are written by <c>EnsureCreatedAsync</c>, and
+    /// those of a tenant by <see cref="WritePredefinedAsync"/>. The name is the name of the
+    /// property that declares the element in the element class. A predefined element is read
+    /// like any other, and this reader answers the same element <c>GetAsync</c> answers by its
+    /// id.
+    /// </summary>
+    /// <typeparam name="T">Element class of the catalog.</typeparam>
+    /// <param name="name">The name of the predefined element: the name of the static property that declares it.</param>
+    /// <param name="cancellationToken">Cancels the reading.</param>
+    /// <exception cref="InvalidOperationException">The catalog declares no predefined element of the name.</exception>
+    public async Task<T?> GetPredefinedAsync<T>(string name, CancellationToken cancellationToken = default)
+        where T : CatalogElement
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        return (await QueryAsync<T>(_store.Sql.GetPredefined<T>(name), cancellationToken)).FirstOrDefault();
     }
 
     /// <summary>
@@ -552,7 +685,8 @@ public sealed partial class InfobaseSession
     /// write fills: the id of a new element, and nothing of what the catalog does not store. A
     /// standard attribute the catalog does not store is left out, as the period of a record of a
     /// register without periodicity. In a catalog with autonumbering an element left without a
-    /// code stays without one: the write gives it the next of its code series.
+    /// code stays without one: the write gives it the next of its code series. An insert leaves
+    /// the name of a predefined element out: only a write of the predefined elements gives it.
     /// </summary>
     /// <exception cref="InvalidOperationException">The element cannot be written. Nothing reaches the database.</exception>
     internal static void Prepare<T>(CatalogDefinition catalog, T element, bool inserting)
@@ -566,8 +700,9 @@ public sealed partial class InfobaseSession
                 element.Id = Guid.NewGuid();
             }
 
-            // The mark is set by SetDeletionMarkAsync alone.
+            // The mark is set by SetDeletionMarkAsync alone, and the name of a predefined element by WritePredefinedAsync alone.
             element.DeletionMark = false;
+            element.Predefined = null;
         }
         else if (element.Id == Guid.Empty)
         {
@@ -653,6 +788,113 @@ public sealed partial class InfobaseSession
             throw new InvalidOperationException(
                 $"The catalog '{catalog.Name}' is owned, and every element of it has an owner: the element '{element.Id}' has none.");
         }
+
+        if (!catalog.HasPredefined)
+        {
+            // The column stands on every table, and the statements of a catalog name it from its first declaration on.
+            element.Predefined = null;
+        }
+    }
+
+    /// <summary>
+    /// A fresh element as a declaration gives it: the standard attributes and the requisites of
+    /// the declared element, and neither its version nor its marks. A declaration is kept by
+    /// the model, and it is never written itself.
+    /// </summary>
+    internal static CatalogElement CopyOf(CatalogDefinition catalog, CatalogElement declared)
+    {
+        var element = (CatalogElement)Activator.CreateInstance(catalog.ElementType)!;
+        element.Id = declared.Id;
+        element.Code = declared.Code;
+        element.CodePrefix = declared.CodePrefix;
+        element.Description = declared.Description;
+        element.Parent = declared.Parent;
+        element.IsGroup = declared.IsGroup;
+        element.Owner = declared.Owner;
+        foreach (var field in catalog.Requisites)
+        {
+            field.Property.SetValue(element, field.Property.GetValue(declared));
+        }
+
+        return element;
+    }
+
+    /// <summary>
+    /// The predefined elements a write of a catalog has to write: its declarations that are
+    /// absent, by level. Every element is a fresh copy of its declaration, with a new id when
+    /// the declaration gives none and with the name of the declaration; a parent or an owner
+    /// given by a name is the id of the predefined element of that name, stored or written in a
+    /// level before. An element whose parent is a predefined element that is absent comes one
+    /// level under it, as a parent is stored before what goes under it; everything else is of
+    /// the first level.
+    /// </summary>
+    /// <param name="catalog">The catalog whose predefined elements are to be written.</param>
+    /// <param name="stored">
+    /// The predefined elements of the catalog that are stored, their id by their name.
+    /// </param>
+    /// <param name="storedOfOwner">
+    /// The predefined elements of the owner of the catalog that are stored, their id by their
+    /// name; an empty one when the catalog has no owner or its owner declares none.
+    /// </param>
+    /// <exception cref="InvalidOperationException">
+    /// An owner given by a name is not stored: the predefined elements of the owner are to be written first.
+    /// </exception>
+    internal static IReadOnlyList<IReadOnlyList<(string Name, CatalogElement Element)>> Absent(
+        CatalogDefinition catalog,
+        IReadOnlyDictionary<string, Guid> stored,
+        IReadOnlyDictionary<string, Guid> storedOfOwner)
+    {
+        var pending = catalog.Predefined.Where(declared => !stored.ContainsKey(declared.Name)).ToList();
+        var written = new Dictionary<string, Guid>(StringComparer.Ordinal);
+        var levels = new List<IReadOnlyList<(string Name, CatalogElement Element)>>();
+        while (pending.Count > 0)
+        {
+            // What is ready against the levels written before, and not against what this level writes as it goes: a parent never goes in the level of what is under it.
+            var ready = pending.Where(declared => declared.Parent is not { } above || stored.ContainsKey(above) || written.ContainsKey(above)).ToList();
+            if (ready.Count == 0)
+            {
+                // The build of the store refuses parents in a circle, so every element left has a parent written before it.
+                throw new InvalidOperationException(
+                    $"The predefined elements of the catalog '{catalog.Name}' are parents of one another in a circle.");
+            }
+
+            var level = new List<(string Name, CatalogElement Element)>();
+            foreach (var declared in ready)
+            {
+                var element = CopyOf(catalog, declared.Element);
+                if (element.Id == Guid.Empty)
+                {
+                    // Every tenant writes its own elements, and the declaration gives one id: the id comes from the write when it gives none.
+                    element.Id = Guid.NewGuid();
+                }
+
+                if (declared.Parent is { } parent)
+                {
+                    element.Parent = stored.TryGetValue(parent, out var storedParent) ? storedParent : written[parent];
+                }
+
+                if (declared.Owner is { } owner)
+                {
+                    // The owner is a predefined element of the owner of the catalog, which is written before the catalogs it owns.
+                    if (!storedOfOwner.TryGetValue(owner, out var storedOwner))
+                    {
+                        throw new InvalidOperationException(
+                            $"The predefined element '{declared.Name}' of the catalog '{catalog.Name}' has the owner '{owner}', which is not stored: "
+                            + $"write the predefined elements of the catalog '{catalog.Owner!.Name}' first.");
+                    }
+
+                    element.Owner = storedOwner;
+                }
+
+                level.Add((declared.Name, element));
+                written[declared.Name] = element.Id;
+            }
+
+            levels.Add(level);
+            pending = pending.Except(ready).ToList();
+        }
+
+        return levels;
     }
 
     /// <summary>
@@ -1124,12 +1366,30 @@ public sealed partial class InfobaseSession
             : new InvalidOperationException($"The set was not deleted from the catalog '{catalog.Name}'.");
     }
 
-    // The first check a row of a delete fails: the element is gone, was changed since it was read, or has children.
+    // The first check a row of a delete fails: the element is gone, was changed since it was read, is predefined, owns a predefined element, or has children.
     private static string? RowRefusal(CatalogDefinition catalog, Guid id, Dictionary<string, object> flags) =>
         !Flag(flags, "stored") ? NotStored(catalog, id)
         : !Flag(flags, "unchanged") ? Changed(catalog, id)
+        : PredefinedName(flags) is { } name ? Deleted(catalog, id, name)
+        : Flag(flags, "owns_predefined") ? OwnsPredefined(catalog, id)
         : Flag(flags, "has_children") ? HasChildren(catalog, id)
         : null;
+
+    // The first check a delete by id fails among those of a predefined element, or null: the element is one, or owns one in the catalogs it owns.
+    private static InvalidOperationException? DeleteRefusal(CatalogDefinition catalog, Guid id, Dictionary<string, object> flags) =>
+        PredefinedName(flags) is { } name ? new InvalidOperationException(Deleted(catalog, id, name))
+        : Flag(flags, "owns_predefined") ? new InvalidOperationException(OwnsPredefined(catalog, id))
+        : null;
+
+    // The first check a mark by id fails among those of a predefined element, or null: the element is one, or its mark would reach one. In a flat catalog what it reaches is what it owns, which "owns_predefined" says.
+    private static InvalidOperationException? MarkRefusal(CatalogDefinition catalog, Guid id, Dictionary<string, object> flags) =>
+        PredefinedName(flags) is { } name ? new InvalidOperationException(Marked(catalog, id, name))
+        : Flag(flags, "reaches_predefined") || Flag(flags, "owns_predefined") ? new InvalidOperationException(ReachesPredefined(catalog, id))
+        : null;
+
+    // The name of the predefined element the flags say a row is, or null: the flags of a catalog that declares none carry no such column, and a row that is not predefined reads NULL.
+    private static string? PredefinedName(Dictionary<string, object> flags) =>
+        flags.TryGetValue("predefined", out var value) ? value as string : null;
 
     // The failure that made a delete or a mark by id answer no row: the element is gone, or is not of the version given.
     private static InvalidOperationException? GoneOrChanged(CatalogDefinition catalog, Guid id, Dictionary<string, object> flags) =>
@@ -1150,6 +1410,19 @@ public sealed partial class InfobaseSession
     private static string HasChildren(CatalogDefinition catalog, Guid id) =>
         $"The element '{id}' of the catalog '{catalog.Name}' has elements or groups under it and cannot be deleted: "
         + "delete what is under it first.";
+
+    private static string Deleted(CatalogDefinition catalog, Guid id, string name) =>
+        $"The element '{id}' of the catalog '{catalog.Name}' is the predefined element '{name}' and cannot be deleted.";
+
+    private static string Marked(CatalogDefinition catalog, Guid id, string name) =>
+        $"The element '{id}' of the catalog '{catalog.Name}' is the predefined element '{name}' and cannot be marked for deletion.";
+
+    private static string OwnsPredefined(CatalogDefinition catalog, Guid id) =>
+        $"The element '{id}' of the catalog '{catalog.Name}' owns a predefined element, in the catalogs it owns, and cannot be deleted.";
+
+    private static string ReachesPredefined(CatalogDefinition catalog, Guid id) =>
+        $"The element '{id}' of the catalog '{catalog.Name}' has a predefined element under it, or in the catalogs it owns, "
+        + "and cannot be marked for deletion.";
 
     /// <summary>
     /// A violation of the primary key or of the index of the code series of a catalog, as a
@@ -1306,5 +1579,19 @@ public sealed partial class InfobaseSession
         }
 
         return ids;
+    }
+
+    /// <summary>Reads a statement that answers the name and the id of every predefined element stored: the ids by the names.</summary>
+    private async Task<Dictionary<string, Guid>> ReadPredefinedAsync(SqlStatement statement, CancellationToken cancellationToken)
+    {
+        await using var command = statement.ToCommand(Connection, Transaction);
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+        var stored = new Dictionary<string, Guid>(StringComparer.Ordinal);
+        while (await reader.ReadAsync(cancellationToken))
+        {
+            stored.Add(reader.GetString(0), reader.GetGuid(1));
+        }
+
+        return stored;
     }
 }

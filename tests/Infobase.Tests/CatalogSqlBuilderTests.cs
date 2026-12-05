@@ -51,7 +51,14 @@ public sealed class CatalogSqlBuilderTests
         .Catalog<Offer>()
         .Catalog<Warehouse>()
         .Catalog<Division>()
-        .Catalog<Project>());
+        .Catalog<Project>()
+        .Catalog<Currency>()
+        .Catalog<Category>()
+        .Catalog<Vehicle>()
+        .Catalog<Wheel>()
+        .Catalog<Tread>()
+        .Catalog<Depot>()
+        .Catalog<Forklift>());
 
     private static Nomenclature Lens() => new()
     {
@@ -1555,6 +1562,269 @@ public sealed class CatalogSqlBuilderTests
         Assert.EndsWith("SELECT 1 FROM \"above\" WHERE \"id\" = @p0) AS \"cycle\"", owned.Text);
     }
 
+    [Fact]
+    public void A_predefined_element_is_read_by_its_name()
+    {
+        using var store = CreateStore();
+
+        var statement = store.Sql.GetPredefined<Currency>("Usd");
+
+        Assert.Equal($"""
+            SELECT "id", "code", "description", "deletion_mark", "predefined", {Version}
+            FROM "cat"."currencies"
+            WHERE "predefined" = @p0
+            """, statement.Text);
+        Assert.Equal(["Usd"], statement.Parameters.Select(parameter => parameter.Value).ToArray());
+    }
+
+    [Fact]
+    public void A_name_that_no_declaration_of_the_class_answers_is_refused_before_the_database_is_touched()
+    {
+        using var store = CreateStore();
+
+        Assert.Equal(
+            "The catalog 'currencies' has no predefined element named 'Uds': its predefined elements are 'Usd' and 'Eur'.",
+            Assert.Throws<InvalidOperationException>(() => store.Sql.GetPredefined<Currency>("Uds")).Message);
+        Assert.Equal(
+            "The catalog 'countries' has no predefined elements: declare them in '" + typeof(Country).FullName + "' with [Predefined].",
+            Assert.Throws<InvalidOperationException>(() => store.Sql.GetPredefined<Country>("Any")).Message);
+    }
+
+    [Fact]
+    public void The_predefined_elements_stored_are_read_and_their_write_is_locked()
+    {
+        using var store = CreateStore();
+        var catalog = store.Model.GetCatalog<Currency>();
+
+        Assert.Equal("""
+            SELECT "predefined", "id"
+            FROM "cat"."currencies"
+            WHERE "predefined" IS NOT NULL
+            ORDER BY "predefined"
+            """, store.Sql.StoredPredefined(catalog).Text);
+        Assert.Equal(
+            "SELECT pg_advisory_xact_lock(hashtextextended('cat.currencies|predefined', 0))",
+            store.Sql.LockPredefined(catalog).Text);
+    }
+
+    [Fact]
+    public void A_level_of_predefined_elements_is_inserted_as_a_set_with_their_names()
+    {
+        using var store = CreateStore();
+        var elements = new[]
+        {
+            new Currency { Id = Id, Code = "USD", Description = "US dollar", Predefined = "Usd" },
+            new Currency { Id = Other, Code = "EUR", Predefined = "Eur" },
+        };
+
+        var statement = store.Sql.InsertMany(store.Model.GetCatalog<Currency>(), elements);
+
+        // The name is a column of the set like any other: only a write of the predefined elements gives the elements one.
+        Assert.Equal($"""
+            WITH "set" AS (
+                SELECT * FROM unnest(@p0, @p1, @p2, @p3) AS "source" ("id", "code", "description", "predefined")
+            ),
+            "checked" AS (
+                SELECT "id", "code", "description", "predefined", (
+                    NOT EXISTS (SELECT 1 FROM "cat"."currencies" "stored" WHERE "stored"."id" = "set"."id")
+                    AND NOT EXISTS (SELECT 1 FROM "cat"."currencies" "stored" WHERE "stored"."code" IS NOT DISTINCT FROM "set"."code")
+                ) AS "ok"
+                FROM "set"
+            )
+            INSERT INTO "cat"."currencies" ("id", "code", "description", "deletion_mark", "predefined")
+            SELECT "id", "code", "description", false, "predefined"
+            FROM "checked"
+            WHERE (SELECT bool_and("ok") FROM "checked")
+            RETURNING "id", ("xmin"::text)::bigint
+            """, statement.Text);
+        Assert.Equal(new[] { Id, Other }, (Guid[]?)statement.Parameters[0].Value);
+        Assert.Equal(new[] { "Usd", "Eur" }, (string[]?)statement.Parameters[3].Value);
+    }
+
+    [Fact]
+    public void An_insert_stores_no_name_and_an_update_never_writes_the_column()
+    {
+        using var store = CreateStore();
+        var catalog = store.Model.GetCatalog<Currency>();
+        var element = new Currency { Id = Id, Code = "GBP", Description = "Pound", Predefined = "Gbp", Version = Read };
+        InfobaseSession.Prepare(catalog, element, inserting: true);
+
+        var insert = store.Sql.Insert(catalog, element);
+
+        Assert.Equal($"""
+            INSERT INTO "cat"."currencies" ("id", "code", "description", "deletion_mark", "predefined")
+            VALUES
+                (@p0, @p1, @p2, false, @p3)
+            {Returning}
+            """, insert.Text);
+        Assert.Equal(DBNull.Value, insert.Parameters[3].Value);
+        Assert.Null(element.Predefined);
+
+        // The element carries the name it was read with, and the update leaves the column alone.
+        element.Predefined = "Gbp";
+        Assert.Equal($"""
+            UPDATE "cat"."currencies" AS "stored"
+            SET "code" = @p0, "description" = @p1
+            WHERE "stored"."id" = @p2
+              AND ("stored"."xmin"::text)::bigint = @p3
+            {Returning}
+            """, store.Sql.Update(catalog, element).Text);
+        Assert.DoesNotContain("\"predefined\"", store.Sql.UpdateMany(catalog, [element]).Text);
+    }
+
+    [Fact]
+    public void A_predefined_element_is_never_deleted_alone_or_in_a_set()
+    {
+        using var store = CreateStore();
+        var catalog = store.Model.GetCatalog<Currency>();
+
+        Assert.Equal("""
+            DELETE FROM "cat"."currencies" WHERE "id" = @p0 AND ("xmin"::text)::bigint = @p1
+                AND "predefined" IS NULL
+            """, store.Sql.Delete(catalog, Id, Read).Text);
+        Assert.Equal($"""
+            WITH "set" AS (
+                SELECT * FROM unnest(@p0, @p1) AS "source" ("id", "version")
+            ),
+            "checked" AS (
+                SELECT "id", "version", (
+                    EXISTS (SELECT 1 FROM "cat"."currencies" WHERE "id" = "set"."id")
+                    AND ("set"."version" = 0 OR EXISTS (SELECT 1 FROM "cat"."currencies" WHERE "id" = "set"."id" AND ("xmin"::text)::bigint = "set"."version"))
+                    AND NOT EXISTS (SELECT 1 FROM "cat"."currencies" WHERE "id" = "set"."id" AND "predefined" IS NOT NULL)
+                ) AS "ok"
+                FROM "set"
+            ),
+            "deleted" AS (
+                DELETE FROM "cat"."currencies"
+                WHERE "id" IN (SELECT "id" FROM "checked")
+                  AND (SELECT bool_and("ok") FROM "checked")
+                RETURNING "id"
+            )
+            SELECT "id" FROM "deleted"
+            """, store.Sql.DeleteMany(catalog, [(Id, 0L), (Other, Read)]).Text);
+    }
+
+    [Fact]
+    public void The_owner_of_a_predefined_element_is_not_deleted_however_deep_it_is_owned()
+    {
+        using var store = CreateStore();
+
+        // The delete would take the elements of the catalogs the element owns with it: none of them may be predefined.
+        Assert.Equal("""
+            DELETE FROM "cat"."vehicles" WHERE "id" = @p0
+                AND "predefined" IS NULL
+                AND NOT EXISTS (SELECT 1 FROM "cat"."treads" WHERE "owner" IN (
+                    SELECT "id" FROM "cat"."wheels" WHERE "owner" = @p0
+                ) AND "predefined" IS NOT NULL)
+                AND NOT EXISTS (SELECT 1 FROM "cat"."wheels" WHERE "owner" = @p0 AND "predefined" IS NOT NULL)
+            """, store.Sql.Delete(store.Model.GetCatalog<Vehicle>(), Id).Text);
+        Assert.Contains("""
+                    AND NOT EXISTS (SELECT 1 FROM "cat"."treads" WHERE "owner" IN (
+                        SELECT "id" FROM "cat"."wheels" WHERE "owner" = "set"."id"
+                    ) AND "predefined" IS NOT NULL)
+                    AND NOT EXISTS (SELECT 1 FROM "cat"."wheels" WHERE "owner" = "set"."id" AND "predefined" IS NOT NULL)
+                ) AS "ok"
+            """, store.Sql.DeleteMany(store.Model.GetCatalog<Vehicle>(), [(Id, 0L)]).Text);
+    }
+
+    [Fact]
+    public void A_mark_reaches_no_predefined_element()
+    {
+        using var store = CreateStore();
+        var model = store.Model;
+
+        // The element itself: a flat catalog keeps its seed to the id.
+        var own = store.Sql.SetDeletionMark(model.GetCatalog<Currency>(), Id, mark: true, version: Read);
+        Assert.Equal("""
+            UPDATE "cat"."currencies" SET "deletion_mark" = @p2
+            WHERE "id" IN (
+                SELECT "id" FROM "cat"."currencies" WHERE "id" = @p0 AND ("xmin"::text)::bigint = @p1 AND "predefined" IS NULL
+            )
+            """, Assert.Single(own).Text);
+
+        // What is under it: the tree carries the names, and nothing is written when one is among its rows.
+        var under = store.Sql.SetDeletionMark(model.GetCatalog<Category>(), Id, mark: false);
+        Assert.Equal($"""
+            WITH RECURSIVE "tree" AS (
+                SELECT "id", "predefined" FROM "cat"."categories" WHERE "id" = @p0 AND "predefined" IS NULL
+                UNION ALL
+                SELECT "element"."id", "element"."predefined" FROM "cat"."categories" "element" JOIN "tree" ON "element"."parent" = "tree"."id"
+            ) CYCLE "id" SET "visited" TO true DEFAULT false USING "trail"
+            UPDATE "cat"."categories" SET "deletion_mark" = @p1
+            WHERE "id" IN (SELECT "id" FROM "tree" WHERE NOT "visited")
+              AND NOT EXISTS (SELECT 1 FROM "tree" WHERE "predefined" IS NOT NULL)
+            """, under[0].Text);
+        Assert.Equal(new object?[] { Id, false }, under[0].Parameters.Select(parameter => parameter.Value).ToArray());
+
+        // What it owns: the first statement looks for a predefined element in the catalogs the element owns, as they get their mark from the statements after.
+        var owns = store.Sql.SetDeletionMark(model.GetCatalog<Vehicle>(), Id, mark: true);
+        Assert.Equal("""
+            UPDATE "cat"."vehicles" SET "deletion_mark" = @p1
+            WHERE "id" IN (
+                SELECT "id" FROM "cat"."vehicles" WHERE "id" = @p0 AND "predefined" IS NULL
+                      AND NOT EXISTS (SELECT 1 FROM "cat"."treads" WHERE "owner" IN (
+                          SELECT "id" FROM "cat"."wheels" WHERE "owner" = @p0
+                      ) AND "predefined" IS NOT NULL)
+                      AND NOT EXISTS (SELECT 1 FROM "cat"."wheels" WHERE "owner" = @p0 AND "predefined" IS NOT NULL)
+            )
+            """, owns[0].Text);
+        Assert.Equal(3, owns.Count);
+
+        // Both, and what it owns under it: the owned elements are looked for under the element and everything under it.
+        var both = store.Sql.SetDeletionMark(model.GetCatalog<Depot>(), Id, mark: true);
+        Assert.Equal("""
+            WITH RECURSIVE "tree" AS (
+                SELECT "id", "predefined" FROM "cat"."depots" WHERE "id" = @p0 AND "predefined" IS NULL
+                  AND NOT EXISTS (SELECT 1 FROM "cat"."forklifts" WHERE "owner" IN (
+                      WITH RECURSIVE "owners" AS (
+                          SELECT "id" FROM "cat"."depots" WHERE "id" = @p0
+                          UNION ALL
+                          SELECT "element"."id" FROM "cat"."depots" "element" JOIN "owners" ON "element"."parent" = "owners"."id"
+                      ) CYCLE "id" SET "visited" TO true DEFAULT false USING "trail"
+                      SELECT "id" FROM "owners" WHERE NOT "visited"
+                  ) AND "predefined" IS NOT NULL)
+                UNION ALL
+                SELECT "element"."id", "element"."predefined" FROM "cat"."depots" "element" JOIN "tree" ON "element"."parent" = "tree"."id"
+            ) CYCLE "id" SET "visited" TO true DEFAULT false USING "trail"
+            UPDATE "cat"."depots" SET "deletion_mark" = @p1
+            WHERE "id" IN (SELECT "id" FROM "tree" WHERE NOT "visited")
+              AND NOT EXISTS (SELECT 1 FROM "tree" WHERE "predefined" IS NOT NULL)
+            """, both[0].Text);
+    }
+
+    [Fact]
+    public void The_reasons_of_a_refused_delete_or_mark_name_the_predefined_element_in_the_way()
+    {
+        using var store = CreateStore();
+        var model = store.Model;
+
+        // The name as the row stores it, and NULL when the element is not predefined.
+        Assert.Equal(
+            "SELECT EXISTS (SELECT 1 FROM \"cat\".\"currencies\" WHERE \"id\" = @p0) AS \"stored\", "
+            + "(SELECT \"predefined\" FROM \"cat\".\"currencies\" WHERE \"id\" = @p0) AS \"predefined\"",
+            store.Sql.RowRefusals(model.GetCatalog<Currency>(), Id).Text);
+
+        // A delete takes what the element owns with it; in a hierarchical catalog a mark also reaches what is under it.
+        var owns = store.Sql.RowRefusals(model.GetCatalog<Vehicle>(), Id).Text;
+        Assert.EndsWith(
+            "(SELECT \"predefined\" FROM \"cat\".\"vehicles\" WHERE \"id\" = @p0) AS \"predefined\", "
+            + "(EXISTS (SELECT 1 FROM \"cat\".\"treads\" WHERE \"owner\" IN (\n    SELECT \"id\" FROM \"cat\".\"wheels\" WHERE \"owner\" = @p0\n) "
+            + "AND \"predefined\" IS NOT NULL) OR EXISTS (SELECT 1 FROM \"cat\".\"wheels\" WHERE \"owner\" = @p0 AND \"predefined\" IS NOT NULL)) AS \"owns_predefined\"",
+            owns);
+        var under = store.Sql.RowRefusals(model.GetCatalog<Category>(), Id).Text;
+        Assert.Contains("(EXISTS (WITH RECURSIVE \"under\" AS (\n    SELECT \"id\", \"predefined\" FROM \"cat\".\"categories\" WHERE \"id\" = @p0", under);
+        Assert.EndsWith("SELECT 1 FROM \"under\" WHERE \"predefined\" IS NOT NULL)) AS \"reaches_predefined\"", under);
+        Assert.Contains(" AS \"owns_predefined\"", store.Sql.RowRefusals(model.GetCatalog<Depot>(), Id).Text);
+        Assert.Contains(" AS \"reaches_predefined\"", store.Sql.RowRefusals(model.GetCatalog<Depot>(), Id).Text);
+
+        // A set answers one row per element, and a catalog out of the way answers no flag at all.
+        Assert.Contains(
+            "    (SELECT \"predefined\" FROM \"cat\".\"vehicles\" WHERE \"id\" = \"set\".\"id\") AS \"predefined\",\n",
+            store.Sql.RowRefusals(model.GetCatalog<Vehicle>(), [(Id, 0L)]).Text);
+        Assert.DoesNotContain("predefined", store.Sql.RowRefusals(model.GetCatalog<Nomenclature>(), Id).Text);
+        Assert.DoesNotContain("predefined", store.Sql.RowRefusals(model.GetCatalog<Partner>(), Id).Text);
+    }
+
     [Catalog("bare", DescriptionLength = 0)]
     private sealed class Bare : CatalogElement
     {
@@ -1575,5 +1845,28 @@ public sealed class CatalogSqlBuilderTests
     [Catalog("terse", Hierarchy = CatalogHierarchy.GroupsAndElements, CodeLength = 5, DescriptionLength = 0)]
     private sealed class Terse : CatalogElement
     {
+    }
+
+    // A third level under the vehicles: the vehicles own the wheels, the wheels the treads, and the front wheel owns a predefined tread.
+    [Catalog("treads", Owner = typeof(Wheel))]
+    private sealed class Tread : CatalogElement
+    {
+        [Predefined(Owner = nameof(Wheel.Front))]
+        public static Tread Summer => new();
+    }
+
+    // Depots in groups and elements, with a predefined group that owns a predefined forklift.
+    [Catalog("depots", Hierarchy = CatalogHierarchy.GroupsAndElements)]
+    private sealed class Depot : CatalogElement
+    {
+        [Predefined]
+        public static Depot North => new() { IsGroup = true, Description = "North" };
+    }
+
+    [Catalog("forklifts", Owner = typeof(Depot))]
+    private sealed class Forklift : CatalogElement
+    {
+        [Predefined(Owner = nameof(Depot.North))]
+        public static Forklift One => new();
     }
 }

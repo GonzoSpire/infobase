@@ -122,6 +122,7 @@ public sealed class CreateScriptTests
             .Catalog<Package>()
             .Catalog<Contract>());
 
+        // The column of the names stands on every table, and the tables here declare no predefined element: the index of the names is theirs alone.
         Assert.Equal("""
             CREATE SCHEMA IF NOT EXISTS "reg";
             CREATE TABLE IF NOT EXISTS "reg"."settings" (
@@ -137,6 +138,7 @@ public sealed class CreateScriptTests
                 "parent" uuid,
                 "is_group" boolean NOT NULL,
                 "deletion_mark" boolean NOT NULL,
+                "predefined" text,
                 "article" text,
                 "default_unit" uuid,
                 "service" boolean,
@@ -150,6 +152,7 @@ public sealed class CreateScriptTests
                 "description" varchar(150),
                 "owner" uuid,
                 "deletion_mark" boolean NOT NULL,
+                "predefined" text,
                 "factor" numeric,
                 CONSTRAINT "pk_units" PRIMARY KEY ("id")
             );
@@ -161,6 +164,7 @@ public sealed class CreateScriptTests
                 "description" varchar(150),
                 "parent" uuid,
                 "deletion_mark" boolean NOT NULL,
+                "predefined" text,
                 "due" date,
                 CONSTRAINT "pk_jobs" PRIMARY KEY ("id")
             );
@@ -170,6 +174,7 @@ public sealed class CreateScriptTests
                 "id" uuid NOT NULL,
                 "description" varchar(150),
                 "deletion_mark" boolean NOT NULL,
+                "predefined" text,
                 CONSTRAINT "pk_countries" PRIMARY KEY ("id")
             );
             CREATE TABLE IF NOT EXISTS "cat"."partners" (
@@ -177,6 +182,7 @@ public sealed class CreateScriptTests
                 "code" varchar(9),
                 "description" varchar(150),
                 "deletion_mark" boolean NOT NULL,
+                "predefined" text,
                 "manager_id" uuid,
                 CONSTRAINT "pk_partners" PRIMARY KEY ("id")
             );
@@ -186,6 +192,7 @@ public sealed class CreateScriptTests
                 "description" varchar(150),
                 "owner" uuid,
                 "deletion_mark" boolean NOT NULL,
+                "predefined" text,
                 "pieces" integer,
                 CONSTRAINT "pk_packages" PRIMARY KEY ("id")
             );
@@ -198,6 +205,7 @@ public sealed class CreateScriptTests
                 "is_group" boolean NOT NULL,
                 "owner" uuid,
                 "deletion_mark" boolean NOT NULL,
+                "predefined" text,
                 "signed" date,
                 CONSTRAINT "pk_contracts" PRIMARY KEY ("id")
             );
@@ -224,10 +232,30 @@ public sealed class CreateScriptTests
             """, store.Sql.CreateScript());
         Assert.Contains("""
                 "deletion_mark" boolean NOT NULL,
+                "predefined" text,
                 "kind" integer,
                 "delivery" smallint,
                 CONSTRAINT "pk_offers" PRIMARY KEY ("id")
             """, store.Sql.CreateScript());
+    }
+
+    [Fact]
+    public void Predefined_elements_add_the_index_of_their_names_to_the_script_alone()
+    {
+        static string Script(Type catalog) => new InfobaseStore(options => options
+            .WithConnectionString("Host=localhost")
+            .Catalog(catalog)).Sql.CreateScript();
+
+        // The column stands on every table alike, and the index alone stands where a name can be: the elements themselves are written by EnsureCreatedAsync, and not by the script.
+        const string index = "CREATE UNIQUE INDEX IF NOT EXISTS \"ux_currencies_predef\" ON \"cat\".\"currencies\" (\"predefined\") WHERE \"predefined\" IS NOT NULL;\n";
+        Assert.Contains(index, Script(typeof(Currency)));
+        Assert.Equal(Script(typeof(Currency)).Replace(index, string.Empty, StringComparison.Ordinal), Script(typeof(CodeOnlyCurrency)));
+    }
+
+    // The same catalog as the currencies of the samples, without predefined elements.
+    [Catalog("currencies", CodeLength = 3)]
+    private sealed class CodeOnlyCurrency : CatalogElement
+    {
     }
 
     [Fact]

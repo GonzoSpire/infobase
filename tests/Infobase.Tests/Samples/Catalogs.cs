@@ -108,3 +108,56 @@ public sealed class Offer : CatalogElement
     [Requisite]
     public DeliveryWay? Delivery { get; set; }
 }
+
+/// <summary>
+/// Currencies: a flat catalog with a code of 3 characters and two predefined elements, declared
+/// in the class and written where they are absent.
+/// </summary>
+[Catalog("currencies", CodeLength = 3)]
+public sealed class Currency : CatalogElement
+{
+    [Predefined]
+    public static Currency Usd => new() { Code = "USD", Description = "US dollar" };
+
+    [Predefined]
+    public static Currency Eur => new() { Code = "EUR", Description = "Euro" };
+}
+
+/// <summary>
+/// Categories in groups and elements, with a code of 4 characters: a predefined group and a
+/// predefined element under it.
+/// </summary>
+[Catalog("categories", Hierarchy = CatalogHierarchy.GroupsAndElements, CodeLength = 4)]
+public sealed class Category : CatalogElement
+{
+    [Predefined]
+    public static Category Office => new() { IsGroup = true, Description = "Office" };
+
+    [Predefined(Parent = nameof(Office))]
+    public static Category Paper => new() { Code = "0001", Description = "Paper" };
+}
+
+/// <summary>
+/// Vehicles: a flat catalog with a code of 5 characters and a predefined element, which owns a
+/// predefined wheel.
+/// </summary>
+[Catalog("vehicles", CodeLength = 5)]
+public sealed class Vehicle : CatalogElement
+{
+    [Requisite]
+    public int Axes { get; set; }
+
+    [Predefined]
+    public static Vehicle Truck => new() { Code = "TRUCK", Description = "Truck", Axes = 3 };
+}
+
+/// <summary>
+/// Wheels of a vehicle: owned by the vehicles, with a code of 4 characters unique within the
+/// owner and numbered by the library, and a predefined wheel of the truck declared without a code.
+/// </summary>
+[Catalog("wheels", Owner = typeof(Vehicle), CodeLength = 4, CodeSeries = CodeSeries.WithinOwner, Autonumbering = true)]
+public sealed class Wheel : CatalogElement
+{
+    [Predefined(Owner = nameof(Vehicle.Truck))]
+    public static Wheel Front => new() { Description = "Front" };
+}

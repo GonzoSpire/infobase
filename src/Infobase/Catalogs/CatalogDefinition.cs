@@ -3,8 +3,8 @@ using System.Reflection;
 namespace Infobase.Catalogs;
 
 /// <summary>
-/// One catalog of a model: its element class, its table, its requisites and the rules of its
-/// elements.
+/// One catalog of a model: its element class, its table, its requisites, its predefined
+/// elements and the rules of its elements.
 /// </summary>
 public sealed class CatalogDefinition : IMappedType
 {
@@ -19,7 +19,8 @@ public sealed class CatalogDefinition : IMappedType
         int descriptionLength,
         CodeSeries codeSeries,
         bool autonumbering,
-        IReadOnlyList<CatalogField> requisites)
+        IReadOnlyList<CatalogField> requisites,
+        IReadOnlyList<PredefinedElement> predefined)
     {
         ElementType = elementType;
         Name = name;
@@ -30,6 +31,7 @@ public sealed class CatalogDefinition : IMappedType
         CodeSeries = codeSeries;
         HasAutonumbering = autonumbering;
         Requisites = requisites;
+        Predefined = predefined;
 
         var columns = new List<string> { "id" };
         if (HasCode)
@@ -58,6 +60,13 @@ public sealed class CatalogDefinition : IMappedType
         }
 
         columns.Add("deletion_mark");
+
+        // The table of every catalog has the column, so that declarations can come later: the statements of a catalog name it from its first declaration on.
+        if (HasPredefined)
+        {
+            columns.Add("predefined");
+        }
+
         Columns = [.. columns, .. requisites.Select(field => field.ColumnName)];
     }
 
@@ -113,8 +122,18 @@ public sealed class CatalogDefinition : IMappedType
     public IReadOnlyList<CatalogField> Requisites { get; }
 
     /// <summary>
+    /// The predefined elements the element class declares, by static properties marked with
+    /// <see cref="PredefinedAttribute"/>, in the order of their declaration.
+    /// </summary>
+    public IReadOnlyList<PredefinedElement> Predefined { get; }
+
+    /// <summary>Whether the catalog declares predefined elements, and so stores their names.</summary>
+    public bool HasPredefined => Predefined.Count > 0;
+
+    /// <summary>
     /// The columns every statement selects or inserts: the standard ones the catalog stores,
-    /// then the requisites.
+    /// the name of a predefined element among them from the first declaration on, then the
+    /// requisites.
     /// </summary>
     public IReadOnlyList<string> Columns { get; }
 

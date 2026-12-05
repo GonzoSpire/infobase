@@ -49,15 +49,28 @@ public sealed class InfobaseStore : IDisposable, IAsyncDisposable
     /// <summary>
     /// Creates the schemas and the tables of the registers and the catalogs where they do not exist
     /// yet, with the row-level security of their tenants when the store keeps them. Adds nothing
-    /// to a table that exists.
+    /// to a table that exists. In a store that keeps no tenants it writes the predefined elements
+    /// that are absent, as <see cref="InfobaseSession.WritePredefinedAsync"/> does; in a store that
+    /// keeps tenants they are rows of a tenant, and the application writes them when it creates one.
+    /// A catalog that declares predefined elements on a table made before their column, which nothing
+    /// adds to a table, is refused by PostgreSQL until the application adds the column: the script
+    /// then makes the index of the names itself.
     /// </summary>
     public async Task EnsureCreatedAsync(CancellationToken cancellationToken = default)
     {
-        await using var connection = await _dataSource.OpenConnectionAsync(cancellationToken);
-        await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
-        await using var command = new NpgsqlCommand(Sql.CreateScript(), connection, transaction);
-        await command.ExecuteNonQueryAsync(cancellationToken);
-        await transaction.CommitAsync(cancellationToken);
+        await using (var connection = await _dataSource.OpenConnectionAsync(cancellationToken))
+        await using (var transaction = await connection.BeginTransactionAsync(cancellationToken))
+        await using (var command = new NpgsqlCommand(Sql.CreateScript(), connection, transaction))
+        {
+            await command.ExecuteNonQueryAsync(cancellationToken);
+            await transaction.CommitAsync(cancellationToken);
+        }
+
+        if (Tenancy is null && Model.Catalogs.Any(catalog => catalog.HasPredefined))
+        {
+            await using var session = await OpenSessionAsync(cancellationToken);
+            await session.WritePredefinedAsync(cancellationToken);
+        }
     }
 
     /// <summary>
