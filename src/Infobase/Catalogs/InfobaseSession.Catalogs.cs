@@ -371,6 +371,55 @@ public sealed partial class InfobaseSession
         }, cancellationToken);
     }
 
+    /// <summary>
+    /// Moves an element of a hierarchical catalog under another parent, or to the root, and
+    /// everything under it moves with it: the element alone is written, by its id, and what is
+    /// under it keeps its parent and the version of its row, as in 1C:Enterprise. Nothing else of
+    /// the element is read or written: not its code, its description, its owner or its
+    /// requisites. A version other than zero makes the move refuse the element when the stored
+    /// one is of another version, as an update does. The statement itself checks the parent, so
+    /// nothing is written when the parent is missing, is no group where only a group can stand
+    /// above, has another owner in an owned catalog, or is the element itself or below it.
+    /// </summary>
+    /// <typeparam name="T">Element class of the catalog.</typeparam>
+    /// <param name="id">Id of the element.</param>
+    /// <param name="parent">The new parent of the element; null moves it to the root.</param>
+    /// <param name="version">The version of the element as it was read, or zero not to check it.</param>
+    /// <param name="cancellationToken">Cancels the move.</param>
+    /// <exception cref="InvalidOperationException">
+    /// The catalog is not hierarchical. Nothing is written: the element is not stored or is of
+    /// another version than the one given, the parent cannot stand above it, or the code of the
+    /// element is not unique among the elements of the new parent in a catalog whose codes are
+    /// unique within the parent.
+    /// </exception>
+    public async Task MoveAsync<T>(Guid id, Guid? parent, long version = 0, CancellationToken cancellationToken = default)
+        where T : CatalogElement
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        var catalog = _store.Model.GetCatalog(typeof(T));
+
+        // The statement is built before the transaction opens, so that a flat catalog is refused before the database is touched.
+        var statement = _store.Sql.Move(catalog, id, parent, version);
+
+        // The transaction is the session's or the caller's: an error of the database aborts it.
+        var inTransaction = Transaction is not null;
+        await RunInTransactionAsync(async token =>
+        {
+            try
+            {
+                if (await ExecuteRowsAsync(statement, token) == 0)
+                {
+                    var flags = await ReadFlagsAsync(_store.Sql.MoveRefusals(catalog, id, parent, version), token);
+                    throw MoveRefusal(catalog, id, parent, flags);
+                }
+            }
+            catch (PostgresException exception) when (exception.SqlState == UniqueViolation)
+            {
+                throw NotUniqueOfMove(catalog, id, parent, exception, inTransaction);
+            }
+        }, cancellationToken);
+    }
+
     /// <summary>The element of a catalog with the id, or null when there is none.</summary>
     public async Task<T?> GetAsync<T>(Guid id, CancellationToken cancellationToken = default)
         where T : CatalogElement
@@ -951,21 +1000,9 @@ public sealed partial class InfobaseSession
                 + $"and cannot become {(element.IsGroup ? "a group" : "an element")}: the kind of a stored element cannot change.";
         }
 
-        if (flags.ContainsKey("parent_exists") && !Flag(flags, "parent_exists"))
+        if (StandsAbove(catalog, element.Id, element.Parent, flags) is { } stands)
         {
-            return $"The parent '{element.Parent}' of the element '{element.Id}' is not an element of the catalog '{catalog.Name}'.";
-        }
-
-        if (flags.ContainsKey("parent_is_group") && !Flag(flags, "parent_is_group"))
-        {
-            return $"The parent '{element.Parent}' of the element '{element.Id}' is not a group of the catalog '{catalog.Name}': "
-                + "only a group can be a parent there.";
-        }
-
-        if (Flag(flags, "cycle"))
-        {
-            return $"The parent '{element.Parent}' of the element '{element.Id}' is the element itself or below it in the catalog "
-                + $"'{catalog.Name}': an element cannot be its own ancestor.";
+            return stands;
         }
 
         if (flags.ContainsKey("owner_exists") && !Flag(flags, "owner_exists"))
@@ -973,10 +1010,9 @@ public sealed partial class InfobaseSession
             return $"The owner '{element.Owner}' of the element '{element.Id}' is not an element of the catalog '{catalog.Owner!.Name}'.";
         }
 
-        if (flags.ContainsKey("parent_owner") && !Flag(flags, "parent_owner"))
+        if (ParentOfAnotherOwner(catalog, element.Id, element.Parent, flags) is { } anotherOwner)
         {
-            return $"The parent '{element.Parent}' of the element '{element.Id}' has another owner in the catalog '{catalog.Name}': "
-                + "an element and its parent have one owner.";
+            return anotherOwner;
         }
 
         if (Flag(flags, "children_of_another_owner"))
@@ -1022,6 +1058,48 @@ public sealed partial class InfobaseSession
         return refused.Count > 0
             ? new CatalogWriteException(catalog.Name, set.Count, refused)
             : new InvalidOperationException($"The set was not written to the catalog '{catalog.Name}'.");
+    }
+
+    // The first check that fails among those by which a parent stands above an element: it is stored, it is a group where only a group can stand, and it is not the element itself or below it. Null when every one passes or none applies.
+    private static string? StandsAbove(CatalogDefinition catalog, Guid id, Guid? parent, Dictionary<string, object> flags)
+    {
+        if (flags.ContainsKey("parent_exists") && !Flag(flags, "parent_exists"))
+        {
+            return $"The parent '{parent}' of the element '{id}' is not an element of the catalog '{catalog.Name}'.";
+        }
+
+        if (flags.ContainsKey("parent_is_group") && !Flag(flags, "parent_is_group"))
+        {
+            return $"The parent '{parent}' of the element '{id}' is not a group of the catalog '{catalog.Name}': "
+                + "only a group can be a parent there.";
+        }
+
+        return Flag(flags, "cycle")
+            ? $"The parent '{parent}' of the element '{id}' is the element itself or below it in the catalog "
+                + $"'{catalog.Name}': an element cannot be its own ancestor."
+            : null;
+    }
+
+    // Whether the parent of an element has another owner, which an owned catalog refuses: null when it has the owner of the element.
+    private static string? ParentOfAnotherOwner(CatalogDefinition catalog, Guid id, Guid? parent, Dictionary<string, object> flags) =>
+        flags.ContainsKey("parent_owner") && !Flag(flags, "parent_owner")
+            ? $"The parent '{parent}' of the element '{id}' has another owner in the catalog '{catalog.Name}': "
+                + "an element and its parent have one owner."
+            : null;
+
+    // The failure that made a move answer no row: the element is gone, was changed since it was read, or the parent cannot stand above it.
+    private static InvalidOperationException MoveRefusal(CatalogDefinition catalog, Guid id, Guid? parent, Dictionary<string, object> flags)
+    {
+        if (GoneOrChanged(catalog, id, flags) is { } gone)
+        {
+            return gone;
+        }
+
+        // The statement wrote no row, and when every check passes now it was refused for what the database no longer shows.
+        return new InvalidOperationException(
+            StandsAbove(catalog, id, parent, flags)
+            ?? ParentOfAnotherOwner(catalog, id, parent, flags)
+            ?? $"The element '{id}' was not moved in the catalog '{catalog.Name}'.");
     }
 
     // The reasons of a set of rows that the delete did not delete.
@@ -1124,14 +1202,39 @@ public sealed partial class InfobaseSession
         return new InvalidOperationException(message, exception);
     }
 
+    /// <summary>
+    /// A violation of the index of the code series by a move, as a sentence: the codes of the
+    /// catalog are unique within the parent, and the code of the element is taken under the new
+    /// one. The code is not read, as the statement writes the parent alone. In the transaction
+    /// of the session or of the caller the violation aborted the transaction, and the sentence says so.
+    /// </summary>
+    private static InvalidOperationException NotUniqueOfMove(CatalogDefinition catalog, Guid id, Guid? parent, PostgresException exception, bool inTransaction)
+    {
+        var message = exception.ConstraintName == "ux_" + catalog.Name + "_code"
+            ? $"The code of the element '{id}' of the catalog '{catalog.Name}' is not unique {WithinParent(catalog, parent)}."
+            : $"The element '{id}' of the catalog '{catalog.Name}' was not moved: it is refused by the constraint '{exception.ConstraintName}' of its table.";
+
+        // An error of the database aborts a transaction: only a rollback can follow, and the sentence says so.
+        if (inTransaction)
+        {
+            message += " The transaction is aborted: roll it back.";
+        }
+
+        return new InvalidOperationException(message, exception);
+    }
+
     // Where the codes of a catalog are unique, for the message of a code that is not.
     private static string Scope(CatalogDefinition catalog, CatalogElement element) => catalog.CodeSeries switch
     {
         CodeSeries.WithinOwner => $"among the elements of the owner '{element.Owner}' in the catalog '{catalog.Name}'",
-        CodeSeries.WithinParent when element.Parent is { } parent => $"among the elements of the parent '{parent}' in the catalog '{catalog.Name}'",
-        CodeSeries.WithinParent => $"among the elements of the root of the catalog '{catalog.Name}'",
+        CodeSeries.WithinParent => WithinParent(catalog, element.Parent),
         _ => $"in the catalog '{catalog.Name}'",
     };
+
+    // Where the codes of the series WithinParent are unique: under the parent of the element, or at the root.
+    private static string WithinParent(CatalogDefinition catalog, Guid? parent) => parent is { } above
+        ? $"among the elements of the parent '{above}' in the catalog '{catalog.Name}'"
+        : $"among the elements of the root of the catalog '{catalog.Name}'";
 
     private static bool Flag(Dictionary<string, object> flags, string column) =>
         flags.TryGetValue(column, out var value) && value is true;

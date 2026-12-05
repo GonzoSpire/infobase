@@ -281,6 +281,36 @@ public sealed class TenancyTests(PostgresFixture fixture) : IAsyncLifetime
     }
 
     [Fact]
+    public async Task A_tenant_moves_an_element_under_a_parent_of_its_own_alone()
+    {
+        Assert.SkipUnless(fixture.Available, "PostgreSQL is not available");
+        await using var store = CreateStore();
+        var first = Guid.NewGuid();
+        var second = Guid.NewGuid();
+        var lenses = new TenantNomenclature { Id = Guid.NewGuid(), Code = "00000000001", Description = "Lenses", IsGroup = true };
+        var filters = new TenantNomenclature { Id = Guid.NewGuid(), Code = "00000000002", Description = "Filters", IsGroup = true };
+        await InTenantAsync(store, first, session => session.InsertManyAsync([lenses, filters], Ct));
+        var lens = new TenantNomenclature { Id = Guid.NewGuid(), Code = "00000000003", Description = "Lens 50mm", Parent = lenses.Id };
+        await InTenantAsync(store, first, session => session.InsertAsync(lens, Ct));
+
+        // A group of another tenant, which the policy of the column keeps out of the first one.
+        var foreign = new TenantNomenclature { Id = Guid.NewGuid(), Code = "00000000004", Description = "Foreign", IsGroup = true };
+        await InTenantAsync(store, second, session => session.InsertAsync(foreign, Ct));
+
+        await InTenantAsync(store, first, session => session.MoveAsync<TenantNomenclature>(lens.Id, filters.Id, cancellationToken: Ct));
+
+        Assert.Equal(filters.Id, await InTenantAsync(store, first, async session => (await session.GetAsync<TenantNomenclature>(lens.Id, Ct))!.Parent));
+
+        // A group of another tenant is no parent to move under, and the element stays where it was.
+        var error = await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            InTenantAsync(store, first, session => session.MoveAsync<TenantNomenclature>(lens.Id, foreign.Id, cancellationToken: Ct)));
+
+        Assert.Contains($"The parent '{foreign.Id}' of the element '{lens.Id}'", error.Message);
+        Assert.Contains("is not an element of the catalog 'tenant_nomenclature'", error.Message);
+        Assert.Equal(filters.Id, await InTenantAsync(store, first, async session => (await session.GetAsync<TenantNomenclature>(lens.Id, Ct))!.Parent));
+    }
+
+    [Fact]
     public async Task Tenants_number_their_codes_apart()
     {
         Assert.SkipUnless(fixture.Available, "PostgreSQL is not available");

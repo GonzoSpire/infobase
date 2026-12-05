@@ -129,6 +129,9 @@ The `DeletionMark` of an element, set and cleared by `SetDeletionMarkAsync` for 
 **Version**:
 The `Version` of an element: what tells the element as it was read from the same element changed since. It is read with the element, set by an insert and an update, and required by an update: a write refuses an element whose stored row is of another version, as the optimistic lock of 1C:Enterprise does.
 
+**Move**:
+`MoveAsync`: the giving of another parent to an element of a hierarchical catalog, or of the root. The element alone is written, by its id, and everything under it goes with it without a write of its own, as in 1C:Enterprise: what is under it keeps its parent and the version of its row. Nothing else of the element is written, and the code of the element stays as it is.
+
 **Set of elements**:
 The elements of one catalog written, updated or deleted in one call, `InsertManyAsync`, `UpdateManyAsync` or `DeleteManyAsync`: one statement, and written as a whole. One element refused refuses the set, and nothing is written. The elements of a set do not refer to one another: the parent of an element of a set is stored before the set is written.
 _Avoid_: Batch, bulk write

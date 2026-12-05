@@ -52,6 +52,10 @@ public sealed class ReadmeExampleTests(PostgresFixture fixture)
         lens.Description = "Lens 50mm f/1.8";
         await session.UpdateAsync(lens, Ct);
 
+        // A group moves under another one in one call, with everything under it: only the group is written.
+        await session.MoveAsync<Nomenclature>(filters.Id, lenses.Id, filters.Version, Ct);
+        Assert.Equal(lenses.Id, (await session.GetAsync<Nomenclature>(filters.Id, Ct))!.Parent);
+
         // A set is updated and deleted the same way, as a whole.
         uv.Description = "UV filter 62mm";
         polarizer.Description = "Polarizer 72mm";

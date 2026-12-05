@@ -1436,6 +1436,125 @@ public sealed class CatalogSqlBuilderTests
             """, store.Sql.GreatestExactCodes(store.Model.GetCatalog<Unit>(), [(Owner, "AB")]).Text);
     }
 
+    [Fact]
+    public void An_element_is_moved_under_a_parent_by_one_statement_that_writes_its_parent_alone()
+    {
+        using var store = CreateStore();
+
+        var statement = store.Sql.Move(store.Model.GetCatalog<Nomenclature>(), Id, Parent, Read);
+
+        // What is under the element is not written: its parent alone is, and only while the row is of the version given.
+        Assert.Equal($"""
+            {Above.Replace("@p3", "@p0")}
+            UPDATE "cat"."nomenclature" AS "stored"
+            SET "parent" = @p0
+            WHERE "stored"."id" = @p1
+              AND ("stored"."xmin"::text)::bigint = @p2
+              AND EXISTS (SELECT 1 FROM "cat"."nomenclature" WHERE "id" = @p0 AND "is_group")
+              AND NOT EXISTS (SELECT 1 FROM "above" WHERE "id" = @p1)
+            """, statement.Text);
+        Assert.Equal(new object?[] { Parent, Id, Read }, statement.Parameters.Select(parameter => parameter.Value).ToArray());
+    }
+
+    [Fact]
+    public void An_element_is_moved_to_the_root_where_there_is_nothing_to_check_but_the_version()
+    {
+        using var store = CreateStore();
+        var catalog = store.Model.GetCatalog<Nomenclature>();
+
+        Assert.Equal("""
+            UPDATE "cat"."nomenclature" AS "stored"
+            SET "parent" = NULL
+            WHERE "stored"."id" = @p0
+              AND ("stored"."xmin"::text)::bigint = @p1
+            """, store.Sql.Move(catalog, Id, null, Read).Text);
+        Assert.Equal("UPDATE \"cat\".\"nomenclature\" AS \"stored\"\nSET \"parent\" = NULL\nWHERE \"stored\".\"id\" = @p0", store.Sql.Move(catalog, Id, null).Text);
+    }
+
+    [Fact]
+    public void A_move_into_an_owned_catalog_checks_that_the_parent_has_the_owner_the_element_is_stored_with()
+    {
+        using var store = CreateStore();
+
+        // The owner is not among the parameters: a move writes the parent alone, and the element keeps the owner it is stored with.
+        Assert.Equal("""
+            WITH RECURSIVE "above" AS (
+                SELECT "id", "parent" FROM "cat"."contracts" WHERE "id" = @p0
+                UNION ALL
+                SELECT "element"."id", "element"."parent" FROM "cat"."contracts" "element"
+                    JOIN "above" ON "element"."id" = "above"."parent"
+            ) CYCLE "id" SET "visited" TO true DEFAULT false USING "trail"
+            UPDATE "cat"."contracts" AS "stored"
+            SET "parent" = @p0
+            WHERE "stored"."id" = @p1
+              AND EXISTS (SELECT 1 FROM "cat"."contracts" WHERE "id" = @p0 AND "is_group" AND "owner" = "stored"."owner")
+              AND NOT EXISTS (SELECT 1 FROM "above" WHERE "id" = @p1)
+            """, store.Sql.Move(store.Model.GetCatalog<Contract>(), Id, Parent).Text);
+    }
+
+    [Fact]
+    public void A_move_in_a_hierarchy_of_elements_checks_the_parent_and_never_the_kind()
+    {
+        using var store = CreateStore();
+
+        Assert.Equal("""
+            WITH RECURSIVE "above" AS (
+                SELECT "id", "parent" FROM "cat"."jobs" WHERE "id" = @p0
+                UNION ALL
+                SELECT "element"."id", "element"."parent" FROM "cat"."jobs" "element"
+                    JOIN "above" ON "element"."id" = "above"."parent"
+            ) CYCLE "id" SET "visited" TO true DEFAULT false USING "trail"
+            UPDATE "cat"."jobs" AS "stored"
+            SET "parent" = @p0
+            WHERE "stored"."id" = @p1
+              AND EXISTS (SELECT 1 FROM "cat"."jobs" WHERE "id" = @p0)
+              AND NOT EXISTS (SELECT 1 FROM "above" WHERE "id" = @p1)
+            """, store.Sql.Move(store.Model.GetCatalog<Job>(), Id, Parent).Text);
+    }
+
+    [Fact]
+    public void A_move_needs_a_hierarchical_catalog()
+    {
+        using var store = CreateStore();
+
+        Assert.Equal(
+            "'Infobase.Tests.Samples.Country' is not hierarchical, so it has no parents: MoveAsync needs a hierarchical catalog.",
+            Assert.Throws<InvalidOperationException>(() => store.Sql.Move(store.Model.GetCatalog<Country>(), Id, Parent)).Message);
+    }
+
+    [Fact]
+    public void The_reasons_of_a_refused_move_name_the_version_the_parent_and_the_ancestors()
+    {
+        using var store = CreateStore();
+
+        var statement = store.Sql.MoveRefusals(store.Model.GetCatalog<Nomenclature>(), Id, Parent, Read);
+
+        // A move checks the kind of nobody, the owner of nothing and what is under nothing: its flags are those of the element and of its parent.
+        Assert.StartsWith(
+            "SELECT EXISTS (SELECT 1 FROM \"cat\".\"nomenclature\" WHERE \"id\" = @p0) AS \"stored\", "
+            + "EXISTS (SELECT 1 FROM \"cat\".\"nomenclature\" WHERE \"id\" = @p0 AND (\"xmin\"::text)::bigint = @p1) AS \"unchanged\", "
+            + "EXISTS (SELECT 1 FROM \"cat\".\"nomenclature\" WHERE \"id\" = @p2) AS \"parent_exists\", "
+            + "COALESCE((SELECT \"is_group\" FROM \"cat\".\"nomenclature\" WHERE \"id\" = @p2), false) AS \"parent_is_group\", "
+            + "EXISTS (WITH RECURSIVE \"above\" AS (",
+            statement.Text);
+        Assert.EndsWith("SELECT 1 FROM \"above\" WHERE \"id\" = @p0) AS \"cycle\"", statement.Text);
+        Assert.Equal(new object?[] { Id, Read, Parent }, statement.Parameters.Select(parameter => parameter.Value).ToArray());
+
+        // A version of zero checked nothing, and an owned catalog looks for the parent with the owner the element is stored with.
+        Assert.Equal(
+            "SELECT EXISTS (SELECT 1 FROM \"cat\".\"nomenclature\" WHERE \"id\" = @p0) AS \"stored\"",
+            store.Sql.MoveRefusals(store.Model.GetCatalog<Nomenclature>(), Id, null).Text);
+        var owned = store.Sql.MoveRefusals(store.Model.GetCatalog<Contract>(), Id, Parent);
+        Assert.StartsWith(
+            "SELECT EXISTS (SELECT 1 FROM \"cat\".\"contracts\" WHERE \"id\" = @p0) AS \"stored\", "
+            + "EXISTS (SELECT 1 FROM \"cat\".\"contracts\" WHERE \"id\" = @p1) AS \"parent_exists\", "
+            + "COALESCE((SELECT \"is_group\" FROM \"cat\".\"contracts\" WHERE \"id\" = @p1), false) AS \"parent_is_group\", "
+            + "EXISTS (SELECT 1 FROM \"cat\".\"contracts\" WHERE \"id\" = @p1 AND \"owner\" = (SELECT \"owner\" FROM \"cat\".\"contracts\" WHERE \"id\" = @p0)) AS \"parent_owner\", "
+            + "EXISTS (WITH RECURSIVE \"above\" AS (",
+            owned.Text);
+        Assert.EndsWith("SELECT 1 FROM \"above\" WHERE \"id\" = @p0) AS \"cycle\"", owned.Text);
+    }
+
     [Catalog("bare", DescriptionLength = 0)]
     private sealed class Bare : CatalogElement
     {
