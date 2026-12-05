@@ -70,6 +70,11 @@ public sealed class ReadmeExampleTests(PostgresFixture fixture)
         await session.DeleteAsync<Nomenclature>(lens.Id, cancellationToken: Ct);
         await session.DeleteAsync<Nomenclature>(lenses.Id, cancellationToken: Ct);
 
+        // A catalog declares predefined elements in its class: EnsureCreatedAsync wrote them where they were absent, and one is read by name.
+        var dollar = await session.GetPredefinedAsync<Currency>(nameof(Currency.Usd), Ct);
+
+        Assert.Equal("USD", dollar!.Code);
+        Assert.Equal("Usd", dollar.Predefined);
         Assert.NotEqual(Guid.Empty, lenses.Id);
         Assert.NotEqual(0L, lens.Version);
         Assert.NotNull(pcs);

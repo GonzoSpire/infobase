@@ -22,7 +22,8 @@ public sealed class TenancyTests
         .WithTenancy()
         .Register<TenantPrice>()
         .Register<TenantStockMovement>()
-        .Catalog<TenantNomenclature>());
+        .Catalog<TenantNomenclature>()
+        .Catalog<Currency>());
 
     [Fact]
     public void Every_table_and_index_starts_with_the_tenant_and_every_table_is_secured()
@@ -81,6 +82,7 @@ public sealed class TenancyTests
                 "parent" uuid,
                 "is_group" boolean NOT NULL,
                 "deletion_mark" boolean NOT NULL,
+                "predefined" text,
                 "article" text,
                 "default_unit" uuid,
                 "service" boolean,
@@ -98,6 +100,7 @@ public sealed class TenancyTests
                 "description" varchar(150),
                 "owner" uuid,
                 "deletion_mark" boolean NOT NULL,
+                "predefined" text,
                 "factor" numeric,
                 CONSTRAINT "pk_units" PRIMARY KEY ("tenant_id", "id")
             );
@@ -124,6 +127,16 @@ public sealed class TenancyTests
     }
 
     [Fact]
+    public void The_index_of_the_names_of_the_predefined_elements_starts_with_the_tenant()
+    {
+        using var store = CreateStore();
+
+        Assert.Contains(
+            "CREATE UNIQUE INDEX IF NOT EXISTS \"ux_currencies_predef\" ON \"cat\".\"currencies\" (\"tenant_id\", \"predefined\") WHERE \"predefined\" IS NOT NULL;",
+            store.Sql.CreateScript());
+    }
+
+    [Fact]
     public void Every_key_of_a_register_starts_with_the_tenant()
     {
         using var store = CreateStore();
@@ -147,6 +160,7 @@ public sealed class TenancyTests
     [InlineData("Owner")]
     [InlineData("owner")]
     [InlineData("version")]
+    [InlineData("predefined")]
     [InlineData("")]
     public void A_column_of_the_tenant_that_a_table_cannot_take_is_rejected(string column)
     {
@@ -304,11 +318,36 @@ public sealed class TenancyTests
             () => session.InsertAsync(new TenantNomenclature { Code = "00000000001" }, Ct));
         var moved = await Assert.ThrowsAsync<InvalidOperationException>(
             () => session.MoveAsync<TenantNomenclature>(Guid.NewGuid(), Guid.NewGuid(), cancellationToken: Ct));
+        var predefined = await Assert.ThrowsAsync<InvalidOperationException>(
+            () => session.WritePredefinedAsync(Ct));
+        var predefinedByName = await Assert.ThrowsAsync<InvalidOperationException>(
+            () => session.GetPredefinedAsync<Currency>(nameof(Currency.Usd), Ct));
 
-        Assert.All([read, written, inserted, moved], error => Assert.Contains(
+        Assert.All([read, written, inserted, moved, predefined, predefinedByName], error => Assert.Contains(
             "The store keeps tenants and the session has no transaction: open it over the transaction of the caller, "
             + "which sets 'infobase.tenant_id'",
             error.Message));
+    }
+
+    [Fact]
+    public void The_predefined_elements_a_write_locks_are_those_of_the_tenant_of_the_transaction()
+    {
+        using var store = new InfobaseStore(options => options
+            .WithConnectionString("Host=localhost")
+            .WithTenancy("customer_id", "app.customer_id")
+            .Catalog<Currency>());
+        using var plain = new InfobaseStore(options => options
+            .WithConnectionString("Host=localhost")
+            .Catalog<Currency>());
+
+        // The tenant comes from the setting of the transaction: the predefined elements of one tenant are not those of another.
+        Assert.Equal(
+            "SELECT pg_advisory_xact_lock(hashtextextended('cat.currencies|predefined|' "
+            + "|| coalesce(NULLIF(current_setting('app.customer_id', true), '')::uuid::text, ''), 0))",
+            store.Sql.LockPredefined(store.Model.GetCatalog<Currency>()).Text);
+        Assert.Equal(
+            "SELECT pg_advisory_xact_lock(hashtextextended('cat.currencies|predefined', 0))",
+            plain.Sql.LockPredefined(plain.Model.GetCatalog<Currency>()).Text);
     }
 
     [Fact]

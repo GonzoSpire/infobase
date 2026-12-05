@@ -55,6 +55,11 @@ public sealed partial class InfobaseSqlBuilder
                 sql.AppendLine(CreateCodeIndex(catalog));
             }
 
+            if (catalog.HasPredefined)
+            {
+                sql.AppendLine(CreatePredefinedIndex(catalog));
+            }
+
             if (_tenancy is not null)
             {
                 sql.AppendLine(RowSecurity("cat", catalog.Name));
@@ -99,6 +104,9 @@ public sealed partial class InfobaseSqlBuilder
         }
 
         columns.Add("    \"deletion_mark\" boolean NOT NULL");
+
+        // The column stands on every table of a catalog, empty where the catalog declares no predefined element: a declaration can come later, and nothing alters a table.
+        columns.Add("    \"predefined\" text");
         columns.AddRange(catalog.Requisites.Select(field => $"    {field.QuotedColumnName} {field.SqlType}"));
         columns.Add($"    CONSTRAINT {Naming.Quote("pk_" + catalog.Name)} PRIMARY KEY ({QuoteColumns(WithTenant(["id"]))})");
         return $"CREATE TABLE IF NOT EXISTS {catalog.QuotedTableName} (\n{string.Join(",\n", columns)}\n);";
@@ -127,6 +135,14 @@ public sealed partial class InfobaseSqlBuilder
         _ => ["code"],
     };
 
+    // The name of a predefined element tells a stored one from a declaration, so no two share one. The rows without a name,
+    // which are all the others, stay out of the index. The suffix is short on purpose: with a name of 53 characters the name
+    // of the index is 63 bytes, the most PostgreSQL gives an identifier.
+    // The index stands on the catalogs that declare predefined elements alone, where the column is named: on a table made
+    // before the column, which nothing alters, an index on it would refuse the script, for every catalog of a store made before.
+    private string CreatePredefinedIndex(CatalogDefinition catalog) =>
+        $"CREATE UNIQUE INDEX IF NOT EXISTS {Naming.Quote("ux_" + catalog.Name + "_predef")} ON {catalog.QuotedTableName} ({QuoteColumns(WithTenant(["predefined"]))}) WHERE \"predefined\" IS NOT NULL;";
+
     /// <summary>What a reader of a catalog answers: every column it stores, then the version of the row.</summary>
     private static string SelectedColumns(CatalogDefinition catalog) => $"{QuoteColumns(catalog.Columns)}, {VersionColumn}";
 
@@ -139,6 +155,35 @@ public sealed partial class InfobaseSqlBuilder
         sql.Append($"SELECT {SelectedColumns(catalog)}\nFROM {catalog.QuotedTableName}\nWHERE \"id\" = {sql.Param(id)}");
         return sql.Build();
     }
+
+    /// <summary>
+    /// The predefined element of a catalog with the name, with every column the catalog stores;
+    /// no row when it is not stored. The index of the names makes it one row at the most.
+    /// </summary>
+    /// <param name="name">The name of the predefined element: the name of the property that declares it.</param>
+    /// <exception cref="InvalidOperationException">The catalog declares no predefined element of the name.</exception>
+    public SqlStatement GetPredefined<T>(string name)
+        where T : CatalogElement
+    {
+        var catalog = _model.GetCatalog(typeof(T));
+        if (catalog.Predefined.All(declared => declared.Name != name))
+        {
+            // A name the class does not declare is a name misspelled, or one the class let go: the database is not asked for it.
+            throw new InvalidOperationException(
+                catalog.HasPredefined
+                    ? $"The catalog '{catalog.Name}' has no predefined element named '{name}': its predefined elements are {Named(catalog.Predefined)}."
+                    : $"The catalog '{catalog.Name}' has no predefined elements: declare them in '{catalog.ElementType.FullName}' with [Predefined].");
+        }
+
+        var sql = new SqlText();
+        sql.Append($"SELECT {SelectedColumns(catalog)}\nFROM {catalog.QuotedTableName}\nWHERE \"predefined\" = {sql.Param(name)}");
+        return sql.Build();
+    }
+
+    // The names of the predefined elements of a catalog, as a sentence lists them: 'Eur' and 'Usd'.
+    private static string Named(IReadOnlyList<PredefinedElement> declared) =>
+        declared.Count == 1 ? $"'{declared[0].Name}'"
+        : $"{string.Join(", ", declared.Take(declared.Count - 1).Select(element => $"'{element.Name}'"))} and '{declared[^1].Name}'";
 
     /// <summary>
     /// The first element of a catalog with the code, in the order of the catalog. The series of
@@ -405,7 +450,9 @@ public sealed partial class InfobaseSqlBuilder
     /// is written, and no row is answered, when the parent is missing, is no group where only a
     /// group can stand above, is of another owner, is the element itself or below it, or when the
     /// owner is missing. An element is never inserted marked, and its tenant is that of the
-    /// transaction. The statement answers the version of the new row.
+    /// transaction. The name of a predefined element comes from the element: a write of the
+    /// predefined elements alone gives it one, and every other write leaves it out. The statement
+    /// answers the version of the new row.
     /// </summary>
     internal SqlStatement Insert(CatalogDefinition catalog, CatalogElement element)
     {
@@ -451,15 +498,16 @@ public sealed partial class InfobaseSqlBuilder
 
     /// <summary>
     /// Updates a stored element: its code, its description, its parent, its owner and its
-    /// requisites. Its kind and its deletion mark stay. No row is answered when the element is
-    /// not the version it was read as, when its kind would change, when the owner of an element
-    /// with elements or groups of another owner under it would change, or for the reasons an
-    /// insert answers none. The statement answers the version of the written row.
+    /// requisites. Its kind, its deletion mark and the name of its predefined element stay. No row
+    /// is answered when the element is not the version it was read as, when its kind would change,
+    /// when the owner of an element with elements or groups of another owner under it would
+    /// change, or for the reasons an insert answers none. The statement answers the version of
+    /// the written row.
     /// </summary>
     /// <exception cref="NotSupportedException">The catalog stores nothing an update could change.</exception>
     internal SqlStatement Update(CatalogDefinition catalog, CatalogElement element)
     {
-        var set = catalog.Columns.Where(column => column != "id" && column != "is_group" && column != "deletion_mark").ToList();
+        var set = catalog.Columns.Where(column => column != "id" && column != "is_group" && column != "deletion_mark" && column != "predefined").ToList();
         if (set.Count == 0)
         {
             throw new NotSupportedException(
@@ -517,6 +565,7 @@ public sealed partial class InfobaseSqlBuilder
         "is_group" => element.IsGroup,
         "owner" => element.Owner,
         "deletion_mark" => element.DeletionMark,
+        "predefined" => element.Predefined,
         "version" => element.Version,
         _ => catalog.Requisites.First(field => field.ColumnName == column).Property.GetValue(element),
     };
@@ -605,8 +654,10 @@ public sealed partial class InfobaseSqlBuilder
 
     /// <summary>
     /// Deletes an element with nothing under it: in a hierarchy, an element with elements or
-    /// groups under it answers no row, as in 1C:Enterprise. The elements of the catalogs it owns
-    /// go with an owner, by <see cref="DeleteOwned(CatalogDefinition, Guid)"/>. A version other than zero makes the
+    /// groups under it answers no row, as in 1C:Enterprise. A predefined element answers none,
+    /// and so does an element that owns one in the catalogs it owns: the delete would take it
+    /// along. The elements of the catalogs it owns go with an owner, by
+    /// <see cref="DeleteOwned(CatalogDefinition, Guid)"/>. A version other than zero makes the
     /// statement answer no row when the stored element is not of it.
     /// </summary>
     internal SqlStatement Delete(CatalogDefinition catalog, Guid id, long version = 0)
@@ -620,6 +671,12 @@ public sealed partial class InfobaseSqlBuilder
             sql.Append($"\n    AND NOT EXISTS (SELECT 1 FROM {table} \"child\" WHERE \"child\".\"parent\" = {parameter})");
         }
 
+        if (catalog.HasPredefined)
+        {
+            sql.Append("\n    AND \"predefined\" IS NULL");
+        }
+
+        sql.Append(string.Concat(PredefinedOwned(catalog, parameter).Select(exists => $"\n    AND NOT {Indented(exists, 4)}")));
         return sql.Build();
     }
 
@@ -640,7 +697,9 @@ public sealed partial class InfobaseSqlBuilder
     /// Sets or clears the deletion mark of an element, of everything under it in a hierarchy, and
     /// of the elements of the catalogs owned by the element and by everything under it, and of
     /// those they own. The first statement answers no row when the element is not stored, or
-    /// when a version other than zero is given and the stored element is not of it.
+    /// when a version other than zero is given and the stored element is not of it, or when the
+    /// mark would reach a predefined element: the element itself, one under it, or one among
+    /// the elements of the catalogs it owns. Nothing is marked then.
     /// </summary>
     internal IReadOnlyList<SqlStatement> SetDeletionMark(CatalogDefinition catalog, Guid id, bool mark, long version = 0)
     {
@@ -648,25 +707,42 @@ public sealed partial class InfobaseSqlBuilder
         {
             Mark(
                 catalog,
-                sql => $"SELECT \"id\" FROM {catalog.QuotedTableName} WHERE \"id\" = {sql.Param(id)}{OfVersion(sql, version)}",
-                mark),
+                (sql, columns) =>
+                {
+                    var parameter = sql.Param(id);
+                    var seed = $"SELECT \"id\"{columns} FROM {catalog.QuotedTableName} WHERE \"id\" = {parameter}{OfVersion(sql, version)}";
+                    if (catalog.HasPredefined)
+                    {
+                        seed += " AND \"predefined\" IS NULL";
+                    }
+
+                    // What is under the element gets the mark from this statement, so the tree carries their names; what the catalogs it owns gets it from the statements after, so theirs are looked for here, under the element and everything under it.
+                    return seed + string.Concat(OwnedUnder(catalog).Where(owned => owned.HasPredefined).Select(owned =>
+                        $"\n      AND NOT {Indented(PredefinedIn(owned, OwnedBy(owned, catalog, IdsOf(catalog, parameter, wholeTree: true))), 6)}"));
+                },
+                mark,
+                guarded: catalog.HasPredefined),
         };
 
         // Everything under the element gets the mark, and so do the elements of the catalogs it owns.
         statements.AddRange(OwnedUnder(catalog).Select(owned =>
-            Mark(owned, sql => $"SELECT \"id\" FROM {owned.QuotedTableName} WHERE {OwnedBy(owned, catalog, IdsOf(catalog, sql.Param(id), wholeTree: true))}", mark)));
+            Mark(owned, (sql, _) => $"SELECT \"id\" FROM {owned.QuotedTableName} WHERE {OwnedBy(owned, catalog, IdsOf(catalog, sql.Param(id), wholeTree: true))}", mark)));
         return statements;
     }
 
     // The condition of the version of a row, when one is given: zero is no version.
     private static string OfVersion(SqlText sql, long version) => version == 0 ? string.Empty : $" AND {RowVersion} = {sql.Param(version)}";
 
-    // Marks the elements of a select of ids and, in a hierarchy, everything under them.
-    private static SqlStatement Mark(CatalogDefinition catalog, Func<SqlText, string> ids, bool mark)
+    // Marks the elements of a select of ids and, in a hierarchy, everything under them. A guarded mark reaches no predefined
+    // element: the tree carries their names, and nothing is written when one is among its rows.
+    private static SqlStatement Mark(CatalogDefinition catalog, Func<SqlText, string, string> ids, bool mark, bool guarded = false)
     {
         var sql = new SqlText();
         var table = catalog.QuotedTableName;
-        var selected = ids(sql);
+
+        // Only the tree carries the names: in a flat catalog the element is the seed alone, which says itself whether it is predefined.
+        var column = guarded && catalog.IsHierarchical ? ", \"predefined\"" : string.Empty;
+        var selected = ids(sql, column);
         if (!catalog.IsHierarchical)
         {
             sql.Append($"UPDATE {table} SET \"deletion_mark\" = {sql.Param(mark)}\nWHERE \"id\" IN {Nested(selected, 1)}");
@@ -674,10 +750,32 @@ public sealed partial class InfobaseSqlBuilder
         }
 
         sql.Append($"WITH RECURSIVE \"tree\" AS (\n    {selected}\n    UNION ALL\n")
-            .Append($"    SELECT \"element\".\"id\" FROM {table} \"element\" JOIN \"tree\" ON \"element\".\"parent\" = \"tree\".\"id\"\n){Visited}")
+            .Append($"    SELECT \"element\".\"id\"{column.Replace("\"predefined\"", "\"element\".\"predefined\"", StringComparison.Ordinal)} FROM {table} \"element\" JOIN \"tree\" ON \"element\".\"parent\" = \"tree\".\"id\"\n){Visited}")
             .Append($"UPDATE {table} SET \"deletion_mark\" = {sql.Param(mark)}\nWHERE \"id\" IN (SELECT \"id\" FROM \"tree\" WHERE NOT \"visited\")");
+        if (guarded)
+        {
+            sql.Append("\n  AND NOT EXISTS (SELECT 1 FROM \"tree\" WHERE \"predefined\" IS NOT NULL)");
+        }
+
         return sql.Build();
     }
+
+    // Whether a predefined element is owned by an element, in the catalogs it owns and in those they own: a delete would take it along, and a mark would reach it. An expression over the id given, a parameter or a column of a set.
+    private IEnumerable<string> PredefinedOwned(CatalogDefinition catalog, string id) =>
+        OwnedUnder(catalog).Where(owned => owned.HasPredefined).Select(owned => PredefinedIn(owned, OwnedBy(owned, catalog, (id, true))));
+
+    // Whether a predefined element is the element given or stands under it, on any level.
+    private static string PredefinedUnder(CatalogDefinition catalog, string id) =>
+        $"WITH RECURSIVE \"under\" AS (\n    SELECT \"id\", \"predefined\" FROM {catalog.QuotedTableName} WHERE \"id\" = {id}\n"
+        + $"    UNION ALL\n    SELECT \"element\".\"id\", \"element\".\"predefined\" FROM {catalog.QuotedTableName} \"element\" JOIN \"under\" ON \"element\".\"parent\" = \"under\".\"id\"\n){Visited}"
+        + "SELECT 1 FROM \"under\" WHERE \"predefined\" IS NOT NULL";
+
+    // Whether a catalog holds a predefined element among the rows a condition names.
+    private static string PredefinedIn(CatalogDefinition catalog, string rows) =>
+        $"EXISTS (SELECT 1 FROM {catalog.QuotedTableName} WHERE {rows} AND \"predefined\" IS NOT NULL)";
+
+    // A condition of several lines under a line that starts at the column given: every line after the first moves right by as much, and what it nests stands under what comes before it.
+    private static string Indented(string text, int column) => text.Replace("\n", "\n" + new string(' ', column), StringComparison.Ordinal);
 
     /// <summary>
     /// The catalogs a catalog owns, and those they own, and so on: the deepest first, as a
@@ -829,7 +927,11 @@ public sealed partial class InfobaseSqlBuilder
 
     /// <summary>
     /// What made a delete or a mark by id answer no row: whether the element is stored, whether
-    /// it is still of the version given, and whether it has children.
+    /// it is still of the version given, whether it has children, and whether a predefined
+    /// element is in its way. "predefined" is the name of the predefined element the row is, and
+    /// NULL when it is none; "owns_predefined" says that the catalogs the element owns hold one
+    /// under it, which a delete would take along; "reaches_predefined" says that a mark would
+    /// reach one, under the element or in the catalogs it owns.
     /// </summary>
     internal SqlStatement RowRefusals(CatalogDefinition catalog, Guid id, long version = 0)
     {
@@ -847,6 +949,36 @@ public sealed partial class InfobaseSqlBuilder
             columns.Add($"EXISTS (SELECT 1 FROM {table} \"child\" WHERE \"child\".\"parent\" = {parameter}) AS \"has_children\"");
         }
 
+        if (catalog.HasPredefined)
+        {
+            // The name as the row stores it: NULL for an element that is not predefined, as for one that is not stored.
+            columns.Add($"(SELECT \"predefined\" FROM {table} WHERE \"id\" = {parameter}) AS \"predefined\"");
+        }
+
+        var owned = OwnedUnder(catalog).Where(owned => owned.HasPredefined).ToList();
+        if (owned.Count > 0)
+        {
+            columns.Add($"({string.Join(" OR ", PredefinedOwned(catalog, parameter))}) AS \"owns_predefined\"");
+        }
+
+        // A mark reaches what is under the element and what it owns, under it included: none of them may be predefined. In a flat catalog what it owns is what a delete takes, and "owns_predefined" says it.
+        var reached = new List<string>();
+        if (catalog.IsHierarchical && catalog.HasPredefined)
+        {
+            reached.Add($"EXISTS ({PredefinedUnder(catalog, parameter)})");
+        }
+
+        if (catalog.IsHierarchical)
+        {
+            reached.AddRange(owned.Select(ownedCatalog =>
+                PredefinedIn(ownedCatalog, OwnedBy(ownedCatalog, catalog, IdsOf(catalog, parameter, wholeTree: true)))));
+        }
+
+        if (reached.Count > 0)
+        {
+            columns.Add($"({string.Join(" OR ", reached)}) AS \"reaches_predefined\"");
+        }
+
         sql.Append("SELECT ").Append(string.Join(", ", columns));
         return sql.Build();
     }
@@ -857,7 +989,9 @@ public sealed partial class InfobaseSqlBuilder
     /// is checked as <see cref="Insert(CatalogDefinition, CatalogElement)"/> checks one, and its id and its code are free among
     /// the stored rows: a violation of uniqueness would abort the transaction without naming
     /// the element. The parent of an element of the set is stored before the set is written,
-    /// so there are no ancestors to walk. The statement answers the id and the version of
+    /// so there are no ancestors to walk. An element is never inserted marked, and the name of
+    /// a predefined element is written as the element carries it, which a write of the
+    /// predefined elements alone gives it. The statement answers the id and the version of
     /// every new row.
     /// </summary>
     internal SqlStatement InsertMany<T>(CatalogDefinition catalog, IReadOnlyList<T> elements)
@@ -903,7 +1037,7 @@ public sealed partial class InfobaseSqlBuilder
     internal SqlStatement UpdateMany<T>(CatalogDefinition catalog, IReadOnlyList<T> elements)
         where T : CatalogElement
     {
-        var changed = catalog.Columns.Where(column => column != "id" && column != "is_group" && column != "deletion_mark").ToList();
+        var changed = catalog.Columns.Where(column => column != "id" && column != "is_group" && column != "deletion_mark" && column != "predefined").ToList();
         if (changed.Count == 0)
         {
             throw new NotSupportedException(
@@ -972,8 +1106,9 @@ public sealed partial class InfobaseSqlBuilder
     /// <summary>
     /// Deletes a set of elements with nothing under them in one statement, as a whole: nothing
     /// is deleted when one is refused, and no error of the database aborts the transaction.
-    /// Every element is checked as <see cref="Delete(CatalogDefinition, Guid, long)"/> checks one. The statement answers the
-    /// id of every deleted row.
+    /// Every element is checked as <see cref="Delete(CatalogDefinition, Guid, long)"/> checks one, a predefined
+    /// element and the owner of one among them. The statement answers the id of every deleted
+    /// row.
     /// </summary>
     internal SqlStatement DeleteMany(CatalogDefinition catalog, IReadOnlyList<(Guid Id, long Version)> rows)
     {
@@ -988,6 +1123,13 @@ public sealed partial class InfobaseSqlBuilder
         {
             checks.Add($"NOT EXISTS (SELECT 1 FROM {table} \"child\" WHERE \"child\".\"parent\" = \"set\".\"id\")");
         }
+
+        if (catalog.HasPredefined)
+        {
+            checks.Add($"NOT EXISTS (SELECT 1 FROM {table} WHERE \"id\" = \"set\".\"id\" AND \"predefined\" IS NOT NULL)");
+        }
+
+        checks.AddRange(PredefinedOwned(catalog, "\"set\".\"id\"").Select(exists => $"NOT {Indented(exists, 8)}"));
 
         sql.Append("WITH ").Append(SetCte(sql, ColumnsOf(rows))).Append(",\n")
             .Append(Checked(["id", "version"], checks)).Append(",\n")
@@ -1116,7 +1258,8 @@ public sealed partial class InfobaseSqlBuilder
 
     /// <summary>
     /// What made a delete of a set answer fewer rows than the set has: one row per element,
-    /// with "stored", "unchanged" and "has_children".
+    /// with "stored", "unchanged", "has_children", and what a predefined element refused:
+    /// "predefined", the name of the predefined element the row is, and "owns_predefined".
     /// </summary>
     internal SqlStatement RowRefusals(CatalogDefinition catalog, IReadOnlyList<(Guid Id, long Version)> rows)
     {
@@ -1132,8 +1275,47 @@ public sealed partial class InfobaseSqlBuilder
             flags.Add($"EXISTS (SELECT 1 FROM {table} \"child\" WHERE \"child\".\"parent\" = \"set\".\"id\") AS \"has_children\"");
         }
 
+        if (catalog.HasPredefined)
+        {
+            flags.Add($"(SELECT \"predefined\" FROM {table} WHERE \"id\" = \"set\".\"id\") AS \"predefined\"");
+        }
+
+        var owned = PredefinedOwned(catalog, "\"set\".\"id\"").Select(exists => Indented(exists, 4)).ToList();
+        if (owned.Count > 0)
+        {
+            flags.Add($"({string.Join(" OR ", owned)}) AS \"owns_predefined\"");
+        }
+
         sql.Append("WITH ").Append(SetCte(sql, ColumnsOf(rows))).Append('\n')
             .Append("SELECT \"id\",\n    ").Append(string.Join(",\n    ", flags)).Append("\nFROM \"set\"");
+        return sql.Build();
+    }
+
+    /// <summary>
+    /// Locks the predefined elements of a catalog until the end of the transaction: two sessions
+    /// that write the ones that are absent wait for one another, and the second reads what the
+    /// first stored before it writes, so it writes nothing twice.
+    /// </summary>
+    internal SqlStatement LockPredefined(CatalogDefinition catalog)
+    {
+        var sql = new SqlText();
+
+        // The tenant is the setting of the transaction: the predefined elements of one tenant are not those of another.
+        var key = _tenancy is null
+            ? $"'cat.{catalog.Name}|predefined'"
+            : $"'cat.{catalog.Name}|predefined|' || coalesce({_tenancy.Value}::text, '')";
+        sql.Append($"SELECT pg_advisory_xact_lock(hashtextextended({key}, 0))");
+        return sql.Build();
+    }
+
+    /// <summary>
+    /// The predefined elements stored in a catalog, by name and id: what tells a write of them
+    /// which declarations are absent, and where a parent or an owner given by a name is stored.
+    /// </summary>
+    internal SqlStatement StoredPredefined(CatalogDefinition catalog)
+    {
+        var sql = new SqlText();
+        sql.Append($"SELECT \"predefined\", \"id\"\nFROM {catalog.QuotedTableName}\nWHERE \"predefined\" IS NOT NULL\nORDER BY \"predefined\"");
         return sql.Build();
     }
 
@@ -1293,6 +1475,7 @@ public sealed partial class InfobaseSqlBuilder
         "code" or "description" => typeof(string),
         "parent" or "owner" => typeof(Guid?),
         "is_group" => typeof(bool),
+        "predefined" => typeof(string),
         "version" => typeof(long),
         _ => StoredType(catalog.Requisites.First(field => field.ColumnName == column).ClrType),
     };

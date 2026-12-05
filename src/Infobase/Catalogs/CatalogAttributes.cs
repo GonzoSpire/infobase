@@ -41,3 +41,28 @@ public sealed class CatalogAttribute(string name) : Attribute
     /// </summary>
     public bool Autonumbering { get; init; }
 }
+
+/// <summary>
+/// Marks a static property of an element class as a predefined element of the catalog. The
+/// property answers an element of the class, as an insert takes it, and its name is the name
+/// of the predefined element: the name it is read by, and the name that tells it from a
+/// stored one. The declaration stands on the element class of the catalog alone: the
+/// declarations of a base class are not inherited.
+/// </summary>
+[AttributeUsage(AttributeTargets.Property, Inherited = false)]
+public sealed class PredefinedAttribute : Attribute
+{
+    /// <summary>
+    /// Name of the predefined element of the catalog that is the parent of this one. Null by
+    /// default, and then the <c>Parent</c> of the element is written as it is. Only a
+    /// hierarchical catalog has parents.
+    /// </summary>
+    public string? Parent { get; init; }
+
+    /// <summary>
+    /// Name of the predefined element of the owner of the catalog that owns this one. Null by
+    /// default, and then the <c>Owner</c> of the element is written as it is. Only an owned
+    /// catalog has owners.
+    /// </summary>
+    public string? Owner { get; init; }
+}

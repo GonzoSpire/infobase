@@ -191,6 +191,151 @@ public sealed class CatalogTypeInspectorTests
             + "float, double, decimal, DateTimeOffset, DateTime or DateOnly, or an enumeration of short, int or long.",
             Assert.Throws<NotSupportedException>(() => CatalogTypeInspector.Inspect(type)).Message);
 
+    [Fact]
+    public void A_catalog_with_predefined_elements_stores_their_names_and_keeps_its_declarations()
+    {
+        var definition = CatalogTypeInspector.Inspect(typeof(Currency));
+
+        Assert.True(definition.HasPredefined);
+        Assert.Equal(["Usd", "Eur"], definition.Predefined.Select(element => element.Name));
+        Assert.Equal(("USD", "US dollar"), (definition.Predefined[0].Element.Code, definition.Predefined[0].Element.Description));
+        Assert.Null(definition.Predefined[0].Parent);
+        Assert.Null(definition.Predefined[0].Owner);
+        Assert.Equal(["id", "code", "description", "deletion_mark", "predefined"], definition.Columns);
+    }
+
+    [Fact]
+    public void A_catalog_without_predefined_elements_stores_no_names()
+    {
+        var definition = CatalogTypeInspector.Inspect(typeof(Country));
+
+        Assert.False(definition.HasPredefined);
+        Assert.Empty(definition.Predefined);
+        Assert.Equal(["id", "description", "deletion_mark"], definition.Columns);
+    }
+
+    [Fact]
+    public void A_predefined_element_knows_its_parent_and_its_owner_by_the_name_of_their_declarations()
+    {
+        var paper = CatalogTypeInspector.Inspect(typeof(Category)).Predefined[1];
+        var front = CatalogTypeInspector.Inspect(typeof(Wheel)).Predefined[0];
+
+        Assert.Equal("Paper", paper.Name);
+        Assert.Equal("Office", paper.Parent);
+        Assert.Equal("Front", front.Name);
+        Assert.Equal("Truck", front.Owner);
+    }
+
+    [Theory]
+    [InlineData(typeof(InstanceDeclaration), "One")]
+    [InlineData(typeof(PrivateDeclaration), "One")]
+    [InlineData(typeof(OtherTypeDeclaration), "One")]
+    [InlineData(typeof(BaseTypeDeclaration), "One")]
+    public void A_declaration_must_be_a_public_static_property_answering_an_element_of_the_class(Type type, string name) =>
+        Assert.Equal(
+            $"The predefined element '{name}' of '{type.FullName}' must be a public static property with a public getter "
+            + "that answers an element of the class.",
+            Error(type));
+
+    [Fact]
+    public void A_declaration_that_answers_null_is_rejected() =>
+        Assert.Equal(
+            $"The predefined element 'Nothing' of '{typeof(NullDeclaration).FullName}' answers null: it is an element of the class, as an insert takes it.",
+            Error(typeof(NullDeclaration)));
+
+    [Fact]
+    public void A_declaration_whose_property_throws_is_rejected_with_the_error_of_the_property() =>
+        Assert.Equal(
+            $"The predefined element 'Broken' of '{typeof(ThrowingDeclaration).FullName}' cannot be read from its property: The property is broken.",
+            Error(typeof(ThrowingDeclaration)));
+
+    [Fact]
+    public void A_parent_by_name_needs_a_hierarchical_catalog() =>
+        Assert.Equal(
+            "The predefined element 'Leaf' of the catalog 'flat_with_parent' has the parent 'Root', and the catalog is not hierarchical.",
+            Error(typeof(FlatWithParent)));
+
+    [Fact]
+    public void A_parent_by_name_needs_a_declaration_of_the_catalog() =>
+        Assert.Equal(
+            "The predefined element 'Leaf' of the catalog 'unknown_parent' has the parent 'Root', which is not a predefined element of the catalog.",
+            Error(typeof(UnknownParent)));
+
+    [Fact]
+    public void A_predefined_element_cannot_be_its_own_parent() =>
+        Assert.Equal(
+            "The predefined element 'Leaf' of the catalog 'own_parent' cannot be its own parent.",
+            Error(typeof(OwnParent)));
+
+    [Fact]
+    public void Predefined_elements_cannot_be_parents_of_one_another_in_a_circle() =>
+        Assert.Equal(
+            "The predefined elements of the catalog 'parent_circle' are parents of one another in a circle: "
+            + "'One' is under 'Two' and 'Two' under 'One'.",
+            Error(typeof(ParentCircle)));
+
+    [Fact]
+    public void A_parent_by_name_is_a_group_where_only_a_group_can_be_a_parent() =>
+        Assert.Equal(
+            "The predefined element 'Leaf' of the catalog 'element_as_parent' has the parent 'NotAGroup', which is not a group of the catalog: "
+            + "only a group can be a parent there.",
+            Error(typeof(ElementAsParent)));
+
+    [Fact]
+    public void An_owner_by_name_needs_an_owned_catalog() =>
+        Assert.Equal(
+            "The predefined element 'One' of the catalog 'unowned_with_owner' has the owner 'Something', and the catalog has no owner.",
+            Error(typeof(UnownedWithOwner)));
+
+    [Fact]
+    public void A_parent_is_given_by_a_name_or_by_an_id_never_by_both() =>
+        Assert.Equal(
+            "The predefined element 'Leaf' of the catalog 'parent_twice' gives a parent in its attribute and in its element: one of them.",
+            Error(typeof(ParentTwice)));
+
+    [Fact]
+    public void An_owner_is_given_by_a_name_or_by_an_id_never_by_both() =>
+        Assert.Equal(
+            "The predefined element 'One' of the catalog 'owner_twice' gives an owner in its attribute and in its element: one of them.",
+            Error(typeof(OwnerTwice)));
+
+    [Fact]
+    public void Two_predefined_elements_cannot_have_one_id() =>
+        Assert.Equal(
+            $"The predefined elements 'First' and 'Second' of the catalog 'one_id' have one id '{OneId.Given}': one id, one element.",
+            Error(typeof(OneId)));
+
+    [Fact]
+    public void Two_predefined_elements_cannot_have_one_code_in_their_code_series() =>
+        Assert.Equal(
+            "The predefined elements 'First' and 'Second' of the catalog 'one_code' have one code 'USD': one code, one element in its code series.",
+            Error(typeof(OneCode)));
+
+    [Fact]
+    public void A_predefined_element_is_checked_as_an_insert_checks_an_element()
+    {
+        // The id is given by the declaration, so that the sentence of the insert names it and not one the check made up.
+        var error = Error(typeof(FreeElement));
+
+        Assert.Equal(
+            $"The predefined element 'Free' of the catalog 'free_element' cannot be written: The catalog 'free_element' has a code, "
+            + $"and the code of the element '{FreeElement.Given}' is empty: every element of a catalog with a code has one.",
+            error);
+    }
+
+    [Fact]
+    public void A_predefined_element_of_an_owned_catalog_has_an_owner() =>
+        Assert.Equal(
+            $"The predefined element 'One' of the catalog 'no_owner' cannot be written: The catalog 'no_owner' is owned, and every element "
+            + $"of it has an owner: the element '{NoOwner.Given}' has none.",
+            Error(typeof(NoOwner)));
+
+    [Fact]
+    public void A_requisite_cannot_take_the_column_of_the_names_of_the_predefined_elements() =>
+        Assert.Equal(
+            "The field 'Name' maps to the column 'predefined', which every catalog table uses for its own columns.",
+            Error(typeof(PredefinedColumn)));
+
     private static string Error(Type type) =>
         Assert.Throws<InvalidOperationException>(() => CatalogTypeInspector.Inspect(type)).Message;
 
@@ -333,6 +478,171 @@ public sealed class CatalogTypeInspectorTests
     {
         [Requisite]
         public Uri? Address { get; set; }
+    }
+
+    // A property of an instance marked like a declaration declares nothing, and is refused rather than left out.
+    [Catalog("instance_declaration")]
+    private sealed class InstanceDeclaration : CatalogElement
+    {
+        [Predefined]
+        public InstanceDeclaration One { get; } = new();
+    }
+
+    [Catalog("private_declaration")]
+    private sealed class PrivateDeclaration : CatalogElement
+    {
+        [Predefined]
+        private static PrivateDeclaration One => new();
+    }
+
+    [Catalog("other_type_declaration")]
+    private sealed class OtherTypeDeclaration : CatalogElement
+    {
+        [Predefined]
+        public static Country One => new();
+    }
+
+    // The base class is not the class of the element: a declaration answers an element of the class itself.
+    [Catalog("base_type_declaration")]
+    private sealed class BaseTypeDeclaration : CatalogElement
+    {
+        [Predefined]
+        public static CatalogElement One => new BaseTypeDeclaration();
+    }
+
+    [Catalog("null_declaration")]
+    private sealed class NullDeclaration : CatalogElement
+    {
+        [Predefined]
+        public static NullDeclaration? Nothing => null;
+    }
+
+    [Catalog("throwing")]
+    private sealed class ThrowingDeclaration : CatalogElement
+    {
+        [Predefined]
+        public static ThrowingDeclaration Broken => throw new InvalidOperationException("The property is broken.");
+    }
+
+    [Catalog("flat_with_parent")]
+    private sealed class FlatWithParent : CatalogElement
+    {
+        [Predefined]
+        public static FlatWithParent Root => new();
+
+        [Predefined(Parent = nameof(Root))]
+        public static FlatWithParent Leaf => new();
+    }
+
+    [Catalog("unknown_parent", Hierarchy = CatalogHierarchy.Elements)]
+    private sealed class UnknownParent : CatalogElement
+    {
+        [Predefined(Parent = "Root")]
+        public static UnknownParent Leaf => new();
+    }
+
+    [Catalog("own_parent", Hierarchy = CatalogHierarchy.Elements)]
+    private sealed class OwnParent : CatalogElement
+    {
+        [Predefined(Parent = nameof(Leaf))]
+        public static OwnParent Leaf => new();
+    }
+
+    [Catalog("parent_circle", Hierarchy = CatalogHierarchy.Elements)]
+    private sealed class ParentCircle : CatalogElement
+    {
+        [Predefined(Parent = nameof(Two))]
+        public static ParentCircle One => new();
+
+        [Predefined(Parent = nameof(One))]
+        public static ParentCircle Two => new();
+    }
+
+    [Catalog("element_as_parent", Hierarchy = CatalogHierarchy.GroupsAndElements)]
+    private sealed class ElementAsParent : CatalogElement
+    {
+        [Predefined]
+        public static ElementAsParent NotAGroup => new();
+
+        [Predefined(Parent = nameof(NotAGroup))]
+        public static ElementAsParent Leaf => new();
+    }
+
+    [Catalog("unowned_with_owner")]
+    private sealed class UnownedWithOwner : CatalogElement
+    {
+        [Predefined(Owner = "Something")]
+        public static UnownedWithOwner One => new();
+    }
+
+    [Catalog("parent_twice", Hierarchy = CatalogHierarchy.Elements)]
+    private sealed class ParentTwice : CatalogElement
+    {
+        [Predefined]
+        public static ParentTwice Root => new();
+
+        [Predefined(Parent = nameof(Root))]
+        public static ParentTwice Leaf => new() { Parent = Guid.NewGuid() };
+    }
+
+    [Catalog("owner_twice", Owner = typeof(Country))]
+    private sealed class OwnerTwice : CatalogElement
+    {
+        [Predefined(Owner = "Something")]
+        public static OwnerTwice One => new() { Owner = Guid.NewGuid() };
+    }
+
+    [Catalog("no_owner", Owner = typeof(Country))]
+    private sealed class NoOwner : CatalogElement
+    {
+        private static readonly Guid _given = Guid.NewGuid();
+
+        [Predefined]
+        public static NoOwner One => new() { Id = _given };
+
+        public static Guid Given => _given;
+    }
+
+    [Catalog("one_id")]
+    private sealed class OneId : CatalogElement
+    {
+        private static readonly Guid _given = Guid.NewGuid();
+
+        [Predefined]
+        public static OneId First => new() { Id = _given };
+
+        [Predefined]
+        public static OneId Second => new() { Id = _given };
+
+        public static Guid Given => _given;
+    }
+
+    [Catalog("one_code", CodeLength = 3)]
+    private sealed class OneCode : CatalogElement
+    {
+        [Predefined]
+        public static OneCode First => new() { Code = "USD" };
+
+        [Predefined]
+        public static OneCode Second => new() { Code = "USD" };
+    }
+
+    [Catalog("free_element", CodeLength = 3)]
+    private sealed class FreeElement : CatalogElement
+    {
+        private static readonly Guid _given = Guid.NewGuid();
+
+        [Predefined]
+        public static FreeElement Free => new() { Id = _given };
+
+        public static Guid Given => _given;
+    }
+
+    [Catalog("predefined_column")]
+    private sealed class PredefinedColumn : CatalogElement
+    {
+        [Requisite(ColumnName = "predefined")]
+        public string? Name { get; set; }
     }
 
     private enum LongKind : long

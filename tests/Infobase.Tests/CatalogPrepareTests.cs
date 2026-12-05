@@ -15,6 +15,7 @@ public sealed class CatalogPrepareTests
         .Catalog<Warehouse>()
         .Catalog<Division>()
         .Catalog<Project>()
+        .Catalog<Currency>()
         .Catalog<Ticket>()).Model;
 
     [Theory]
@@ -120,6 +121,37 @@ public sealed class CatalogPrepareTests
 
         Assert.Equal("00000000001", element.Code);
         Assert.Null(element.CodePrefix);
+    }
+
+    [Fact]
+    public void An_insert_leaves_the_name_of_a_predefined_element_out_however_the_object_is_marked()
+    {
+        var element = new Currency { Description = "Pound", Code = "GBP", Predefined = "Gbp" };
+
+        InfobaseSession.Prepare(Model().GetCatalog<Currency>(), element, inserting: true);
+
+        // A predefined element comes from its declaration alone: only a write of the predefined elements gives the name.
+        Assert.Null(element.Predefined);
+    }
+
+    [Fact]
+    public void An_update_keeps_the_name_of_the_predefined_element_the_object_was_read_with()
+    {
+        var element = new Currency { Id = Guid.NewGuid(), Code = "USD", Predefined = "Usd", Version = 3 };
+
+        InfobaseSession.Prepare(Model().GetCatalog<Currency>(), element, inserting: false);
+
+        Assert.Equal("Usd", element.Predefined);
+    }
+
+    [Fact]
+    public void A_catalog_that_declares_no_predefined_element_leaves_the_name_out()
+    {
+        var element = new Warehouse { Id = Guid.NewGuid(), Code = "000001", Predefined = "Central", Version = 1 };
+
+        InfobaseSession.Prepare(Model().GetCatalog<Warehouse>(), element, inserting: false);
+
+        Assert.Null(element.Predefined);
     }
 
     [Fact]

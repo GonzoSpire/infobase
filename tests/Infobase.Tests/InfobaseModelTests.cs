@@ -149,6 +149,20 @@ public sealed class InfobaseModelTests
     }
 
     [Fact]
+    public void An_owner_of_a_predefined_element_given_by_a_name_is_a_predefined_element_of_the_owner()
+    {
+        var error = Assert.Throws<InvalidOperationException>(() => new InfobaseStore(options => options
+            .WithConnectionString("Host=localhost")
+            .Catalog<Country>()
+            .Catalog<WheelOfNothing>()));
+
+        Assert.Equal(
+            "The predefined element 'Front' of the catalog 'wheels_of_nothing' has the owner 'Truck', "
+            + "which is not a predefined element of the catalog 'countries'.",
+            error.Message);
+    }
+
+    [Fact]
     public void A_catalog_and_a_register_may_share_a_name()
     {
         using var store = new InfobaseStore(options => options
@@ -188,6 +202,14 @@ public sealed class InfobaseModelTests
     [Catalog("prices")]
     private sealed class NamedPrices : CatalogElement
     {
+    }
+
+    // Its owner is a catalog that declares no predefined element, and none of the name given.
+    [Catalog("wheels_of_nothing", Owner = typeof(Country))]
+    private sealed class WheelOfNothing : CatalogElement
+    {
+        [Predefined(Owner = "Truck")]
+        public static WheelOfNothing Front => new();
     }
 
     [InformationRegister("prices")]

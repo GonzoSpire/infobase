@@ -28,7 +28,10 @@ public sealed partial class InfobaseSqlBuilder
     /// Creates the schema <c>reg</c> and the table and the indexes of every register, and the
     /// schema <c>cat</c> and those of every catalog. The part of the catalogs comes only when the
     /// model has one. In a store that keeps tenants every table gets its column, and its
-    /// row-level security. Safe to run again.
+    /// row-level security. Every table of a catalog gets the column of the names of its predefined
+    /// elements, and a catalog that declares some gets the unique index on it. Safe to run again,
+    /// with one exception: on a table made before that column, which nothing alters, the script of
+    /// a catalog that declares predefined elements is refused until the application adds the column.
     /// </summary>
     public string CreateScript() => RegisterScript() + CatalogScript();
 

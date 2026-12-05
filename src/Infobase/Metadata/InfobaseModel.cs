@@ -73,6 +73,17 @@ public sealed class InfobaseModel
             }
 
             catalog.Owner = owner;
+
+            // An owner given by a name is a predefined element of the owner of the catalog: its declarations are known only here.
+            foreach (var declared in catalog.Predefined.Where(declared => declared.Owner is { }))
+            {
+                if (owner.Predefined.All(other => other.Name != declared.Owner))
+                {
+                    throw new InvalidOperationException(
+                        $"The predefined element '{declared.Name}' of the catalog '{catalog.Name}' has the owner '{declared.Owner}', "
+                        + $"which is not a predefined element of the catalog '{owner.Name}'.");
+                }
+            }
         }
 
         foreach (var catalog in catalogs.Where(catalog => catalog.Owner is not null))
