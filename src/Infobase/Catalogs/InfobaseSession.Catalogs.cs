@@ -390,7 +390,8 @@ public sealed partial class InfobaseSession
     /// The catalog is not hierarchical. Nothing is written: the element is not stored or is of
     /// another version than the one given, the parent cannot stand above it, or the code of the
     /// element is not unique among the elements of the new parent in a catalog whose codes are
-    /// unique within the parent.
+    /// unique within the parent; inside a transaction the sentence says that the transaction is
+    /// aborted.
     /// </exception>
     public async Task MoveAsync<T>(Guid id, Guid? parent, long version = 0, CancellationToken cancellationToken = default)
         where T : CatalogElement

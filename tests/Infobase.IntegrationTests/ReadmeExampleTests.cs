@@ -53,7 +53,7 @@ public sealed class ReadmeExampleTests(PostgresFixture fixture)
         await session.UpdateAsync(lens, Ct);
 
         // A group moves under another one in one call, with everything under it: only the group is written.
-        await session.MoveAsync<Nomenclature>(filters.Id, lenses.Id, filters.Version, Ct);
+        await session.MoveAsync<Nomenclature>(filters.Id, lenses.Id, filters.Version, cancellationToken: Ct);
         Assert.Equal(lenses.Id, (await session.GetAsync<Nomenclature>(filters.Id, Ct))!.Parent);
 
         // A set is updated and deleted the same way, as a whole.
