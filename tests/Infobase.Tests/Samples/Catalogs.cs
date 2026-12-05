@@ -16,12 +16,33 @@ public sealed class Nomenclature : CatalogElement
     public bool Service { get; set; }
 }
 
-/// <summary>Units of goods: owned by the nomenclature, with a code of 5 characters unique within the owner.</summary>
-[Catalog("units", Owner = typeof(Nomenclature), CodeLength = 5, CodeSeries = CodeSeries.WithinOwner)]
+/// <summary>
+/// Units of goods: owned by the nomenclature, with a code of 5 characters unique within the
+/// owner, and numbered by the library: a unit written without a code gets the next one of its owner.
+/// </summary>
+[Catalog("units", Owner = typeof(Nomenclature), CodeLength = 5, CodeSeries = CodeSeries.WithinOwner, Autonumbering = true)]
 public sealed class Unit : CatalogElement
 {
     [Requisite]
     public decimal Factor { get; set; }
+}
+
+/// <summary>Warehouses: a flat catalog numbered by the library across the whole catalog, with a code of 6 characters.</summary>
+[Catalog("warehouses", CodeLength = 6, Autonumbering = true)]
+public sealed class Warehouse : CatalogElement
+{
+}
+
+/// <summary>Divisions in groups and elements, numbered by the library: a group written without a code gets one too.</summary>
+[Catalog("divisions", Hierarchy = CatalogHierarchy.GroupsAndElements, CodeLength = 4, Autonumbering = true)]
+public sealed class Division : CatalogElement
+{
+}
+
+/// <summary>Projects in a hierarchy of elements, numbered by the library within the parent, where the root is one series.</summary>
+[Catalog("projects", Hierarchy = CatalogHierarchy.Elements, CodeLength = 6, CodeSeries = CodeSeries.WithinParent, Autonumbering = true)]
+public sealed class Project : CatalogElement
+{
 }
 
 /// <summary>Packages of a unit: owned by the units, two levels under the nomenclature.</summary>

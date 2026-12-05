@@ -273,6 +273,16 @@ public sealed class FilterTranslatorTests
     }
 
     [Fact]
+    public void The_prefix_of_the_code_is_no_field_of_a_condition()
+    {
+        using var store = CreateCatalogStore();
+
+        Assert.Equal(
+            "'CodePrefix' is not a stored field of the catalog 'warehouses' and cannot be used in its condition.",
+            Assert.Throws<NotSupportedException>(() => store.Sql.Select<Warehouse>(x => x.CodePrefix == "AB")).Message);
+    }
+
+    [Fact]
     public void The_readers_of_a_parent_of_an_owner_and_of_a_hierarchy_take_a_condition_as_the_select_does()
     {
         using var store = CreateCatalogStore();
@@ -344,7 +354,8 @@ public sealed class FilterTranslatorTests
         .Catalog<Job>()
         .Catalog<Country>()
         .Catalog<Partner>()
-        .Catalog<Offer>());
+        .Catalog<Offer>()
+        .Catalog<Warehouse>());
 
     // The condition part of a statement: from the first AND to the end of its line.
     private static string Condition(string text)

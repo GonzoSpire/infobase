@@ -79,6 +79,20 @@ public static class CatalogTypeInspector
                 $"'{type.FullName}' has the code series WithinParent and no hierarchy: set Hierarchy, or another series.");
         }
 
+        // A number is given where codes are unique, and it is read from the codes stored: the catalog needs both.
+        if (attribute.Autonumbering && attribute.CodeLength == 0)
+        {
+            throw new InvalidOperationException(
+                $"'{type.FullName}' has autonumbering and no code: set CodeLength, or turn autonumbering off.");
+        }
+
+        if (attribute.Autonumbering && attribute.CodeLength > 0 && attribute.CodeSeries == CodeSeries.None)
+        {
+            throw new InvalidOperationException(
+                $"'{type.FullName}' has autonumbering and the code series None: a number is given where codes are unique. "
+                + "Set CodeSeries, or turn autonumbering off.");
+        }
+
         var requisites = type.GetProperties(BindingFlags.Public | BindingFlags.Instance)
             .Where(property => property.IsDefined(typeof(FieldAttribute), inherit: false))
             .OrderBy(property => property.MetadataToken)
@@ -94,7 +108,7 @@ public static class CatalogTypeInspector
         // Without a code there is nothing to be unique: WholeCatalog is the default of the attribute, not a choice.
         var codeSeries = attribute.CodeLength > 0 ? attribute.CodeSeries : CodeSeries.None;
         return new CatalogDefinition(
-            type, name, attribute.Hierarchy, attribute.Owner, attribute.CodeLength, attribute.DescriptionLength, codeSeries, requisites);
+            type, name, attribute.Hierarchy, attribute.Owner, attribute.CodeLength, attribute.DescriptionLength, codeSeries, attribute.Autonumbering, requisites);
     }
 
     private static CatalogField CreateField(Type type, PropertyInfo property)

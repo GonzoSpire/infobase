@@ -1,3 +1,4 @@
+using Infobase.Catalogs;
 using Infobase.Registers;
 using Infobase.Tests.Samples;
 
@@ -227,6 +228,23 @@ public sealed class CreateScriptTests
                 "delivery" smallint,
                 CONSTRAINT "pk_offers" PRIMARY KEY ("id")
             """, store.Sql.CreateScript());
+    }
+
+    [Fact]
+    public void Autonumbering_adds_nothing_to_the_script()
+    {
+        static string Script(Type catalog) => new InfobaseStore(options => options
+            .WithConnectionString("Host=localhost")
+            .Catalog(catalog)).Sql.CreateScript();
+
+        // A numbered catalog keeps its numbers in its own codes: no table, no sequence and no column stands for them.
+        Assert.Equal(Script(typeof(NumberlessWarehouse)), Script(typeof(Warehouse)));
+    }
+
+    // The same catalog as the warehouse of the samples, without autonumbering.
+    [Catalog("warehouses", CodeLength = 6)]
+    private sealed class NumberlessWarehouse : CatalogElement
+    {
     }
 
     private enum RateKind : short

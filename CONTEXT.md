@@ -108,10 +108,20 @@ The catalog whose elements own the elements of an owned catalog: the `Owner` of 
 A catalog with an owner. It has one, and every element and group of it has an owner.
 
 **Code, description**:
-The `Code` and the `Description` of an element: strings of at most `CodeLength` and `DescriptionLength` characters, and a length of zero means the catalog has none. In a catalog with a code every element has one; a group may have none, and when it has one it is unique in the code series like the code of an element.
+The `Code` and the `Description` of an element: strings of at most `CodeLength` and `DescriptionLength` characters, and a length of zero means the catalog has none. In a catalog with a code every element has one, given by the application or by the autonumbering of the catalog; a group may have none where there is no autonumbering, and when it has one it is unique in the code series like the code of an element.
 
 **Code series**:
 The scope in which the codes of a catalog are unique, `CodeSeries`: the whole catalog, the owner or the parent. `None`: they are not checked.
+
+**Autonumbering**:
+The giving of a code by the library to an element of a catalog with `Autonumbering` written without one, a group too: the prefix of the element and the next number of its code series. As in 1C:Enterprise, the next number is read from the codes stored, one more than the greatest of them, and nothing is kept apart from the elements: a code given by hand moves the numbering past it, and a transaction that is rolled back gives its number back.
+_Avoid_: Counter, sequence
+
+**Number**:
+The digits of a code given by autonumbering, after the prefix: one more than the greatest number stored under the prefix in the code series, or given in the same write, written in all the digits the code has left after the prefix.
+
+**Prefix**:
+The `CodePrefix` of an element: what stands before the number of the code given to it by autonumbering. Null by default, and then the number fills the code. Only an insert into a catalog with autonumbering reads it.
 
 **Deletion mark**:
 The `DeletionMark` of an element, set and cleared by `SetDeletionMarkAsync` for the element, everything under it and the elements of the catalogs owned by it and by everything under it. A marked element is read like any other.

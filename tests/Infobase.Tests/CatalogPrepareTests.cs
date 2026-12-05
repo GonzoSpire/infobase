@@ -11,7 +11,11 @@ public sealed class CatalogPrepareTests
         .Catalog<Nomenclature>()
         .Catalog<Unit>()
         .Catalog<Job>()
-        .Catalog<Country>()).Model;
+        .Catalog<Country>()
+        .Catalog<Warehouse>()
+        .Catalog<Division>()
+        .Catalog<Project>()
+        .Catalog<Ticket>()).Model;
 
     [Theory]
     [InlineData(true)]
@@ -39,14 +43,83 @@ public sealed class CatalogPrepareTests
     [Fact]
     public void An_object_that_claims_to_be_a_group_in_a_catalog_without_groups_is_an_element_and_needs_a_code()
     {
-        var element = new Unit { Id = Guid.NewGuid(), Code = "", IsGroup = true, Owner = Guid.NewGuid() };
+        var element = new Ticket { Id = Guid.NewGuid(), Code = "", IsGroup = true, Owner = Guid.NewGuid() };
 
         var error = Assert.Throws<InvalidOperationException>(
-            () => InfobaseSession.Prepare(Model().GetCatalog<Unit>(), element, inserting: true));
+            () => InfobaseSession.Prepare(Model().GetCatalog<Ticket>(), element, inserting: true));
 
         // The kind is left out first: the catalog stores no groups, so the object cannot pass for one to escape its code.
         Assert.False(element.IsGroup);
         Assert.Contains($"the code of the element '{element.Id}' is empty", error.Message);
+    }
+
+    [Fact]
+    public void An_element_of_a_catalog_with_autonumbering_is_left_without_a_code_for_the_write_to_give_one()
+    {
+        var model = Model();
+        var element = new Warehouse { Id = Guid.NewGuid(), Description = "Central" };
+        var prefixed = new Unit { Id = Guid.NewGuid(), Owner = Guid.NewGuid(), CodePrefix = "AB" };
+        var group = new Division { Id = Guid.NewGuid(), Description = "Sales", IsGroup = true };
+
+        InfobaseSession.Prepare(model.GetCatalog<Warehouse>(), element, inserting: true);
+        InfobaseSession.Prepare(model.GetCatalog<Unit>(), prefixed, inserting: true);
+        InfobaseSession.Prepare(model.GetCatalog<Division>(), group, inserting: true);
+
+        Assert.Null(element.Code);
+        Assert.Equal("AB", prefixed.CodePrefix);
+        Assert.Null(group.Code);
+
+        // An empty prefix is no prefix, and an element with a code of its own keeps it: only an element to be numbered has its prefix checked.
+        prefixed.CodePrefix = "";
+        InfobaseSession.Prepare(model.GetCatalog<Unit>(), prefixed, inserting: true);
+        Assert.Null(prefixed.CodePrefix);
+        prefixed.Code = "00001";
+        prefixed.CodePrefix = "TOO LONG FOR THE CODE";
+        InfobaseSession.Prepare(model.GetCatalog<Unit>(), prefixed, inserting: true);
+        Assert.Equal("00001", prefixed.Code);
+        Assert.Equal("TOO LONG FOR THE CODE", prefixed.CodePrefix);
+
+        // An update never numbers: an element stored without a code is refused as in any catalog.
+        prefixed.Code = null;
+        prefixed.Version = 1;
+        Assert.Contains("is empty", Assert.Throws<InvalidOperationException>(
+            () => InfobaseSession.Prepare(model.GetCatalog<Unit>(), prefixed, inserting: false)).Message);
+    }
+
+    [Fact]
+    public void A_prefix_that_leaves_no_digit_is_refused_before_the_database_is_touched()
+    {
+        var element = new Unit { Id = Guid.NewGuid(), Owner = Guid.NewGuid(), CodePrefix = "ABCDE" };
+
+        // The code of the unit has five characters: a prefix of five leaves no digit for the number.
+        Assert.Contains($"The prefix 'ABCDE' of the code of the element '{element.Id}' leaves no digit in the code of the catalog 'units', which has at most 5 characters.",
+            Assert.Throws<InvalidOperationException>(
+                () => InfobaseSession.Prepare(Model().GetCatalog<Unit>(), element, inserting: true)).Message);
+        Assert.Null(element.Code);
+
+        var set = new[]
+        {
+            new Unit { Id = Guid.NewGuid(), Owner = Guid.NewGuid() },
+            new Unit { Id = Guid.NewGuid(), Owner = Guid.NewGuid(), CodePrefix = "ABCD" },
+            new Unit { Id = Guid.NewGuid(), Owner = Guid.NewGuid(), CodePrefix = "ABCDEF" },
+        };
+        var error = Assert.Throws<CatalogWriteException>(
+            () => InfobaseSession.Prepare(Model().GetCatalog<Unit>(), set, inserting: true));
+
+        // Elements left without a code are no double: the one refused is the one whose prefix leaves no digit.
+        Assert.Equal([set[2].Id], error.Refused.Select(refusal => refusal.Id).ToArray());
+        Assert.Contains("leaves no digit", error.Refused[0].Reason);
+    }
+
+    [Fact]
+    public void A_prefix_is_left_out_of_a_catalog_without_autonumbering()
+    {
+        var element = new Nomenclature { Id = Guid.NewGuid(), Code = "00000000001", CodePrefix = "AB" };
+
+        InfobaseSession.Prepare(Model().GetCatalog<Nomenclature>(), element, inserting: true);
+
+        Assert.Equal("00000000001", element.Code);
+        Assert.Null(element.CodePrefix);
     }
 
     [Fact]
@@ -213,5 +286,11 @@ public sealed class CatalogPrepareTests
 
         Assert.Equal([id, id], error.Refused.Select(refusal => refusal.Id).ToArray());
         Assert.All(error.Refused, refusal => Assert.Null(refusal.Element));
+    }
+
+    // Tickets of a nomenclature: owned, with a code and without autonumbering, the catalog of the tests of what a code asks of an element.
+    [Catalog("tickets", Owner = typeof(Nomenclature), CodeLength = 5)]
+    private sealed class Ticket : CatalogElement
+    {
     }
 }

@@ -1,4 +1,7 @@
+using System.Data;
+using System.Globalization;
 using System.Linq.Expressions;
+using System.Numerics;
 using Infobase.Catalogs;
 using Npgsql;
 
@@ -11,10 +14,12 @@ public sealed partial class InfobaseSession
 
     /// <summary>
     /// Inserts an element of a catalog. An element without an id gets one before the statement,
-    /// and the version of its row is set on the object after it. The statement itself checks the
-    /// parent and the owner of the element, so nothing is written when the parent is missing, is
-    /// no group where only a group can stand above, is of another owner, is the element itself
-    /// or below it, or when the owner is missing.
+    /// and the version of its row is set on the object after it. In a catalog with
+    /// autonumbering an element written without a code gets the next one of its code series,
+    /// the prefix of the element and a number in all the remaining digits; the code is set on
+    /// the object. The statement itself checks the parent and the owner of the element, so
+    /// nothing is written when the parent is missing, is no group where only a group can stand
+    /// above, is of another owner, is the element itself or below it, or when the owner is missing.
     /// </summary>
     /// <typeparam name="T">Element class of the catalog.</typeparam>
     /// <param name="element">The element to insert. Its standard attributes the catalog does not store are left out.</param>
@@ -23,7 +28,8 @@ public sealed partial class InfobaseSession
     /// Nothing is written: the catalog has a code and the code of an element is empty or too
     /// long, the description is too long, an owned catalog has an element without an owner, the
     /// id is already stored, the code is not unique, or the parent or the owner cannot stand
-    /// above the element.
+    /// above the element. The prefix of the code leaves no digit or no number is left under it.
+    /// The element is to be numbered in a transaction of another isolation level than ReadCommitted.
     /// </exception>
     public async Task InsertAsync<T>(T element, CancellationToken cancellationToken = default)
         where T : CatalogElement
@@ -38,6 +44,8 @@ public sealed partial class InfobaseSession
         {
             try
             {
+                await NumberAsync(catalog, [element], token);
+
                 // The statement answers the version of the new row: no row means that a check failed.
                 if (await ExecuteScalarAsync(_store.Sql.Insert(catalog, element), token) is not long version)
                 {
@@ -57,10 +65,12 @@ public sealed partial class InfobaseSession
     /// Inserts a set of elements in one statement, as a whole: when one element is refused,
     /// nothing is written, and the transaction of the caller stays usable. Every element
     /// without an id gets one before the statement, and the version of its row is set on the
-    /// object after it. The statement checks the parent and the owner of every element, as an
-    /// insert of one element does, and that no id and no code of the set is stored already.
-    /// The elements of a set do not refer to one another: the parent of an element of the set
-    /// is stored before the set is written.
+    /// object after it. In a catalog with autonumbering every element written without a code
+    /// gets the next one of its code series, in the order of the set: the prefix of each and a
+    /// number in all the remaining digits. The statement checks the parent and the owner of
+    /// every element, as an insert of one element does, and that no id and no code of the set
+    /// is stored already. The elements of a set do not refer to one another: the parent of an
+    /// element of the set is stored before the set is written.
     /// </summary>
     /// <typeparam name="T">Element class of the catalog.</typeparam>
     /// <param name="elements">
@@ -71,13 +81,15 @@ public sealed partial class InfobaseSession
     /// <exception cref="CatalogWriteException">
     /// Nothing is written: an element cannot be written, as <see cref="InsertAsync{T}"/> refuses
     /// one; two elements of the set share an id or a code; the parent of an element is in the
-    /// set; or the statement refused an element, by a check of the parent or of the owner or by
-    /// an id or a code that is stored already. The exception names every element refused with
-    /// its reason.
+    /// set; no number is left for an element under its prefix; or the statement refused an
+    /// element, by a check of the parent or of the owner or by an id or a code that is stored
+    /// already. The exception names every element refused with its reason.
     /// </exception>
     /// <exception cref="InvalidOperationException">
-    /// Another session stored the id or the code of an element of the set while the set was
-    /// being written. Inside a transaction the sentence says that the transaction is aborted.
+    /// The set has an element to be numbered and the transaction of the session is of another
+    /// isolation level than ReadCommitted. Or another session stored the id or the code of an
+    /// element of the set while the set was being written; inside a transaction the sentence
+    /// says that the transaction is aborted.
     /// </exception>
     public async Task InsertManyAsync<T>(IEnumerable<T> elements, CancellationToken cancellationToken = default)
         where T : CatalogElement
@@ -100,6 +112,7 @@ public sealed partial class InfobaseSession
             Dictionary<Guid, long> written;
             try
             {
+                await NumberAsync(catalog, set, token);
                 written = await ReadVersionsAsync(_store.Sql.InsertMany(catalog, set), token);
             }
             catch (PostgresException exception) when (exception.SqlState == UniqueViolation)
@@ -488,7 +501,8 @@ public sealed partial class InfobaseSession
     /// Checks that an element can be written, before the database is touched, and fills what a
     /// write fills: the id of a new element, and nothing of what the catalog does not store. A
     /// standard attribute the catalog does not store is left out, as the period of a record of a
-    /// register without periodicity.
+    /// register without periodicity. In a catalog with autonumbering an element left without a
+    /// code stays without one: the write gives it the next of its code series.
     /// </summary>
     /// <exception cref="InvalidOperationException">The element cannot be written. Nothing reaches the database.</exception>
     internal static void Prepare<T>(CatalogDefinition catalog, T element, bool inserting)
@@ -522,9 +536,13 @@ public sealed partial class InfobaseSession
             element.IsGroup = false;
         }
 
-        if (!catalog.HasCode || (element.IsGroup && string.IsNullOrEmpty(element.Code)))
+        if (!catalog.HasCode)
         {
-            // A group may have no code: it is left out as the code of a catalog without one.
+            element.Code = null;
+        }
+        else if (string.IsNullOrEmpty(element.Code) && (element.IsGroup || (catalog.HasAutonumbering && inserting)))
+        {
+            // A group may have no code, and in a catalog with autonumbering the write gives the next one to an element left without: the code is left out here in both.
             element.Code = null;
         }
         else if (string.IsNullOrEmpty(element.Code))
@@ -538,6 +556,22 @@ public sealed partial class InfobaseSession
             throw new InvalidOperationException(
                 $"The code '{element.Code}' of the element '{element.Id}' has {element.Code.Length} characters; "
                 + $"the code of the catalog '{catalog.Name}' has at most {catalog.CodeLength}.");
+        }
+
+        if (!catalog.HasAutonumbering)
+        {
+            element.CodePrefix = null;
+        }
+        else if (inserting && element.Code is null)
+        {
+            // The write numbers the element after its prefix: at least one digit of the code is left for the number.
+            element.CodePrefix = string.IsNullOrEmpty(element.CodePrefix) ? null : element.CodePrefix;
+            if (element.CodePrefix is { } prefix && prefix.Length >= catalog.CodeLength)
+            {
+                throw new InvalidOperationException(
+                    $"The prefix '{prefix}' of the code of the element '{element.Id}' leaves no digit in the code of the catalog '{catalog.Name}', "
+                    + $"which has at most {catalog.CodeLength} characters.");
+            }
         }
 
         if (!catalog.HasDescription)
@@ -652,6 +686,211 @@ public sealed partial class InfobaseSession
         if (refused.Count > 0)
         {
             throw new CatalogWriteException(catalog.Name, rows.Count, refused);
+        }
+    }
+
+    /// <summary>
+    /// Gives a code to every element written without one, inside the transaction of the write:
+    /// locks the code series of each, reads the greatest code stored under the prefix of each,
+    /// and numbers the elements after it, in the order of the set. The greatest code is read
+    /// in a statement of its own, after the lock, so that it is what the transaction before it
+    /// committed: two writes never take one number.
+    /// </summary>
+    /// <exception cref="InvalidOperationException">
+    /// The transaction of the session is of another isolation level than ReadCommitted, or an
+    /// element written alone cannot be numbered.
+    /// </exception>
+    /// <exception cref="CatalogWriteException">An element of a set cannot be numbered.</exception>
+    private async Task NumberAsync<T>(CatalogDefinition catalog, IReadOnlyList<T> elements, CancellationToken cancellationToken)
+        where T : CatalogElement
+    {
+        if (!catalog.HasAutonumbering || elements.All(element => element.Code is not null))
+        {
+            return;
+        }
+
+        // Under another isolation level the greatest code would be read as of the start of the transaction, not as it stands after the wait for the lock.
+        RequireReadCommitted(catalog);
+        await ExecuteAsync(_store.Sql.LockSeries(catalog, SeriesToLock(catalog, elements)), cancellationToken);
+        var targets = elements
+            .Where(element => element.Code is null)
+            .Select(element => KeyOf(catalog, element))
+            .Distinct()
+            .ToList();
+        var greatest = await ReadGreatestAsync(_store.Sql.GreatestCodes(catalog, targets), catalog, cancellationToken);
+
+        // A code of another form stands above the numbered ones of its prefix: the series where the greatest is of another form are read again, for the numbered form alone.
+        var other = targets.Where(target => greatest.TryGetValue(target, out var code) && code is not null && NumberOf(catalog, target.Prefix, code) is null).ToList();
+        if (other.Count > 0)
+        {
+            foreach (var (series, exact) in await ReadGreatestAsync(_store.Sql.GreatestExactCodes(catalog, other), catalog, cancellationToken))
+            {
+                greatest[series] = exact;
+            }
+        }
+
+        Number(catalog, elements, greatest);
+    }
+
+    /// <summary>
+    /// Gives a code to the elements written without one, in the order of the set: the prefix of
+    /// each and one more than the greatest number among the codes read from the database and
+    /// the codes the set holds in the same code series that are of the form under the same
+    /// prefix, given by hand or given by the library to an element before. A prefix that is
+    /// another followed by digits alone has its room inside the room of that other one, so the
+    /// two are numbered past one another. A number that does not fit the digits the code has
+    /// left after the prefix refuses the element: an element written alone with an
+    /// <see cref="InvalidOperationException"/>, a set with a <see cref="CatalogWriteException"/>.
+    /// </summary>
+    internal static void Number<T>(
+        CatalogDefinition catalog,
+        IReadOnlyList<T> elements,
+        IReadOnlyDictionary<(Guid? Series, string Prefix), string?> greatest)
+        where T : CatalogElement
+    {
+        // The codes the set holds, by series: those given by hand, then those the library gives as it goes.
+        var held = new Dictionary<Guid, List<string>>();
+        foreach (var element in elements.Where(element => element.Code is not null))
+        {
+            Hold(held, catalog, element, element.Code!);
+        }
+
+        var unnumbered = elements.Where(element => element.Code is null).ToList();
+        var keys = unnumbered.Select(element => KeyOf(catalog, element)).Distinct().ToList();
+
+        // The next number free under a series and a prefix the set has numbered in before.
+        var next = new Dictionary<(Guid? Series, string Prefix), BigInteger>();
+        var refused = new List<RefusedElement>();
+        foreach (var element in unnumbered)
+        {
+            var key = KeyOf(catalog, element);
+            BigInteger number;
+            if (next.TryGetValue(key, out var free))
+            {
+                number = free;
+            }
+            else
+            {
+                var stored = (greatest.TryGetValue(key, out var code) ? NumberOf(catalog, key.Prefix, code) : null) ?? BigInteger.Zero;
+                var hand = held.TryGetValue(key.Series ?? Guid.Empty, out var codes) ? codes.Select(code => NumberOf(catalog, key.Prefix, code) ?? BigInteger.Zero).Max() : BigInteger.Zero;
+                number = (stored > hand ? stored : hand) + 1;
+            }
+
+            var digits = catalog.CodeLength - key.Prefix.Length;
+            if (number >= BigInteger.Pow(10, digits))
+            {
+                refused.Add(new RefusedElement(element.Id, Exhausted(catalog, element, digits), element));
+                continue;
+            }
+
+            element.Code = key.Prefix + number.ToString(CultureInfo.InvariantCulture).PadLeft(digits, '0');
+            Hold(held, catalog, element, element.Code);
+
+            // A prefix that is another followed by digits alone has its room inside the room of that other one, and a code given under either is of the form under both: the numbering under the other goes past it. A prefix the set has not numbered in yet reads the code among those the set holds when it comes to it.
+            foreach (var other in keys)
+            {
+                if (other != key && other.Series == key.Series && next.TryGetValue(other, out var candidate) && NumberOf(catalog, other.Prefix, element.Code) is { } under && candidate <= under)
+                {
+                    next[other] = under + 1;
+                }
+            }
+
+            next[key] = number + 1;
+        }
+
+        if (refused.Count > 0)
+        {
+            if (elements.Count == 1)
+            {
+                throw new InvalidOperationException(refused[0].Reason);
+            }
+
+            throw new CatalogWriteException(catalog.Name, elements.Count, refused);
+        }
+    }
+
+    // The series and the prefix an element without a code is numbered under: the empty prefix when it has none.
+    private static (Guid? Series, string Prefix) KeyOf(CatalogDefinition catalog, CatalogElement element) =>
+        (SeriesOf(catalog, element), element.CodePrefix ?? string.Empty);
+
+    // Puts a code among those a set holds in the series of the element. The root is Guid.Empty, which no stored element has for its id.
+    private static void Hold(Dictionary<Guid, List<string>> held, CatalogDefinition catalog, CatalogElement element, string code)
+    {
+        var series = SeriesOf(catalog, element) ?? Guid.Empty;
+        if (!held.TryGetValue(series, out var codes))
+        {
+            held[series] = codes = [];
+        }
+
+        codes.Add(code);
+    }
+
+    // The number of a code of the form the library gives, the prefix and digits in all the remaining digits of the code; null for a code of any other form.
+    private static BigInteger? NumberOf(CatalogDefinition catalog, string prefix, string? code)
+    {
+        if (code is null || code.Length != catalog.CodeLength || !code.StartsWith(prefix, StringComparison.Ordinal))
+        {
+            return null;
+        }
+
+        var number = code[prefix.Length..];
+        return number.All(char.IsAsciiDigit) ? BigInteger.Parse(number, CultureInfo.InvariantCulture) : null;
+    }
+
+    // The code series an element is numbered in: its owner, its parent with null for the root, or nothing where the whole catalog is one series.
+    private static Guid? SeriesOf(CatalogDefinition catalog, CatalogElement element) => catalog.CodeSeries switch
+    {
+        CodeSeries.WithinOwner => element.Owner,
+        CodeSeries.WithinParent => element.Parent,
+        _ => null,
+    };
+
+    // The series to lock, each once and in ascending order with the root first: every session takes them in this order, so that two sets never wait for each other.
+    private static Guid?[] SeriesToLock<T>(CatalogDefinition catalog, IReadOnlyList<T> elements)
+        where T : CatalogElement =>
+        elements.Where(element => element.Code is null).Select(element => SeriesOf(catalog, element)).Distinct().OrderBy(series => series).ToArray()!;
+
+    private static string Exhausted(CatalogDefinition catalog, CatalogElement element, int digits) =>
+        $"The element '{element.Id}' cannot be numbered {Scope(catalog, element)}: every number of {digits} {(digits == 1 ? "digit" : "digits")}"
+        + (element.CodePrefix is { } prefix ? $" after the prefix '{prefix}'" : string.Empty) + " is taken.";
+
+    /// <summary>
+    /// Reads the greatest code stored under each series and prefix, as <c>Sql.GreatestCodes</c>
+    /// answers it: the code by the series and the prefix, null when none is stored.
+    /// </summary>
+    private async Task<Dictionary<(Guid? Series, string Prefix), string?>> ReadGreatestAsync(
+        SqlStatement statement,
+        CatalogDefinition catalog,
+        CancellationToken cancellationToken)
+    {
+        await using var command = statement.ToCommand(Connection, Transaction);
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+        var greatest = new Dictionary<(Guid? Series, string Prefix), string?>();
+        while (await reader.ReadAsync(cancellationToken))
+        {
+            // The whole catalog has no series column, and the root of a hierarchy answers NULL for its parent.
+            var column = 0;
+            Guid? series = null;
+            if (catalog.CodeSeries != CodeSeries.WholeCatalog)
+            {
+                series = reader.IsDBNull(0) ? null : reader.GetGuid(0);
+                column = 1;
+            }
+
+            greatest[(series, reader.GetString(column))] = reader.IsDBNull(column + 1) ? null : reader.GetString(column + 1);
+        }
+
+        return greatest;
+    }
+
+    // An element is numbered after the greatest code stored, which is read after a wait for the lock of its series: under another isolation level the read would not see what was committed during the wait, and the code would not be unique.
+    private void RequireReadCommitted(CatalogDefinition catalog)
+    {
+        if (Transaction is { IsolationLevel: not (IsolationLevel.ReadCommitted or IsolationLevel.ReadUncommitted) })
+        {
+            throw new InvalidOperationException(
+                $"The catalog '{catalog.Name}' has autonumbering, which reads the greatest code stored before it writes: "
+                + "number its elements in a transaction of the isolation level ReadCommitted.");
         }
     }
 
