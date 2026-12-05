@@ -1,3 +1,5 @@
+using System.Data;
+using System.Linq.Expressions;
 using Infobase.IntegrationTests.Support;
 using Infobase.Tests.Samples;
 using Npgsql;
@@ -483,8 +485,8 @@ public sealed class CatalogTests(PostgresFixture fixture)
         await session.SetDeletionMarkAsync<Partner>(marked.Id, cancellationToken: Ct);
         var ids = new[] { marked.Id, plain.Id };
 
-        var all = await session.SelectAsync<Partner>(x => ids.Contains(x.Id), Ct);
-        var unmarked = await session.SelectAsync<Partner>(x => ids.Contains(x.Id) && !x.DeletionMark, Ct);
+        var all = await session.SelectAsync<Partner>(x => ids.Contains(x.Id), cancellationToken: Ct);
+        var unmarked = await session.SelectAsync<Partner>(x => ids.Contains(x.Id) && !x.DeletionMark, cancellationToken: Ct);
 
         Assert.Equal(new[] { marked.Id, plain.Id }.OrderBy(id => id).ToArray(), all.Select(partner => partner.Id).OrderBy(id => id).ToArray());
         Assert.Equal(new[] { plain.Id }, unmarked.Select(partner => partner.Id).ToArray());
@@ -547,8 +549,8 @@ public sealed class CatalogTests(PostgresFixture fixture)
         var countryIds = countries.Select(country => country.Id).ToArray();
         var partnerIds = partners.Select(partner => partner.Id).ToArray();
 
-        Assert.Equal(new[] { "Alpha", "Beta", "Zeta" }, (await session.SelectAsync<Country>(x => countryIds.Contains(x.Id), Ct)).Select(country => country.Description).ToArray());
-        Assert.Equal(new[] { "1", "2", "3" }, (await session.SelectAsync<Partner>(x => partnerIds.Contains(x.Id), Ct)).Select(partner => partner.Code!.Substring(8)).ToArray());
+        Assert.Equal(new[] { "Alpha", "Beta", "Zeta" }, (await session.SelectAsync<Country>(x => countryIds.Contains(x.Id), cancellationToken: Ct)).Select(country => country.Description).ToArray());
+        Assert.Equal(new[] { "1", "2", "3" }, (await session.SelectAsync<Partner>(x => partnerIds.Contains(x.Id), cancellationToken: Ct)).Select(partner => partner.Code!.Substring(8)).ToArray());
     }
 
     [Fact]
@@ -701,7 +703,7 @@ public sealed class CatalogTests(PostgresFixture fixture)
 
         Assert.Equal(OfferKind.Goods, (await session.GetAsync<Offer>(work.Id, Ct))!.Kind);
         var mine = new[] { work.Id, service.Id };
-        Assert.Equal(new[] { work.Id }, (await session.SelectAsync<Offer>(x => mine.Contains(x.Id) && x.Kind == OfferKind.Goods, Ct)).Select(element => element.Id).ToArray());
+        Assert.Equal(new[] { work.Id }, (await session.SelectAsync<Offer>(x => mine.Contains(x.Id) && x.Kind == OfferKind.Goods, cancellationToken: Ct)).Select(element => element.Id).ToArray());
     }
 
     [Fact]
@@ -719,7 +721,7 @@ public sealed class CatalogTests(PostgresFixture fixture)
         var byId = (await session.GetAsync<Partner>(element.Id, Ct))!;
         var byCode = (await session.FindByCodeAsync<Partner>(element.Code!, cancellationToken: Ct))!;
         var byDescription = (await session.FindByDescriptionAsync<Partner>(description, Ct))!;
-        var selected = (await session.SelectAsync<Partner>(x => x.Id == element.Id, Ct))[0];
+        var selected = (await session.SelectAsync<Partner>(x => x.Id == element.Id, cancellationToken: Ct))[0];
 
         Assert.All([byId, byCode, byDescription, selected], read => Assert.Equal(element.Version, read.Version));
     }
@@ -921,10 +923,10 @@ public sealed class CatalogTests(PostgresFixture fixture)
         // The group comes before the coded element, as a row without a code does, and what is under it comes with it.
         Assert.Equal(
             new[] { underSub.Id, plain.Id },
-            (await session.SelectInHierarchyAsync<Nomenclature>(top.Id, x => !x.DeletionMark, Ct)).Select(element => element.Id).ToArray());
+            (await session.SelectInHierarchyAsync<Nomenclature>(top.Id, x => !x.DeletionMark, cancellationToken: Ct)).Select(element => element.Id).ToArray());
         Assert.Equal(
             new[] { sub.Id },
-            (await session.SelectByParentAsync<Nomenclature>(top.Id, x => x.IsGroup, Ct)).Select(element => element.Id).ToArray());
+            (await session.SelectByParentAsync<Nomenclature>(top.Id, x => x.IsGroup, cancellationToken: Ct)).Select(element => element.Id).ToArray());
 
         var partner = new Partner { Code = Code(9) };
         await session.InsertAsync(partner, Ct);
@@ -935,7 +937,7 @@ public sealed class CatalogTests(PostgresFixture fixture)
 
         Assert.Equal(
             new[] { supply.Id },
-            (await session.SelectByOwnerAsync<Contract>(partner.Id, x => !x.IsGroup, Ct)).Select(contract => contract.Id).ToArray());
+            (await session.SelectByOwnerAsync<Contract>(partner.Id, x => !x.IsGroup, cancellationToken: Ct)).Select(contract => contract.Id).ToArray());
     }
 
     [Fact]
@@ -962,6 +964,228 @@ public sealed class CatalogTests(PostgresFixture fixture)
 
         Assert.Contains("is not unique in the catalog 'partners'", outside.Message);
         Assert.DoesNotContain("aborted", outside.Message);
+    }
+
+    [Fact]
+    public async Task A_page_answers_at_most_its_limit_rows_from_its_offset_in_the_order_of_the_catalog()
+    {
+        Assert.SkipUnless(fixture.Available, "PostgreSQL is not available");
+        await using var store = fixture.CreateStore();
+        await using var session = await store.OpenSessionAsync(Ct);
+        var prefix = Code(8);
+        var partners = Enumerable.Range(1, 5).Select(number => new Partner { Code = prefix + number }).ToArray();
+        foreach (var partner in partners)
+        {
+            await session.InsertAsync(partner, Ct);
+        }
+
+        // The offset counts the rows the condition answers: the page is cut from them, in the order of the catalog.
+        var ids = partners.Select(partner => partner.Id).ToArray();
+        Expression<Func<Partner, bool>> mine = x => ids.Contains(x.Id);
+
+        Assert.Equal(
+            new[] { prefix + "1", prefix + "2" },
+            (await session.SelectAsync(mine, offset: 0, limit: 2, cancellationToken: Ct)).Select(partner => partner.Code).ToArray());
+        Assert.Equal(
+            new[] { prefix + "3", prefix + "4" },
+            (await session.SelectAsync(mine, offset: 2, limit: 2, cancellationToken: Ct)).Select(partner => partner.Code).ToArray());
+        Assert.Equal(
+            new[] { prefix + "5" },
+            (await session.SelectAsync(mine, offset: 4, limit: 2, cancellationToken: Ct)).Select(partner => partner.Code).ToArray());
+
+        // Past the last row a page is empty, and so is one that asks for no rows.
+        Assert.Empty(await session.SelectAsync(mine, offset: 5, limit: 2, cancellationToken: Ct));
+        Assert.Empty(await session.SelectAsync(mine, limit: 0, cancellationToken: Ct));
+
+        // Without a limit the rows go on to the end; without a condition the offset is a place among every row of the catalog.
+        Assert.Equal(
+            new[] { prefix + "4", prefix + "5" },
+            (await session.SelectAsync(mine, offset: 3, cancellationToken: Ct)).Select(partner => partner.Code).ToArray());
+        var second = (await session.SelectAsync<Partner>(offset: 1, limit: 2, cancellationToken: Ct))[0];
+
+        Assert.Equal((await session.SelectAsync<Partner>(limit: 2, cancellationToken: Ct))[1].Id, second.Id);
+
+        // A catalog without a code is ordered by its description, and its pages are cut the same way.
+        var countries = new[]
+        {
+            new Country { Description = prefix + " Zeta" }, new Country { Description = prefix + " Alpha" }, new Country { Description = prefix + " Beta" },
+        };
+        foreach (var country in countries)
+        {
+            await session.InsertAsync(country, Ct);
+        }
+
+        var countryIds = countries.Select(country => country.Id).ToArray();
+
+        Assert.Equal(
+            new[] { prefix + " Beta" },
+            (await session.SelectAsync<Country>(x => countryIds.Contains(x.Id), offset: 1, limit: 1, cancellationToken: Ct)).Select(country => country.Description).ToArray());
+    }
+
+    [Fact]
+    public async Task The_children_of_a_parent_and_the_elements_of_an_owner_are_paged()
+    {
+        Assert.SkipUnless(fixture.Available, "PostgreSQL is not available");
+        await using var store = fixture.CreateStore();
+        await using var session = await store.OpenSessionAsync(Ct);
+        var prefix = Code(6);
+        var top = new Nomenclature { Description = "Paged " + prefix, IsGroup = true };
+        await session.InsertAsync(top, Ct);
+        var groups = new[]
+        {
+            new Nomenclature { Description = "C", IsGroup = true, Parent = top.Id },
+            new Nomenclature { Description = "A", IsGroup = true, Parent = top.Id },
+            new Nomenclature { Description = "B", IsGroup = true, Parent = top.Id },
+        };
+        var elements = new[]
+        {
+            new Nomenclature { Code = prefix + "3", Parent = top.Id },
+            new Nomenclature { Code = prefix + "1", Parent = top.Id },
+            new Nomenclature { Code = prefix + "2", Parent = top.Id },
+        };
+        foreach (var child in groups.Concat(elements))
+        {
+            await session.InsertAsync(child, Ct);
+        }
+
+        // The groups come first, without a code, by their description; then the elements by theirs.
+        Assert.Equal(
+            new[] { groups[1].Id, groups[2].Id },
+            (await session.SelectByParentAsync<Nomenclature>(top.Id, offset: 0, limit: 2, cancellationToken: Ct)).Select(element => element.Id).ToArray());
+        Assert.Equal(
+            new[] { groups[0].Id, elements[1].Id },
+            (await session.SelectByParentAsync<Nomenclature>(top.Id, offset: 2, limit: 2, cancellationToken: Ct)).Select(element => element.Id).ToArray());
+        Assert.Equal(
+            new[] { elements[2].Id, elements[0].Id },
+            (await session.SelectByParentAsync<Nomenclature>(top.Id, offset: 4, cancellationToken: Ct)).Select(element => element.Id).ToArray());
+
+        // The condition comes first: the page is cut from the groups alone.
+        Assert.Equal(
+            new[] { groups[2].Id, groups[0].Id },
+            (await session.SelectByParentAsync<Nomenclature>(top.Id, x => x.IsGroup, offset: 1, limit: 2, cancellationToken: Ct)).Select(element => element.Id).ToArray());
+
+        var units = new[]
+        {
+            new Unit { Code = "1", Owner = elements[1].Id },
+            new Unit { Code = "2", Owner = elements[1].Id },
+            new Unit { Code = "3", Owner = elements[1].Id },
+        };
+        foreach (var unit in units)
+        {
+            await session.InsertAsync(unit, Ct);
+        }
+
+        // The elements of an owner are paged the same way.
+        Assert.Equal(
+            new[] { units[1].Id, units[2].Id },
+            (await session.SelectByOwnerAsync<Unit>(elements[1].Id, offset: 1, limit: 2, cancellationToken: Ct)).Select(unit => unit.Id).ToArray());
+        Assert.Equal(
+            new[] { units[2].Id },
+            (await session.SelectByOwnerAsync<Unit>(elements[1].Id, x => x.Code != "1", offset: 1, limit: 1, cancellationToken: Ct)).Select(unit => unit.Id).ToArray());
+    }
+
+    [Fact]
+    public async Task The_hierarchy_is_paged_by_the_path_of_the_tree()
+    {
+        Assert.SkipUnless(fixture.Available, "PostgreSQL is not available");
+        await using var store = fixture.CreateStore();
+        await using var session = await store.OpenSessionAsync(Ct);
+        var prefix = Code(6);
+        var top = new Nomenclature { Description = "Paged tree " + prefix, IsGroup = true };
+        await session.InsertAsync(top, Ct);
+        var branchA = new Nomenclature { Description = "A", IsGroup = true, Parent = top.Id };
+        var branchB = new Nomenclature { Description = "B", IsGroup = true, Parent = top.Id };
+        await session.InsertAsync(branchA, Ct);
+        await session.InsertAsync(branchB, Ct);
+        var underA = new Nomenclature { Code = prefix + "11", Parent = branchA.Id };
+        var underB = new Nomenclature { Code = prefix + "21", Parent = branchB.Id };
+        await session.InsertAsync(underA, Ct);
+        await session.InsertAsync(underB, Ct);
+
+        // In depth first: the group A, what is under it, the group B, what is under it.
+        Assert.Equal(
+            new[] { branchA.Id, underA.Id },
+            (await session.SelectInHierarchyAsync<Nomenclature>(top.Id, offset: 0, limit: 2, cancellationToken: Ct)).Select(element => element.Id).ToArray());
+        Assert.Equal(
+            new[] { branchB.Id, underB.Id },
+            (await session.SelectInHierarchyAsync<Nomenclature>(top.Id, offset: 2, limit: 2, cancellationToken: Ct)).Select(element => element.Id).ToArray());
+
+        // A page may cut a branch: what is under a group comes without the group.
+        Assert.Equal(
+            new[] { underA.Id, branchB.Id },
+            (await session.SelectInHierarchyAsync<Nomenclature>(top.Id, offset: 1, limit: 2, cancellationToken: Ct)).Select(element => element.Id).ToArray());
+        Assert.Equal(
+            new[] { underB.Id },
+            (await session.SelectInHierarchyAsync<Nomenclature>(top.Id, offset: 3, cancellationToken: Ct)).Select(element => element.Id).ToArray());
+
+        // The page is cut from the rows the condition answers.
+        Assert.Equal(
+            new[] { branchB.Id },
+            (await session.SelectInHierarchyAsync<Nomenclature>(top.Id, x => x.IsGroup, offset: 1, limit: 1, cancellationToken: Ct)).Select(element => element.Id).ToArray());
+
+        // From the root the traversal goes through the whole catalog, and the condition keeps the page to the elements of this test.
+        var jobs = new[] { new Job { Code = prefix + "1" }, new Job { Code = prefix + "2" } };
+        await session.InsertAsync(jobs[0], Ct);
+        await session.InsertAsync(jobs[1], Ct);
+        var children = new[] { new Job { Code = prefix + "11", Parent = jobs[0].Id }, new Job { Code = prefix + "21", Parent = jobs[1].Id } };
+        await session.InsertAsync(children[0], Ct);
+        await session.InsertAsync(children[1], Ct);
+        var codes = new[] { prefix + "1", prefix + "11", prefix + "2", prefix + "21" };
+
+        Assert.Equal(
+            new[] { children[0].Id, jobs[1].Id },
+            (await session.SelectInHierarchyAsync<Job>(null, x => codes.Contains(x.Code), offset: 1, limit: 2, cancellationToken: Ct)).Select(job => job.Id).ToArray());
+    }
+
+    [Fact]
+    public async Task An_element_written_or_deleted_before_the_place_of_a_page_shifts_the_rows_of_the_page_read_next()
+    {
+        Assert.SkipUnless(fixture.Available, "PostgreSQL is not available");
+        await using var store = fixture.CreateStore();
+        await using var session = await store.OpenSessionAsync(Ct);
+        var prefix = Code(7);
+        foreach (var number in new[] { "1", "2", "3", "4" })
+        {
+            await session.InsertAsync(new Partner { Code = prefix + number }, Ct);
+        }
+
+        // A page is a place in the order of the catalog, not a set of elements.
+        var first = await session.SelectAsync<Partner>(x => x.Code!.StartsWith(prefix), offset: 0, limit: 2, cancellationToken: Ct);
+        var written = new Partner { Code = prefix + "0" };
+        await session.InsertAsync(written, Ct);
+        var second = await session.SelectAsync<Partner>(x => x.Code!.StartsWith(prefix), offset: 2, limit: 2, cancellationToken: Ct);
+        await session.DeleteAsync<Partner>(written.Id, cancellationToken: Ct);
+        await session.DeleteAsync<Partner>(first[0].Id, cancellationToken: Ct);
+        var third = await session.SelectAsync<Partner>(x => x.Code!.StartsWith(prefix), offset: 2, limit: 2, cancellationToken: Ct);
+
+        // What is written before the place repeats a row on the page read next; what is deleted there leaves a row never answered.
+        Assert.Equal(new[] { prefix + "1", prefix + "2" }, first.Select(partner => partner.Code).ToArray());
+        Assert.Equal(new[] { prefix + "2", prefix + "3" }, second.Select(partner => partner.Code).ToArray());
+        Assert.Equal(new[] { prefix + "4" }, third.Select(partner => partner.Code).ToArray());
+    }
+
+    [Fact]
+    public async Task The_pages_read_in_one_transaction_of_the_RepeatableRead_isolation_see_one_snapshot()
+    {
+        Assert.SkipUnless(fixture.Available, "PostgreSQL is not available");
+        await using var store = fixture.CreateStore();
+        await using var session = await store.OpenSessionAsync(Ct);
+        await using var other = await store.OpenSessionAsync(Ct);
+        var prefix = Code(7);
+        foreach (var number in new[] { "1", "2", "3", "4" })
+        {
+            await session.InsertAsync(new Partner { Code = prefix + number }, Ct);
+        }
+
+        // PostgreSQL keeps one snapshot for a whole transaction of this isolation level: what another session writes meanwhile is not in it.
+        await session.BeginTransactionAsync(IsolationLevel.RepeatableRead, Ct);
+        var first = await session.SelectAsync<Partner>(x => x.Code!.StartsWith(prefix), offset: 0, limit: 2, cancellationToken: Ct);
+        await other.InsertAsync(new Partner { Code = prefix + "0" }, Ct);
+        var second = await session.SelectAsync<Partner>(x => x.Code!.StartsWith(prefix), offset: 2, limit: 2, cancellationToken: Ct);
+        await session.RollbackAsync(Ct);
+
+        Assert.Equal(new[] { prefix + "1", prefix + "2" }, first.Select(partner => partner.Code).ToArray());
+        Assert.Equal(new[] { prefix + "3", prefix + "4" }, second.Select(partner => partner.Code).ToArray());
     }
 
     // A code of a length with a random start: unique over the runs on one server.

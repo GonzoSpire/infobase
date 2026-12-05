@@ -1,10 +1,13 @@
 using Infobase.Catalogs;
 using Infobase.Tests.Samples;
+using Npgsql;
 
 namespace Infobase.Tests;
 
 public sealed class CatalogSqlBuilderTests
 {
+    private static CancellationToken Ct => TestContext.Current.CancellationToken;
+
     private static readonly Guid Id = Guid.Parse("11111111-1111-1111-1111-111111111111");
 
     private static readonly Guid Parent = Guid.Parse("22222222-2222-2222-2222-222222222222");
@@ -317,6 +320,110 @@ public sealed class CatalogSqlBuilderTests
             + "    FROM \"cat\".\"nomenclature\"\n    WHERE \"parent\" = @p0\n",
             statement.Text);
         Assert.EndsWith("WHERE NOT \"visited\" AND NOT (\"deletion_mark\")\nORDER BY \"path\"", statement.Text);
+    }
+
+    [Fact]
+    public void A_page_of_a_catalog_is_cut_from_its_rows_in_the_order_of_the_catalog()
+    {
+        using var store = CreateStore();
+
+        var statement = store.Sql.Select<Partner>(x => x.Lead == Owner, offset: 40, limit: 20);
+
+        Assert.Equal($"""
+            SELECT "id", "code", "description", "deletion_mark", "manager_id", {Version}
+            FROM "cat"."partners"
+            WHERE ("manager_id" = @p0)
+            ORDER BY "code", "id"
+            LIMIT @p1
+            OFFSET @p2
+            """, statement.Text);
+        Assert.Equal(new object?[] { Owner, 20, 40 }, statement.Parameters.Select(parameter => parameter.Value).ToArray());
+    }
+
+    [Fact]
+    public void A_limit_alone_answers_the_first_rows_and_an_offset_alone_answers_every_row_from_its_place()
+    {
+        using var store = CreateStore();
+
+        var first = store.Sql.Select<Country>(limit: 20);
+        var rest = store.Sql.Select<Country>(offset: 40);
+
+        Assert.EndsWith("ORDER BY \"description\", \"id\"\nLIMIT @p0", first.Text);
+        Assert.Equal(new object?[] { 20 }, first.Parameters.Select(parameter => parameter.Value).ToArray());
+        Assert.EndsWith("ORDER BY \"description\", \"id\"\nOFFSET @p0", rest.Text);
+        Assert.Equal(new object?[] { 40 }, rest.Parameters.Select(parameter => parameter.Value).ToArray());
+
+        // The first page carries no offset: zero is where every reader starts.
+        Assert.Equal(first.Text, store.Sql.Select<Country>(offset: 0, limit: 20).Text);
+    }
+
+    [Fact]
+    public void The_children_of_a_parent_and_the_elements_of_an_owner_are_paged()
+    {
+        using var store = CreateStore();
+
+        var children = store.Sql.SelectByParent<Nomenclature>(offset: 1, limit: 2);
+        var owned = store.Sql.SelectByOwner<Package>(Owner, x => x.Pieces > 0, offset: 3, limit: 2);
+
+        Assert.Equal($"""
+            SELECT {NomenclatureColumns}, {Version}
+            FROM "cat"."nomenclature"
+            WHERE "parent" IS NULL
+            ORDER BY COALESCE("code", ''), "description", "id"
+            LIMIT @p0
+            OFFSET @p1
+            """, children.Text);
+        Assert.Equal(new object?[] { 2, 1 }, children.Parameters.Select(parameter => parameter.Value).ToArray());
+        Assert.Equal($"""
+            SELECT "id", "description", "owner", "deletion_mark", "pieces", {Version}
+            FROM "cat"."packages"
+            WHERE "owner" = @p0 AND ("pieces" > @p1)
+            ORDER BY "description", "id"
+            LIMIT @p2
+            OFFSET @p3
+            """, owned.Text);
+        Assert.Equal(new object?[] { Owner, 0, 2, 3 }, owned.Parameters.Select(parameter => parameter.Value).ToArray());
+    }
+
+    [Fact]
+    public void The_hierarchy_is_paged_by_the_path_of_the_tree()
+    {
+        using var store = CreateStore();
+
+        var statement = store.Sql.SelectInHierarchy<Nomenclature>(Parent, x => x.IsGroup, offset: 2, limit: 3);
+
+        // The page is cut from the rows the traversal answers, in the order of the tree; the traversal is what it was.
+        Assert.StartsWith(
+            "WITH RECURSIVE \"tree\" AS (\n    SELECT " + NomenclatureColumns + ", " + Version + ", ARRAY[COALESCE(\"code\", ''), \"description\", \"id\"::text] AS \"path\"\n"
+            + "    FROM \"cat\".\"nomenclature\"\n    WHERE \"parent\" = @p0\n",
+            statement.Text);
+        Assert.EndsWith("WHERE NOT \"visited\" AND \"is_group\"\nORDER BY \"path\"\nLIMIT @p1\nOFFSET @p2", statement.Text);
+        Assert.Equal(new object?[] { Parent, 3, 2 }, statement.Parameters.Select(parameter => parameter.Value).ToArray());
+
+        // From the root the parent is no parameter, and the page is the same.
+        var whole = store.Sql.SelectInHierarchy<Job>(offset: 40, limit: 20);
+
+        Assert.Contains("WHERE \"parent\" IS NULL\n", whole.Text);
+        Assert.EndsWith("ORDER BY \"path\"\nLIMIT @p0\nOFFSET @p1", whole.Text);
+        Assert.Equal(new object?[] { 20, 40 }, whole.Parameters.Select(parameter => parameter.Value).ToArray());
+    }
+
+    [Fact]
+    public async Task A_negative_offset_or_limit_is_refused_before_the_database_is_touched()
+    {
+        using var store = CreateStore();
+        // The connection is never opened: a reader that reached the database would fail another way.
+        await using var session = new InfobaseSession(new NpgsqlConnection("Host=localhost"), store);
+
+        var offset = await Assert.ThrowsAsync<ArgumentOutOfRangeException>(
+            () => session.SelectAsync<Country>(offset: -1, cancellationToken: Ct));
+        var limit = await Assert.ThrowsAsync<ArgumentOutOfRangeException>(
+            () => session.SelectByParentAsync<Nomenclature>(Parent, x => x.IsGroup, limit: -1, cancellationToken: Ct));
+
+        Assert.Equal("offset", offset.ParamName);
+        Assert.Contains("The offset of a page cannot be negative.", offset.Message);
+        Assert.Equal("limit", limit.ParamName);
+        Assert.Contains("The limit of a page cannot be negative.", limit.Message);
     }
 
     [Fact]
