@@ -118,3 +118,9 @@ The `DeletionMark` of an element, set and cleared by `SetDeletionMarkAsync` for 
 
 **Version**:
 The `Version` of an element: what tells the element as it was read from the same element changed since. It is read with the element, set by an insert and an update, and required by an update: a write refuses an element whose stored row is of another version, as the optimistic lock of 1C:Enterprise does.
+
+**Page**:
+A part of the rows a reader of a catalog answers, asked by an offset and a limit: the elements and groups from the `offset`-th on, at most `limit` of them, in the order of the catalog and after the condition. A page is a place in that order, not a set of elements: an element written before the place shifts the rows of the page read next. No reader counts the rows.
+
+**Offset, limit**:
+The two numbers a page is asked by. The offset says how many rows are left out before the first one answered, zero by default; the limit says how many are answered at most, and null, the default, answers every row. A negative one is refused before the database is touched.

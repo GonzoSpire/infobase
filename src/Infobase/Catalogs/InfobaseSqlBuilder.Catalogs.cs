@@ -201,9 +201,15 @@ public sealed partial class InfobaseSqlBuilder
 
     /// <summary>
     /// The stored elements of a catalog that match a condition, in the order of the catalog;
-    /// only those that match it, when there is one. A marked element is among them.
+    /// only those that match it, when there is one. A marked element is among them. A page of
+    /// them is answered when an offset or a limit is given: the rows from the offset, at most
+    /// the limit.
     /// </summary>
-    public SqlStatement Select<T>(Expression<Func<T, bool>>? condition = null)
+    /// <param name="condition">The condition of the elements, over the stored standard attributes and the requisites.</param>
+    /// <param name="offset">How many rows are left out before the first one answered.</param>
+    /// <param name="limit">How many rows are answered at most; null answers every row.</param>
+    /// <exception cref="ArgumentOutOfRangeException">The offset or the limit is negative.</exception>
+    public SqlStatement Select<T>(Expression<Func<T, bool>>? condition = null, int offset = 0, int? limit = null)
         where T : CatalogElement
     {
         var catalog = _model.GetCatalog(typeof(T));
@@ -216,17 +222,27 @@ public sealed partial class InfobaseSqlBuilder
         }
 
         sql.Append($"\nORDER BY {Order(catalog)}");
+        Page(sql, offset, limit);
         return sql.Build();
     }
 
     /// <summary>
     /// The elements and groups directly under a parent, in the order of the catalog; without a
-    /// parent, those of the root. Only those that match a condition, when there is one.
+    /// parent, those of the root. Only those that match a condition, when there is one. A page
+    /// of them is answered when an offset or a limit is given: the rows from the offset, at
+    /// most the limit.
     /// </summary>
     /// <param name="parent">The parent of the elements and groups; null for the root.</param>
     /// <param name="condition">The condition of the elements and groups, over the stored standard attributes and the requisites.</param>
+    /// <param name="offset">How many rows are left out before the first one answered.</param>
+    /// <param name="limit">How many rows are answered at most; null answers every row.</param>
     /// <exception cref="InvalidOperationException">The catalog is not hierarchical.</exception>
-    public SqlStatement SelectByParent<T>(Guid? parent = null, Expression<Func<T, bool>>? condition = null)
+    /// <exception cref="ArgumentOutOfRangeException">The offset or the limit is negative.</exception>
+    public SqlStatement SelectByParent<T>(
+        Guid? parent = null,
+        Expression<Func<T, bool>>? condition = null,
+        int offset = 0,
+        int? limit = null)
         where T : CatalogElement
     {
         var catalog = Hierarchical(typeof(T), nameof(SelectByParent));
@@ -240,17 +256,22 @@ public sealed partial class InfobaseSqlBuilder
         }
 
         sql.Append($"\nORDER BY {Order(catalog)}");
+        Page(sql, offset, limit);
         return sql.Build();
     }
 
     /// <summary>
     /// The elements and groups of one owner, in the order of the catalog. Only those that match
-    /// a condition, when there is one.
+    /// a condition, when there is one. A page of them is answered when an offset or a limit is
+    /// given: the rows from the offset, at most the limit.
     /// </summary>
     /// <param name="owner">The owner of the elements and groups.</param>
     /// <param name="condition">The condition of the elements and groups, over the stored standard attributes and the requisites.</param>
+    /// <param name="offset">How many rows are left out before the first one answered.</param>
+    /// <param name="limit">How many rows are answered at most; null answers every row.</param>
     /// <exception cref="InvalidOperationException">The catalog has no owner.</exception>
-    public SqlStatement SelectByOwner<T>(Guid owner, Expression<Func<T, bool>>? condition = null)
+    /// <exception cref="ArgumentOutOfRangeException">The offset or the limit is negative.</exception>
+    public SqlStatement SelectByOwner<T>(Guid owner, Expression<Func<T, bool>>? condition = null, int offset = 0, int? limit = null)
         where T : CatalogElement
     {
         var catalog = Owned(typeof(T), nameof(SelectByOwner));
@@ -263,6 +284,7 @@ public sealed partial class InfobaseSqlBuilder
         }
 
         sql.Append($"\nORDER BY {Order(catalog)}");
+        Page(sql, offset, limit);
         return sql.Build();
     }
 
@@ -271,12 +293,21 @@ public sealed partial class InfobaseSqlBuilder
     /// order of the catalog, in depth first, so that a parent comes before its children. Without
     /// a parent, everything in the catalog, and the elements of the root come first. A condition
     /// selects the rows that are answered; the traversal goes through the whole tree, so an
-    /// element is answered under a parent that does not match it.
+    /// element is answered under a parent that does not match it. A page is cut from the rows
+    /// answered, in the order of the tree, and the traversal goes through the whole tree all the
+    /// same.
     /// </summary>
     /// <param name="parent">The parent of the elements and groups; null for the root.</param>
     /// <param name="condition">The condition of the elements and groups, over the stored standard attributes and the requisites.</param>
+    /// <param name="offset">How many rows are left out before the first one answered.</param>
+    /// <param name="limit">How many rows are answered at most; null answers every row.</param>
     /// <exception cref="InvalidOperationException">The catalog is not hierarchical.</exception>
-    public SqlStatement SelectInHierarchy<T>(Guid? parent = null, Expression<Func<T, bool>>? condition = null)
+    /// <exception cref="ArgumentOutOfRangeException">The offset or the limit is negative.</exception>
+    public SqlStatement SelectInHierarchy<T>(
+        Guid? parent = null,
+        Expression<Func<T, bool>>? condition = null,
+        int offset = 0,
+        int? limit = null)
         where T : CatalogElement
     {
         var catalog = Hierarchical(typeof(T), nameof(SelectInHierarchy));
@@ -299,7 +330,33 @@ public sealed partial class InfobaseSqlBuilder
         }
 
         sql.Append("\nORDER BY \"path\"");
+        Page(sql, offset, limit);
         return sql.Build();
+    }
+
+    // The page of a reader: the rows from the offset, at most the limit. A clause stands for what
+    // is given alone, so a reader without a page is the statement it was, and the first page carries no offset.
+    private static void Page(SqlText sql, int offset, int? limit)
+    {
+        if (offset < 0)
+        {
+            throw new ArgumentOutOfRangeException(nameof(offset), offset, "The offset of a page cannot be negative.");
+        }
+
+        if (limit is < 0)
+        {
+            throw new ArgumentOutOfRangeException(nameof(limit), limit, "The limit of a page cannot be negative.");
+        }
+
+        if (limit is not null)
+        {
+            sql.Append($"\nLIMIT {sql.Param(limit)}");
+        }
+
+        if (offset != 0)
+        {
+            sql.Append($"\nOFFSET {sql.Param(offset)}");
+        }
     }
 
     // The path orders the tree in depth first: a child follows its parent, and siblings follow the order of the catalog.

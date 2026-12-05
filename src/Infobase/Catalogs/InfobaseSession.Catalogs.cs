@@ -212,60 +212,94 @@ public sealed partial class InfobaseSession
         return (await QueryAsync<T>(_store.Sql.FindByDescription<T>(description), cancellationToken)).FirstOrDefault();
     }
 
-    /// <summary>The stored elements of a catalog that match a condition, in the order of the catalog.</summary>
+    /// <summary>
+    /// The stored elements of a catalog that match a condition, in the order of the catalog; a
+    /// page of them when an offset or a limit is given: the rows from the offset, at most the
+    /// limit. Without a limit every row is answered, so a last page is one with fewer rows than
+    /// its limit. The reader says nothing of how many rows there are in all.
+    /// </summary>
+    /// <param name="condition">The condition of the elements.</param>
+    /// <param name="offset">How many rows are left out before the first one answered.</param>
+    /// <param name="limit">How many rows are answered at most; null answers every row.</param>
+    /// <param name="cancellationToken">Cancels the reading.</param>
+    /// <exception cref="ArgumentOutOfRangeException">The offset or the limit is negative.</exception>
     public Task<IReadOnlyList<T>> SelectAsync<T>(
         Expression<Func<T, bool>>? condition = null,
+        int offset = 0,
+        int? limit = null,
         CancellationToken cancellationToken = default)
         where T : CatalogElement =>
-        QueryAsync<T>(_store.Sql.Select(condition), cancellationToken);
+        QueryAsync<T>(_store.Sql.Select(condition, offset, limit), cancellationToken);
 
     /// <summary>
     /// The elements and groups directly under a parent, in the order of the catalog; without a
-    /// parent, those of the root. Only those that match a condition, when there is one.
+    /// parent, those of the root. Only those that match a condition, when there is one. A page
+    /// of them when an offset or a limit is given: the rows from the offset, at most the limit.
+    /// The reader says nothing of how many rows there are in all.
     /// </summary>
     /// <param name="parent">The parent of the elements and groups; null for the root.</param>
     /// <param name="condition">The condition of the elements and groups.</param>
+    /// <param name="offset">How many rows are left out before the first one answered.</param>
+    /// <param name="limit">How many rows are answered at most; null answers every row.</param>
     /// <param name="cancellationToken">Cancels the reading.</param>
     /// <exception cref="InvalidOperationException">The catalog is not hierarchical.</exception>
+    /// <exception cref="ArgumentOutOfRangeException">The offset or the limit is negative.</exception>
     public Task<IReadOnlyList<T>> SelectByParentAsync<T>(
         Guid? parent = null,
         Expression<Func<T, bool>>? condition = null,
+        int offset = 0,
+        int? limit = null,
         CancellationToken cancellationToken = default)
         where T : CatalogElement =>
-        QueryAsync<T>(_store.Sql.SelectByParent<T>(parent, condition), cancellationToken);
+        QueryAsync<T>(_store.Sql.SelectByParent<T>(parent, condition, offset, limit), cancellationToken);
 
     /// <summary>
     /// The elements and groups of one owner, in the order of the catalog. Only those that match
-    /// a condition, when there is one.
+    /// a condition, when there is one. A page of them when an offset or a limit is given: the
+    /// rows from the offset, at most the limit. The reader says nothing of how many rows there
+    /// are in all.
     /// </summary>
     /// <param name="owner">The owner of the elements and groups.</param>
     /// <param name="condition">The condition of the elements and groups.</param>
+    /// <param name="offset">How many rows are left out before the first one answered.</param>
+    /// <param name="limit">How many rows are answered at most; null answers every row.</param>
     /// <param name="cancellationToken">Cancels the reading.</param>
     /// <exception cref="InvalidOperationException">The catalog has no owner.</exception>
+    /// <exception cref="ArgumentOutOfRangeException">The offset or the limit is negative.</exception>
     public Task<IReadOnlyList<T>> SelectByOwnerAsync<T>(
         Guid owner,
         Expression<Func<T, bool>>? condition = null,
+        int offset = 0,
+        int? limit = null,
         CancellationToken cancellationToken = default)
         where T : CatalogElement =>
-        QueryAsync<T>(_store.Sql.SelectByOwner<T>(owner, condition), cancellationToken);
+        QueryAsync<T>(_store.Sql.SelectByOwner<T>(owner, condition, offset, limit), cancellationToken);
 
     /// <summary>
     /// Every element and group under a parent, on every level, without the parent itself; in the
     /// order of the catalog, in depth first, so that a parent comes before its children. Without
     /// a parent, everything in the catalog, and the elements of the root come first. A condition
     /// selects the rows that are answered; the traversal goes through the whole tree, so an
-    /// element is answered under a parent that does not match it.
+    /// element is answered under a parent that does not match it. A page is cut from the rows
+    /// answered, in the order of the tree, so a child can come without the parent that precedes
+    /// it; the traversal goes through the whole tree all the same. The reader says nothing of how
+    /// many rows there are in all.
     /// </summary>
     /// <param name="parent">The parent of the elements and groups; null for the root.</param>
     /// <param name="condition">The condition of the elements and groups.</param>
+    /// <param name="offset">How many rows are left out before the first one answered.</param>
+    /// <param name="limit">How many rows are answered at most; null answers every row.</param>
     /// <param name="cancellationToken">Cancels the reading.</param>
     /// <exception cref="InvalidOperationException">The catalog is not hierarchical.</exception>
+    /// <exception cref="ArgumentOutOfRangeException">The offset or the limit is negative.</exception>
     public Task<IReadOnlyList<T>> SelectInHierarchyAsync<T>(
         Guid? parent = null,
         Expression<Func<T, bool>>? condition = null,
+        int offset = 0,
+        int? limit = null,
         CancellationToken cancellationToken = default)
         where T : CatalogElement =>
-        QueryAsync<T>(_store.Sql.SelectInHierarchy<T>(parent, condition), cancellationToken);
+        QueryAsync<T>(_store.Sql.SelectInHierarchy<T>(parent, condition, offset, limit), cancellationToken);
 
     /// <summary>
     /// Checks that an element can be written, before the database is touched, and fills what a

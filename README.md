@@ -20,7 +20,7 @@ The first public version, 0.1.0. It holds the registers and the catalogs; docume
 - Record sets: replacing by key, replacing the records of a recorder, deleting by the filter of the set, transactions.
 - Conditions of the virtual tables are typed lambdas that become SQL with parameters: over the records before they are summed, and over the rows after it. A virtual table groups by all the dimensions, or by those a grouping names.
 - Catalogs: flat, hierarchical (groups and elements, or elements alone) and owned by another catalog; a code unique by its series; the deletion mark.
-- Elements: inserted, updated, deleted and marked, with the parent and the owner checked by the library and the version of the row kept, as the optimistic lock of 1C does; read by id, code, description, owner, parent, hierarchy and condition, and every tree by a condition too.
+- Elements: inserted, updated, deleted and marked, with the parent and the owner checked by the library and the version of the row kept, as the optimistic lock of 1C does; read by id, code, description, owner, parent, hierarchy and condition, and every tree by a condition too; the four readers that answer several rows answer a page by an offset and a limit.
 - Schema: a creation script and `EnsureCreated`.
 - Tenants: a store can keep them. Every table starts with the tenant, which PostgreSQL fills from a setting of the transaction, and the row-level security of every table keeps the rows of tenants apart.
 
@@ -158,6 +158,9 @@ var children = await session.SelectByParentAsync<Nomenclature>(lenses.Id);
 var tree = await session.SelectInHierarchyAsync<Nomenclature>(lenses.Id, x => !x.IsGroup);
 var services = await session.SelectAsync<Nomenclature>(x => x.Service);
 
+// The same readers answer a page: at most 20 rows from the 40th, in the order of the catalog.
+var page = await session.SelectAsync<Nomenclature>(offset: 40, limit: 20);
+
 // An element carries the version of its row: a write sets it and every reader answers it.
 // An update writes only while the row is of that version, as the optimistic lock of 1C does.
 lens.Description = "Lens 50mm f/1.8";
@@ -233,6 +236,7 @@ A catalog is an element class marked with `[Catalog]`. Its standard attributes a
 - `SetDeletionMarkAsync` marks an element, everything under it in a hierarchy, and the elements of the catalogs owned by it and by everything under it, as in 1C. A marked element is read like any other.
 - `DeleteAsync` deletes an element only when nothing is under it, a group too; an owner takes the elements of its owned catalogs with it.
 - Readers answer in the order of the catalog: by code, else by description, else by id. `SelectInHierarchyAsync` answers in depth first, a parent before its children, and `SelectByParentAsync`, `SelectByOwnerAsync` and `SelectInHierarchyAsync` take a condition, as `SelectAsync` does.
+- The same four readers answer a page: `offset` rows are left out and at most `limit` are answered, after the condition, in the order of the catalog. Without a `limit` every row is answered from the offset, so a last page is one with fewer rows than its limit; no reader counts the rows. A page is a place in the order, not a set of elements: an element written before that place makes a row repeat on the page read next. Pages read in one transaction of the `RepeatableRead` isolation level see one snapshot, as PostgreSQL keeps one for the whole transaction.
 - A standard attribute the catalog does not store is left out of a write, as `Period` of a register without periodicity.
 - `ColumnName` of a requisite cannot be the name of a standard column, stored by the catalog or not, nor `path`, `visited` or `trail`, which the reader of a hierarchy gives to columns of its own.
 

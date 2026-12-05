@@ -30,8 +30,11 @@ public sealed class ReadmeExampleTests(PostgresFixture fixture)
         // Read by code within its owner, as children of a group, as the whole tree, or by a condition.
         var pcs = await session.FindByCodeAsync<Unit>("00001", owner: lens.Id, cancellationToken: Ct);
         var children = await session.SelectByParentAsync<Nomenclature>(lenses.Id, cancellationToken: Ct);
-        var tree = await session.SelectInHierarchyAsync<Nomenclature>(lenses.Id, x => !x.IsGroup, Ct);
-        var services = await session.SelectAsync<Nomenclature>(x => x.Service, Ct);
+        var tree = await session.SelectInHierarchyAsync<Nomenclature>(lenses.Id, x => !x.IsGroup, cancellationToken: Ct);
+        var services = await session.SelectAsync<Nomenclature>(x => x.Service, cancellationToken: Ct);
+
+        // The same readers answer a page: at most 20 rows from the 40th, in the order of the catalog.
+        var page = await session.SelectAsync<Nomenclature>(offset: 40, limit: 20, cancellationToken: Ct);
 
         // An update writes only while the row is of the version the element carries: the insert set it.
         lens.Description = "Lens 50mm f/1.8";
@@ -49,6 +52,7 @@ public sealed class ReadmeExampleTests(PostgresFixture fixture)
         Assert.Equal([lens.Id], children.Select(element => element.Id));
         Assert.Equal([lens.Id], tree.Select(element => element.Id));
         Assert.Empty(services);
+        Assert.InRange(page.Count, 0, 20);
         Assert.Null(await session.GetAsync<Nomenclature>(lens.Id, Ct));
         Assert.Null(await session.GetAsync<Unit>(pcs!.Id, Ct));
         Assert.Null(await session.GetAsync<Nomenclature>(lenses.Id, Ct));
