@@ -20,7 +20,7 @@ The first public version, 0.1.0. It holds the registers and the catalogs; docume
 - Record sets: replacing by key, replacing the records of a recorder, deleting by the filter of the set, transactions.
 - Conditions of the virtual tables are typed lambdas that become SQL with parameters: over the records before they are summed, and over the rows after it. A virtual table groups by all the dimensions, or by those a grouping names.
 - Catalogs: flat, hierarchical (groups and elements, or elements alone) and owned by another catalog; a code unique by its series; autonumbering of codes, as in 1C; the deletion mark.
-- Elements: inserted, updated, deleted and marked, with the parent and the owner checked by the library and the version of the row kept, as the optimistic lock of 1C does; read by id, code, description, owner, parent, hierarchy and condition, and every tree by a condition too; the four readers that answer several rows answer a page by an offset and a limit.
+- Elements: inserted, updated, moved under another parent with everything under them, deleted and marked, with the parent and the owner checked by the library and the version of the row kept, as the optimistic lock of 1C does; read by id, code, description, owner, parent, hierarchy and condition, and every tree by a condition too; the four readers that answer several rows answer a page by an offset and a limit.
 - Schema: a creation script and `EnsureCreated`.
 - Tenants: a store can keep them. Every table starts with the tenant, which PostgreSQL fills from a setting of the transaction, and the row-level security of every table keeps the rows of tenants apart.
 
@@ -179,6 +179,9 @@ var page = await session.SelectAsync<Nomenclature>(offset: 40, limit: 20);
 lens.Description = "Lens 50mm f/1.8";
 await session.UpdateAsync(lens);
 
+// A group moves under another one in one call, with everything under it: only the group is written.
+await session.MoveAsync<Nomenclature>(filters.Id, lenses.Id, filters.Version);
+
 // A set is updated and deleted the same way, as a whole.
 uv.Description = "UV filter 62mm";
 polarizer.Description = "Polarizer 72mm";
@@ -252,6 +255,7 @@ A catalog is an element class marked with `[Catalog]`. Its standard attributes a
 - `CodeSeries`: where codes are unique. `WholeCatalog` by default, `WithinOwner`, `WithinParent` (the elements of the root share one series), or `None` to turn the check off.
 - `Autonumbering`: the library gives a code to an element written without one, a group too: `CodePrefix` of the element and the next number of the code series, with leading zeros in all the digits the code has left after the prefix (`00000000001`, `AB000000001`). As in 1C, the next number is one more than the greatest code stored, so a code given by hand moves the numbering past it, a transaction that is rolled back gives its number back, and the number of a deleted element that was the greatest is taken again. A numbered write locks its series until the transaction ends, so two writes never take one number, and runs in `ReadCommitted` alone. No table and no column are added for it.
 - `InsertAsync` gives an element without an id one; `UpdateAsync` writes a stored element and refuses one that is not stored. The kind of a stored element, a group or an element, cannot change.
+- `MoveAsync` moves an element of a hierarchical catalog under another parent, or to the root, in one statement: the element alone is written and everything under it goes with it without a write of its own, as in 1C. It takes the id, the new parent and the version when you want it checked, as a delete does. The parent is checked as an update checks it: nothing is written under a missing group, under an element where only a group can stand, under a parent of another owner or under the element itself or below it. A move changes the version of the moved element alone.
 - `InsertManyAsync`, `UpdateManyAsync` and `DeleteManyAsync` write a set of elements in one statement, as a whole: one refused element refuses the set and nothing is written, in the transaction of the caller too, and `CatalogWriteException` names every refused element with its reason. The elements of a set do not refer to one another: a group is written before what goes under it. In a set, an id or a code that is stored already is a refusal with its reason, not the exception of PostgreSQL.
 - `Version` is set by an insert and an update, and answered by every reader. An update writes only while the stored row is of that version: an element that was not read, or one changed by another session since, is refused. `DeleteAsync` and `SetDeletionMarkAsync` take the version as well when you want the same check there, and a mark changes the version of everything it reaches.
 - The library checks the parent and the owner inside the statement: nothing is written under a missing parent, under an element where only a group can stand, under a parent of another owner, under the element itself or below it, or with a missing owner. The owner of an element does not change while elements or groups of another owner are under it: move them out first. The tables have no foreign keys: the application's own SQL is not protected.

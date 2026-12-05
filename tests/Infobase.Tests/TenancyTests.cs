@@ -302,8 +302,10 @@ public sealed class TenancyTests
                 Ct));
         var inserted = await Assert.ThrowsAsync<InvalidOperationException>(
             () => session.InsertAsync(new TenantNomenclature { Code = "00000000001" }, Ct));
+        var moved = await Assert.ThrowsAsync<InvalidOperationException>(
+            () => session.MoveAsync<TenantNomenclature>(Guid.NewGuid(), Guid.NewGuid(), cancellationToken: Ct));
 
-        Assert.All([read, written, inserted], error => Assert.Contains(
+        Assert.All([read, written, inserted, moved], error => Assert.Contains(
             "The store keeps tenants and the session has no transaction: open it over the transaction of the caller, "
             + "which sets 'infobase.tenant_id'",
             error.Message));

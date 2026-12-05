@@ -533,14 +533,9 @@ public sealed partial class InfobaseSqlBuilder
     private static List<string> ReferenceChecks(CatalogDefinition catalog, CatalogElement element, IReadOnlyDictionary<string, string> parameters)
     {
         var checks = new List<string>();
-        var table = catalog.QuotedTableName;
         if (NeedsAncestors(catalog, element))
         {
-            var parent = parameters["parent"];
-            var owner = catalog.IsOwned ? $" AND \"owner\" = {parameters["owner"]}" : string.Empty;
-            checks.Add(catalog.HasGroups
-                ? $"EXISTS (SELECT 1 FROM {table} WHERE \"id\" = {parent} AND \"is_group\"{owner})"
-                : $"EXISTS (SELECT 1 FROM {table} WHERE \"id\" = {parent}{owner})");
+            checks.Add(ParentIsStored(catalog, parameters["parent"], catalog.IsOwned ? parameters["owner"] : null));
             checks.Add($"NOT EXISTS (SELECT 1 FROM \"above\" WHERE \"id\" = {parameters["id"]})");
         }
 
@@ -550,6 +545,56 @@ public sealed partial class InfobaseSqlBuilder
         }
 
         return checks;
+    }
+
+    // The parent of an element is a stored row, a group where only a group can stand above, and in an owned catalog has the owner of the element.
+    private static string ParentIsStored(CatalogDefinition catalog, string parent, string? owner)
+    {
+        var table = catalog.QuotedTableName;
+        var sameOwner = catalog.IsOwned ? $" AND \"owner\" = {owner}" : string.Empty;
+        return catalog.HasGroups
+            ? $"EXISTS (SELECT 1 FROM {table} WHERE \"id\" = {parent} AND \"is_group\"{sameOwner})"
+            : $"EXISTS (SELECT 1 FROM {table} WHERE \"id\" = {parent}{sameOwner})";
+    }
+
+    /// <summary>
+    /// Moves an element under another parent, or to the root: the element alone is written, by
+    /// its id, and everything under it goes with it without a write of its own. Nothing else of
+    /// the element is read or written. No row is written when the element is not the version
+    /// given, other than zero, or for the reasons an update answers none that concern the
+    /// element and its parent. The statement answers no version: it tells a row written by its count.
+    /// </summary>
+    /// <exception cref="InvalidOperationException">The catalog is not hierarchical.</exception>
+    internal SqlStatement Move(CatalogDefinition catalog, Guid id, Guid? parent, long version = 0)
+    {
+        catalog = Hierarchical(catalog, nameof(InfobaseSession.MoveAsync));
+        var sql = new SqlText();
+        string? parentParameter = null;
+        if (parent is not null)
+        {
+            parentParameter = sql.Param(parent);
+        }
+
+        var idParameter = sql.Param(id);
+        var conditions = new List<string> { $"\"stored\".\"id\" = {idParameter}" };
+        if (version != 0)
+        {
+            // A version other than zero is checked as an update checks it: the row is written only while it is still of that version.
+            conditions.Add($"{StoredVersion} = {sql.Param(version)}");
+        }
+
+        var set = "NULL";
+        if (parentParameter is not null)
+        {
+            // The element keeps the owner it is stored with: its new parent has that owner.
+            set = parentParameter;
+            conditions.Add(ParentIsStored(catalog, parentParameter, "\"stored\".\"owner\""));
+            conditions.Add($"NOT EXISTS (SELECT 1 FROM \"above\" WHERE \"id\" = {idParameter})");
+            sql.Append(Above(catalog, parentParameter));
+        }
+
+        sql.Append($"UPDATE {catalog.QuotedTableName} AS \"stored\"\nSET \"parent\" = {set}\nWHERE {string.Join("\n  AND ", conditions)}");
+        return sql.Build();
     }
 
     // The ancestors of a parent, the parent first: an element is neither its own parent nor below itself.
@@ -721,18 +766,7 @@ public sealed partial class InfobaseSqlBuilder
 
         if (parent is not null)
         {
-            columns.Add($"EXISTS (SELECT 1 FROM {table} WHERE \"id\" = {parent}) AS \"parent_exists\"");
-            if (catalog.HasGroups)
-            {
-                columns.Add($"COALESCE((SELECT \"is_group\" FROM {table} WHERE \"id\" = {parent}), false) AS \"parent_is_group\"");
-            }
-
-            if (owner is not null)
-            {
-                columns.Add($"EXISTS (SELECT 1 FROM {table} WHERE \"id\" = {parent} AND \"owner\" = {owner}) AS \"parent_owner\"");
-            }
-
-            columns.Add($"EXISTS ({Above(catalog, parent).TrimEnd()} SELECT 1 FROM \"above\" WHERE \"id\" = {id}) AS \"cycle\"");
+            AddParentFlags(columns, catalog, id, parent, owner);
         }
 
         if (owner is not null)
@@ -743,6 +777,50 @@ public sealed partial class InfobaseSqlBuilder
                 columns.Add(
                     $"EXISTS (SELECT 1 FROM {table} WHERE \"parent\" = {id} AND \"owner\" IS DISTINCT FROM {owner}) AS \"children_of_another_owner\"");
             }
+        }
+
+        sql.Append("SELECT ").Append(string.Join(", ", columns));
+        return sql.Build();
+    }
+
+    // The flags of the parent of an element: whether it is stored, is a group where only a group can stand above, has the owner of the element in an owned catalog, and does not have the element among its ancestors or as itself.
+    private static void AddParentFlags(List<string> columns, CatalogDefinition catalog, string id, string parent, string? owner)
+    {
+        var table = catalog.QuotedTableName;
+        columns.Add($"EXISTS (SELECT 1 FROM {table} WHERE \"id\" = {parent}) AS \"parent_exists\"");
+        if (catalog.HasGroups)
+        {
+            columns.Add($"COALESCE((SELECT \"is_group\" FROM {table} WHERE \"id\" = {parent}), false) AS \"parent_is_group\"");
+        }
+
+        if (owner is not null)
+        {
+            columns.Add($"EXISTS (SELECT 1 FROM {table} WHERE \"id\" = {parent} AND \"owner\" = {owner}) AS \"parent_owner\"");
+        }
+
+        columns.Add($"EXISTS ({Above(catalog, parent).TrimEnd()} SELECT 1 FROM \"above\" WHERE \"id\" = {id}) AS \"cycle\"");
+    }
+
+    /// <summary>
+    /// What made a move answer no row: whether the element is stored and still of the version
+    /// given, other than zero, and whether the parent can stand above it, as <see cref="Refusals(CatalogDefinition, CatalogElement)"/>
+    /// tells it for one element. In an owned catalog the parent is looked for with the owner the
+    /// element is stored with, which a move does not change.
+    /// </summary>
+    internal SqlStatement MoveRefusals(CatalogDefinition catalog, Guid id, Guid? parent, long version = 0)
+    {
+        var sql = new SqlText();
+        var table = catalog.QuotedTableName;
+        var idParameter = sql.Param(id);
+        var columns = new List<string> { $"EXISTS (SELECT 1 FROM {table} WHERE \"id\" = {idParameter}) AS \"stored\"" };
+        if (version != 0)
+        {
+            columns.Add($"EXISTS (SELECT 1 FROM {table} WHERE \"id\" = {idParameter} AND {RowVersion} = {sql.Param(version)}) AS \"unchanged\"");
+        }
+
+        if (parent is { } above)
+        {
+            AddParentFlags(columns, catalog, idParameter, sql.Param(above), catalog.IsOwned ? $"(SELECT \"owner\" FROM {table} WHERE \"id\" = {idParameter})" : null);
         }
 
         sql.Append("SELECT ").Append(string.Join(", ", columns));
@@ -1303,13 +1381,14 @@ public sealed partial class InfobaseSqlBuilder
         }
     }
 
-    private CatalogDefinition Hierarchical(Type elementType, string operation)
+    private CatalogDefinition Hierarchical(Type elementType, string operation) => Hierarchical(_model.GetCatalog(elementType), operation);
+
+    private CatalogDefinition Hierarchical(CatalogDefinition catalog, string operation)
     {
-        var catalog = _model.GetCatalog(elementType);
         if (!catalog.IsHierarchical)
         {
             throw new InvalidOperationException(
-                $"'{elementType.FullName}' is not hierarchical, so it has no parents: {operation} needs a hierarchical catalog.");
+                $"'{catalog.ElementType.FullName}' is not hierarchical, so it has no parents: {operation} needs a hierarchical catalog.");
         }
 
         return catalog;
