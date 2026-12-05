@@ -14,6 +14,9 @@ public sealed class CatalogSqlBuilderTests
 
     private static readonly Guid Owner = Guid.Parse("33333333-3333-3333-3333-333333333333");
 
+    // A second element of a set.
+    private static readonly Guid Other = Guid.Parse("44444444-4444-4444-4444-444444444444");
+
     // The version of an element as it was read.
     private const long Read = 7;
 
@@ -996,6 +999,324 @@ public sealed class CatalogSqlBuilderTests
             ORDER BY "code", "id"
             LIMIT 1
             """, store.Sql.FindByCode<Loose>("A").Text);
+    }
+
+    [Fact]
+    public void A_set_of_elements_is_inserted_by_one_statement_from_an_array_per_column()
+    {
+        using var store = CreateStore();
+        var elements = new[] { new Country { Id = Id, Description = "Belarus" }, new Country { Id = Other } };
+
+        var statement = store.Sql.InsertMany(store.Model.GetCatalog<Country>(), elements);
+
+        Assert.Equal($"""
+            WITH "set" AS (
+                SELECT * FROM unnest(@p0, @p1) AS "source" ("id", "description")
+            ),
+            "checked" AS (
+                SELECT "id", "description", (NOT EXISTS (SELECT 1 FROM "cat"."countries" "stored" WHERE "stored"."id" = "set"."id")) AS "ok"
+                FROM "set"
+            )
+            INSERT INTO "cat"."countries" ("id", "description", "deletion_mark")
+            SELECT "id", "description", false
+            FROM "checked"
+            WHERE (SELECT bool_and("ok") FROM "checked")
+            RETURNING "id", ("xmin"::text)::bigint
+            """, statement.Text);
+        Assert.Equal(new[] { Id, Other }, (Guid[]?)statement.Parameters[0].Value);
+        Assert.Equal(new[] { "Belarus", null }, (string?[]?)statement.Parameters[1].Value);
+    }
+
+    [Fact]
+    public void A_set_under_parents_is_checked_for_every_parent_and_for_a_stored_id_or_code()
+    {
+        using var store = CreateStore();
+        var group = new Nomenclature { Id = Other, Code = "00000000002", Description = "Lenses", IsGroup = true };
+
+        var statement = store.Sql.InsertMany(store.Model.GetCatalog<Nomenclature>(), [Lens(), group]);
+
+        // A group may have no code: a row without one stays out of the check of the code, as it stays out of the index.
+        Assert.Equal($"""
+            WITH "set" AS (
+                SELECT * FROM unnest(@p0, @p1, @p2, @p3, @p4, @p5, @p6, @p7) AS "source" ("id", "code", "description", "parent", "is_group", "article", "default_unit", "service")
+            ),
+            "checked" AS (
+                SELECT "id", "code", "description", "parent", "is_group", "article", "default_unit", "service", (
+                    NOT EXISTS (SELECT 1 FROM "cat"."nomenclature" "stored" WHERE "stored"."id" = "set"."id")
+                    AND NOT EXISTS (SELECT 1 FROM "cat"."nomenclature" "stored" WHERE "stored"."code" IS NOT DISTINCT FROM "set"."code" AND "set"."code" IS NOT NULL)
+                    AND ("set"."parent" IS NULL OR EXISTS (SELECT 1 FROM "cat"."nomenclature" WHERE "id" = "set"."parent" AND "is_group"))
+                ) AS "ok"
+                FROM "set"
+            )
+            INSERT INTO "cat"."nomenclature" ({NomenclatureColumns})
+            SELECT "id", "code", "description", "parent", "is_group", false, "article", "default_unit", "service"
+            FROM "checked"
+            WHERE (SELECT bool_and("ok") FROM "checked")
+            RETURNING "id", ("xmin"::text)::bigint
+            """, statement.Text);
+        Assert.Equal(new[] { Id, Other }, (Guid[]?)statement.Parameters[0].Value);
+        Assert.Equal(new[] { "00000000001", "00000000002" }, (string[]?)statement.Parameters[1].Value);
+        Assert.Equal(new Guid?[] { Parent, null }, (Guid?[]?)statement.Parameters[3].Value);
+        Assert.Equal(new[] { false, true }, (bool[]?)statement.Parameters[4].Value);
+    }
+
+    [Fact]
+    public void A_set_of_an_owned_catalog_is_checked_for_every_owner_and_for_a_code_within_the_owner()
+    {
+        using var store = CreateStore();
+        var units = new[]
+        {
+            new Unit { Id = Id, Code = "00001", Description = "pcs", Owner = Owner, Factor = 1m },
+            new Unit { Id = Other, Code = "00001", Description = "box", Owner = Guid.Empty, Factor = 12m },
+        };
+
+        var statement = store.Sql.InsertMany(store.Model.GetCatalog<Unit>(), units);
+
+        Assert.Equal($"""
+            WITH "set" AS (
+                SELECT * FROM unnest(@p0, @p1, @p2, @p3, @p4) AS "source" ("id", "code", "description", "owner", "factor")
+            ),
+            "checked" AS (
+                SELECT "id", "code", "description", "owner", "factor", (
+                    NOT EXISTS (SELECT 1 FROM "cat"."units" "stored" WHERE "stored"."id" = "set"."id")
+                    AND NOT EXISTS (SELECT 1 FROM "cat"."units" "stored" WHERE "stored"."owner" IS NOT DISTINCT FROM "set"."owner" AND "stored"."code" IS NOT DISTINCT FROM "set"."code")
+                    AND EXISTS (SELECT 1 FROM "cat"."nomenclature" WHERE "id" = "set"."owner")
+                ) AS "ok"
+                FROM "set"
+            )
+            INSERT INTO "cat"."units" ("id", "code", "description", "owner", "deletion_mark", "factor")
+            SELECT "id", "code", "description", "owner", false, "factor"
+            FROM "checked"
+            WHERE (SELECT bool_and("ok") FROM "checked")
+            RETURNING "id", ("xmin"::text)::bigint
+            """, statement.Text);
+        Assert.Equal(new[] { 1m, 12m }, (decimal[]?)statement.Parameters[4].Value);
+    }
+
+    [Fact]
+    public void A_set_is_updated_by_one_statement_and_checked_against_the_tree_as_the_set_would_leave_it()
+    {
+        using var store = CreateStore();
+        var group = new Nomenclature { Id = Other, Code = "00000000002", Description = "Lenses", IsGroup = true, Version = Read };
+
+        var statement = store.Sql.UpdateMany(store.Model.GetCatalog<Nomenclature>(), [Lens(), group]);
+
+        // "written" is an element of the set: the parent it gives is the one the walk follows, a null at the root included.
+        Assert.Equal($"""
+            WITH RECURSIVE "set" AS (
+                SELECT * FROM unnest(@p0, @p1, @p2, @p3, @p4, @p5, @p6, @p7, @p8) AS "source" ("id", "code", "description", "parent", "article", "default_unit", "service", "is_group", "version")
+            ),
+            "above" AS (
+                SELECT "set"."id", "element"."id" AS "ancestor", CASE WHEN "written"."id" IS NULL THEN "element"."parent" ELSE "written"."parent" END AS "parent"
+                FROM "set"
+                    JOIN "cat"."nomenclature" "element" ON "element"."id" = "set"."parent"
+                    LEFT JOIN "set" "written" ON "written"."id" = "element"."id"
+                UNION ALL
+                SELECT "above"."id", "element"."id", CASE WHEN "written"."id" IS NULL THEN "element"."parent" ELSE "written"."parent" END
+                FROM "above"
+                    JOIN "cat"."nomenclature" "element" ON "element"."id" = "above"."parent"
+                    LEFT JOIN "set" "written" ON "written"."id" = "element"."id"
+            ) CYCLE "id", "ancestor" SET "visited" TO true DEFAULT false USING "trail",
+            "checked" AS (
+                SELECT "id", "code", "description", "parent", "article", "default_unit", "service", "is_group", "version", (
+                    EXISTS (SELECT 1 FROM "cat"."nomenclature" "stored" WHERE "stored"."id" = "set"."id" AND ("stored"."xmin"::text)::bigint = "set"."version")
+                    AND EXISTS (SELECT 1 FROM "cat"."nomenclature" "stored" WHERE "stored"."id" = "set"."id" AND "stored"."is_group" = "set"."is_group")
+                    AND ("set"."parent" IS NULL OR EXISTS (SELECT 1 FROM "cat"."nomenclature" WHERE "id" = "set"."parent" AND "is_group"))
+                    AND NOT EXISTS (SELECT 1 FROM "above" WHERE "id" = "set"."id" AND "ancestor" = "set"."id")
+                    AND NOT EXISTS (SELECT 1 FROM "cat"."nomenclature" "stored" WHERE "stored"."code" IS NOT DISTINCT FROM "set"."code" AND "stored"."id" <> "set"."id" AND "set"."code" IS NOT NULL)
+                ) AS "ok"
+                FROM "set"
+            )
+            UPDATE "cat"."nomenclature" AS "stored"
+            SET "code" = "checked"."code", "description" = "checked"."description", "parent" = "checked"."parent", "article" = "checked"."article", "default_unit" = "checked"."default_unit", "service" = "checked"."service"
+            FROM "checked"
+            WHERE "stored"."id" = "checked"."id"
+              AND (SELECT bool_and("ok") FROM "checked")
+            RETURNING "stored"."id", ("stored"."xmin"::text)::bigint
+            """, statement.Text);
+        Assert.Equal(new[] { Read, Read }, (long[]?)statement.Parameters[8].Value);
+    }
+
+    [Fact]
+    public void A_catalog_with_nothing_to_change_cannot_be_updated_by_a_set()
+    {
+        using var store = new InfobaseStore(options => options
+            .WithConnectionString("Host=localhost")
+            .Catalog<Bare>());
+
+        Assert.Contains("has nothing to update",
+            Assert.Throws<NotSupportedException>(() => store.Sql.UpdateMany(store.Model.GetCatalog<Bare>(), [new Bare { Id = Id }])).Message);
+    }
+
+    [Fact]
+    public void A_set_is_deleted_by_one_statement_as_a_whole()
+    {
+        using var store = CreateStore();
+
+        Assert.Equal("""
+            WITH "set" AS (
+                SELECT * FROM unnest(@p0, @p1) AS "source" ("id", "version")
+            ),
+            "checked" AS (
+                SELECT "id", "version", (
+                    EXISTS (SELECT 1 FROM "cat"."nomenclature" WHERE "id" = "set"."id")
+                    AND ("set"."version" = 0 OR EXISTS (SELECT 1 FROM "cat"."nomenclature" WHERE "id" = "set"."id" AND ("xmin"::text)::bigint = "set"."version"))
+                    AND NOT EXISTS (SELECT 1 FROM "cat"."nomenclature" "child" WHERE "child"."parent" = "set"."id")
+                ) AS "ok"
+                FROM "set"
+            ),
+            "deleted" AS (
+                DELETE FROM "cat"."nomenclature"
+                WHERE "id" IN (SELECT "id" FROM "checked")
+                  AND (SELECT bool_and("ok") FROM "checked")
+                RETURNING "id"
+            )
+            SELECT "id" FROM "deleted"
+            """, store.Sql.DeleteMany(store.Model.GetCatalog<Nomenclature>(), [(Id, 0L), (Other, Read)]).Text);
+        Assert.Equal("DELETE FROM \"cat\".\"countries\" WHERE \"id\" = @p0", store.Sql.Delete(store.Model.GetCatalog<Country>(), Id).Text);
+    }
+
+    [Fact]
+    public void A_deleted_set_takes_the_elements_of_every_catalog_under_it_for_every_id()
+    {
+        using var store = CreateStore();
+
+        // The column of the unnest is named "id" itself: unnamed, "id" would be read from the table the delete stands on, and nothing would go.
+        Assert.Equal(
+            [
+                """
+                DELETE FROM "cat"."labels" WHERE "owner" IN (
+                    SELECT "id" FROM "cat"."packages" WHERE "owner" IN (
+                        SELECT "id" FROM "cat"."units" WHERE "owner" IN (
+                            SELECT "id" FROM unnest(@p0) AS "source" ("id")
+                        )
+                    )
+                )
+                """,
+                """
+                DELETE FROM "cat"."packages" WHERE "owner" IN (
+                    SELECT "id" FROM "cat"."units" WHERE "owner" IN (
+                        SELECT "id" FROM unnest(@p0) AS "source" ("id")
+                    )
+                )
+                """,
+                """
+                DELETE FROM "cat"."units" WHERE "owner" IN (
+                    SELECT "id" FROM unnest(@p0) AS "source" ("id")
+                )
+                """,
+            ],
+            store.Sql.DeleteOwned(store.Model.GetCatalog<Nomenclature>(), new[] { Id, Other }).Select(statement => statement.Text).ToArray());
+        Assert.Equal(new[] { Id, Other }, (Guid[]?)store.Sql.DeleteOwned(store.Model.GetCatalog<Nomenclature>(), new[] { Id, Other })[2].Parameters[0].Value);
+    }
+
+    [Fact]
+    public void The_reasons_of_a_refused_insert_of_a_set_are_read_one_row_per_element()
+    {
+        using var store = CreateStore();
+
+        // A row at the root has no parent to check: the flags of the parent are true for it.
+        Assert.Equal($"""
+            WITH "set" AS (
+                SELECT * FROM unnest(@p0, @p1, @p2) AS "source" ("id", "parent", "code")
+            )
+            SELECT "id",
+                ("set"."parent" IS NULL OR EXISTS (SELECT 1 FROM "cat"."nomenclature" WHERE "id" = "set"."parent")) AS "parent_exists",
+                ("set"."parent" IS NULL OR COALESCE((SELECT "is_group" FROM "cat"."nomenclature" WHERE "id" = "set"."parent"), false)) AS "parent_is_group",
+                EXISTS (SELECT 1 FROM "cat"."nomenclature" "stored" WHERE "stored"."id" = "set"."id") AS "id_taken",
+                EXISTS (SELECT 1 FROM "cat"."nomenclature" "stored" WHERE "stored"."code" IS NOT DISTINCT FROM "set"."code" AND "set"."code" IS NOT NULL) AS "code_taken"
+            FROM "set"
+            """, store.Sql.Refusals(store.Model.GetCatalog<Nomenclature>(), new[] { Lens() }, inserting: true).Text);
+    }
+
+    [Fact]
+    public void The_reasons_of_a_refused_update_of_a_set_name_every_check_and_the_tree_as_the_set_would_leave_it()
+    {
+        using var store = CreateStore();
+        var contracts = new[]
+        {
+            new Contract { Id = Id, Code = "C-00001", Parent = Parent, Owner = Owner, Version = Read },
+            new Contract { Id = Other, Code = "C-00002", Parent = null, Owner = Owner, Version = Read },
+        };
+
+        var statement = store.Sql.Refusals(store.Model.GetCatalog<Contract>(), contracts, inserting: false);
+
+        Assert.StartsWith($"""
+            WITH RECURSIVE "set" AS (
+                SELECT * FROM unnest(@p0, @p1, @p2, @p3, @p4) AS "source" ("id", "version", "parent", "owner", "code")
+            ),
+            "above" AS (
+                SELECT "set"."id", "element"."id" AS "ancestor", CASE WHEN "written"."id" IS NULL THEN "element"."parent" ELSE "written"."parent" END AS "parent"
+                FROM "set"
+                    JOIN "cat"."contracts" "element" ON "element"."id" = "set"."parent"
+                    LEFT JOIN "set" "written" ON "written"."id" = "element"."id"
+                UNION ALL
+                SELECT "above"."id", "element"."id", CASE WHEN "written"."id" IS NULL THEN "element"."parent" ELSE "written"."parent" END
+                FROM "above"
+                    JOIN "cat"."contracts" "element" ON "element"."id" = "above"."parent"
+                    LEFT JOIN "set" "written" ON "written"."id" = "element"."id"
+            ) CYCLE "id", "ancestor" SET "visited" TO true DEFAULT false USING "trail"
+            SELECT "id",
+                EXISTS (SELECT 1 FROM "cat"."contracts" WHERE "id" = "set"."id") AS "stored",
+                EXISTS (SELECT 1 FROM "cat"."contracts" WHERE "id" = "set"."id" AND ("xmin"::text)::bigint = "set"."version") AS "unchanged",
+                COALESCE((SELECT "is_group" FROM "cat"."contracts" WHERE "id" = "set"."id"), false) AS "stored_is_group",
+                ("set"."parent" IS NULL OR EXISTS (SELECT 1 FROM "cat"."contracts" WHERE "id" = "set"."parent")) AS "parent_exists",
+                ("set"."parent" IS NULL OR COALESCE((SELECT "is_group" FROM "cat"."contracts" WHERE "id" = "set"."parent"), false)) AS "parent_is_group",
+                ("set"."parent" IS NULL OR EXISTS (SELECT 1 FROM "cat"."contracts" WHERE "id" = "set"."parent" AND "owner" = "set"."owner")) AS "parent_owner",
+                EXISTS (SELECT 1 FROM "cat"."partners" WHERE "id" = "set"."owner") AS "owner_exists",
+                EXISTS (SELECT 1 FROM "cat"."contracts" WHERE "parent" = "set"."id" AND "owner" IS DISTINCT FROM "set"."owner") AS "children_of_another_owner",
+                EXISTS (SELECT 1 FROM "above" WHERE "id" = "set"."id" AND "ancestor" = "set"."id") AS "cycle",
+                EXISTS (SELECT 1 FROM "cat"."contracts" "stored" WHERE "stored"."owner" IS NOT DISTINCT FROM "set"."owner" AND "stored"."code" IS NOT DISTINCT FROM "set"."code" AND "stored"."id" <> "set"."id" AND "set"."code" IS NOT NULL) AS "code_taken"
+            FROM "set"
+            """, statement.Text);
+    }
+
+    [Fact]
+    public void The_reasons_of_a_refused_delete_of_a_set_are_read_one_row_per_element()
+    {
+        using var store = CreateStore();
+
+        Assert.Equal("""
+            WITH "set" AS (
+                SELECT * FROM unnest(@p0, @p1) AS "source" ("id", "version")
+            )
+            SELECT "id",
+                EXISTS (SELECT 1 FROM "cat"."nomenclature" WHERE "id" = "set"."id") AS "stored",
+                ("set"."version" = 0 OR EXISTS (SELECT 1 FROM "cat"."nomenclature" WHERE "id" = "set"."id" AND ("xmin"::text)::bigint = "set"."version")) AS "unchanged",
+                EXISTS (SELECT 1 FROM "cat"."nomenclature" "child" WHERE "child"."parent" = "set"."id") AS "has_children"
+            FROM "set"
+            """, store.Sql.RowRefusals(store.Model.GetCatalog<Nomenclature>(), [(Id, 0L)]).Text);
+    }
+
+    [Fact]
+    public void The_enumerations_and_the_nulls_of_a_set_go_as_their_integers_and_as_null_elements()
+    {
+        using var store = CreateStore();
+        var offers = new[]
+        {
+            new Offer { Id = Id, Code = "000000001", Kind = OfferKind.Work, Delivery = DeliveryWay.Courier },
+            new Offer { Id = Other, Code = "000000002", Kind = OfferKind.Service, Delivery = null },
+        };
+
+        var statement = store.Sql.InsertMany(store.Model.GetCatalog<Offer>(), offers);
+
+        Assert.Equal(new[] { 1, 2 }, (int[]?)statement.Parameters[3].Value);
+        Assert.Equal(new short?[] { 1, null }, (short?[]?)statement.Parameters[4].Value);
+    }
+
+    [Fact]
+    public void In_a_store_that_keeps_tenants_every_row_of_a_set_carries_the_tenant_of_the_transaction()
+    {
+        using var store = new InfobaseStore(options => options
+            .WithConnectionString("Host=localhost")
+            .WithTenancy()
+            .Catalog<Nomenclature>());
+        var elements = new[] { Lens(), new Nomenclature { Id = Other, Code = "00000000002" } };
+
+        var statement = store.Sql.InsertMany(store.Model.GetCatalog<Nomenclature>(), elements);
+
+        Assert.Contains($"INSERT INTO \"cat\".\"nomenclature\" (\"tenant_id\", {NomenclatureColumns})", statement.Text);
+        Assert.Contains("SELECT NULLIF(current_setting('infobase.tenant_id', true), '')::uuid, \"id\", \"code\", \"description\", \"parent\", \"is_group\", false, \"article\", \"default_unit\", \"service\"", statement.Text);
     }
 
     [Catalog("bare", DescriptionLength = 0)]

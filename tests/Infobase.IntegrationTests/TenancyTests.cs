@@ -1,4 +1,5 @@
 using System.Data;
+using Infobase.Catalogs;
 using Infobase.IntegrationTests.Support;
 using Infobase.Registers;
 using Infobase.Tests.Samples;
@@ -228,6 +229,55 @@ public sealed class TenancyTests(PostgresFixture fixture) : IAsyncLifetime
         }
 
         await transaction.CommitAsync(Ct);
+    }
+
+    [Fact]
+    public async Task A_set_is_written_in_the_tenant_of_its_transaction_alone()
+    {
+        Assert.SkipUnless(fixture.Available, "PostgreSQL is not available");
+        await using var store = CreateStore();
+        var first = Guid.NewGuid();
+        var second = Guid.NewGuid();
+        var group = new TenantNomenclature { Id = Guid.NewGuid(), Code = "00000000001", Description = "Lenses", IsGroup = true };
+        await InTenantAsync(store, first, session => session.InsertAsync(group, Ct));
+
+        // The same codes go into another tenant, under no group of the first one.
+        var lenses = new[]
+        {
+            new TenantNomenclature { Code = "00000000002", Description = "Lens 50mm", Parent = group.Id },
+            new TenantNomenclature { Code = "00000000003", Description = "Lens 85mm", Parent = group.Id },
+        };
+        await InTenantAsync(store, first, session => session.InsertManyAsync(lenses, Ct));
+        await InTenantAsync(
+            store,
+            second,
+            session => session.InsertManyAsync(
+                new[]
+                {
+                    new TenantNomenclature { Code = "00000000002", Description = "Lens 50mm" },
+                    new TenantNomenclature { Code = "00000000003", Description = "Lens 85mm" },
+                },
+                Ct));
+
+        // The group of the first tenant is no parent in the second, and a code is unique inside a tenant alone.
+        var orphan = await Assert.ThrowsAsync<CatalogWriteException>(() =>
+            InTenantAsync(store, second, session => session.InsertManyAsync(
+                new[] { new TenantNomenclature { Code = "00000000004", Parent = group.Id } }, Ct)));
+        var duplicate = await Assert.ThrowsAsync<CatalogWriteException>(() =>
+            InTenantAsync(store, first, session => session.InsertManyAsync(
+                new[]
+                {
+                    new TenantNomenclature { Code = "00000000002", Description = "Again" },
+                    new TenantNomenclature { Code = "00000000005", Description = "Never written" },
+                },
+                Ct)));
+
+        Assert.Contains("is not an element of the catalog 'tenant_nomenclature'", Assert.Single(orphan.Refused).Reason);
+        Assert.Contains("is not unique in the catalog 'tenant_nomenclature'", duplicate.Refused[0].Reason);
+        Assert.Equal(3, await InTenantAsync(store, first, async session =>
+            (await session.SelectAsync<TenantNomenclature>(cancellationToken: Ct)).Count));
+        Assert.Equal(2, await InTenantAsync(store, second, async session =>
+            (await session.SelectAsync<TenantNomenclature>(cancellationToken: Ct)).Count));
     }
 
     private InfobaseStore CreateStore() => new(options => options

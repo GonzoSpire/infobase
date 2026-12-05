@@ -10,6 +10,7 @@ public sealed class CatalogPrepareTests
         .WithConnectionString("Host=localhost")
         .Catalog<Nomenclature>()
         .Catalog<Unit>()
+        .Catalog<Job>()
         .Catalog<Country>()).Model;
 
     [Theory]
@@ -77,5 +78,140 @@ public sealed class CatalogPrepareTests
         InfobaseSession.Prepare(Model().GetCatalog<Country>(), element, inserting: false);
 
         Assert.Equal("Belarus", element.Description);
+    }
+
+    [Fact]
+    public void A_set_with_a_null_element_is_refused_and_an_empty_one_is_nothing_to_write()
+    {
+        var catalog = Model().GetCatalog<Nomenclature>();
+
+        Assert.Equal("The set has a null element at position 2.",
+            Assert.Throws<InvalidOperationException>(
+                () => InfobaseSession.Prepare(catalog, new Nomenclature[] { new(), null! }, inserting: true)).Message);
+        InfobaseSession.Prepare(catalog, Array.Empty<Nomenclature>(), inserting: true);
+        InfobaseSession.Prepare(Model().GetCatalog<Country>(), Array.Empty<(Guid Id, long Version)>());
+    }
+
+    [Fact]
+    public void A_set_with_two_elements_of_one_id_is_refused_before_the_database_is_touched()
+    {
+        var first = new Nomenclature { Id = Guid.NewGuid(), Code = "00000000001" };
+        var second = new Nomenclature { Id = first.Id, Code = "00000000002" };
+
+        var error = Assert.Throws<CatalogWriteException>(
+            () => InfobaseSession.Prepare(Model().GetCatalog<Nomenclature>(), new[] { first, second }, inserting: true));
+
+        // Both elements of the id are refused, each with the id named.
+        var reason = $"The set has more than one element with the id '{first.Id}' in the catalog 'nomenclature': one id, one element.";
+        Assert.Equal("nomenclature", error.CatalogName);
+        Assert.Equal([first.Id, first.Id], error.Refused.Select(refusal => refusal.Id).ToArray());
+        Assert.Equal([reason, reason], error.Refused.Select(refusal => refusal.Reason).ToArray());
+        Assert.Same(second, error.Refused[1].Element);
+        Assert.Equal($"Nothing was written to the catalog 'nomenclature': 1 of 2 elements is refused. {reason} {reason}", error.Message);
+    }
+
+    [Fact]
+    public void A_set_with_one_code_twice_is_refused_by_the_series_of_the_catalog()
+    {
+        var model = Model();
+        var owner = Guid.NewGuid();
+        var other = Guid.NewGuid();
+        var jobs = new[] { new Job { Id = Guid.NewGuid(), Code = "A" }, new Job { Id = Guid.NewGuid(), Code = "A" } };
+
+        // The elements of the root are one series in WithinParent.
+        Assert.Contains("The set has more than one element with the code 'A' among the elements of the root of the catalog 'jobs': one code, one element.",
+            Assert.Throws<CatalogWriteException>(() => InfobaseSession.Prepare(model.GetCatalog<Job>(), jobs, inserting: true)).Message);
+
+        var units = new[]
+        {
+            new Unit { Id = Guid.NewGuid(), Code = "00001", Owner = owner },
+            new Unit { Id = Guid.NewGuid(), Code = "00001", Owner = owner },
+            new Unit { Id = Guid.NewGuid(), Code = "00001", Owner = other },
+        };
+
+        // The elements of one owner are one series in WithinOwner: the third unit, of another owner, is not in it.
+        var error = Assert.Throws<CatalogWriteException>(() => InfobaseSession.Prepare(model.GetCatalog<Unit>(), units, inserting: true));
+
+        Assert.Equal([units[0].Id, units[1].Id], error.Refused.Select(refusal => refusal.Id).ToArray());
+        Assert.All(error.Refused, refusal => Assert.Contains($"among the elements of the owner '{owner}' in the catalog 'units'", refusal.Reason));
+
+        // Under another parent, or of another owner, the same code is the code of another element.
+        jobs[1].Parent = Guid.NewGuid();
+        InfobaseSession.Prepare(model.GetCatalog<Job>(), jobs, inserting: true);
+        InfobaseSession.Prepare(model.GetCatalog<Unit>(), new[] { units[0], units[2] }, inserting: true);
+
+        // The whole catalog is one series by default.
+        var elements = new[] { new Nomenclature { Id = Guid.NewGuid(), Code = "A" }, new Nomenclature { Id = Guid.NewGuid(), Code = "A" } };
+        Assert.Equal(2, Assert.Throws<CatalogWriteException>(
+            () => InfobaseSession.Prepare(model.GetCatalog<Nomenclature>(), elements, inserting: true)).Refused.Count);
+    }
+
+    [Fact]
+    public void Two_groups_of_a_set_without_a_code_are_no_double()
+    {
+        var groups = new[]
+        {
+            new Nomenclature { Id = Guid.NewGuid(), IsGroup = true, Code = "" },
+            new Nomenclature { Id = Guid.NewGuid(), IsGroup = true, Code = null! },
+        };
+
+        InfobaseSession.Prepare(Model().GetCatalog<Nomenclature>(), groups, inserting: true);
+
+        Assert.All(groups, group => Assert.Null(group.Code));
+    }
+
+    [Fact]
+    public void A_parent_written_in_the_same_set_is_refused_on_an_insert_and_on_an_update()
+    {
+        var catalog = Model().GetCatalog<Nomenclature>();
+        var group = new Nomenclature { Id = Guid.NewGuid(), IsGroup = true, Description = "Lenses" };
+        var element = new Nomenclature { Id = Guid.NewGuid(), Code = "00000000001", Parent = group.Id };
+        var elsewhere = new Nomenclature { Id = Guid.NewGuid(), Code = "00000000002", Parent = Guid.NewGuid(), Version = 1 };
+
+        foreach (var inserting in new[] { true, false })
+        {
+            group.Version = 1;
+            element.Version = 1;
+            var error = Assert.Throws<CatalogWriteException>(
+                () => InfobaseSession.Prepare(catalog, new[] { group, element, elsewhere }, inserting));
+
+            Assert.Equal([element.Id], error.Refused.Select(refusal => refusal.Id).ToArray());
+            Assert.Equal(
+                $"The parent '{group.Id}' of the element '{element.Id}' is written in the same set: write it first, then what goes under it.",
+                error.Refused[0].Reason);
+        }
+    }
+
+    [Fact]
+    public void Every_refusal_of_a_set_is_named_in_the_order_of_the_set()
+    {
+        var ownParent = Guid.NewGuid();
+        var refused = new[]
+        {
+            new Nomenclature { Id = Guid.NewGuid(), Code = "123456789012" },
+            new Nomenclature { Id = ownParent, Code = "00000000001", Parent = ownParent },
+            new Nomenclature { Id = Guid.NewGuid(), Description = "No code" },
+        };
+
+        var error = Assert.Throws<CatalogWriteException>(
+            () => InfobaseSession.Prepare(Model().GetCatalog<Nomenclature>(), refused, inserting: true));
+
+        Assert.Equal(refused.Select(element => element.Id).ToArray(), error.Refused.Select(refusal => refusal.Id).ToArray());
+        Assert.Contains("has at most 11", error.Refused[0].Reason);
+        Assert.Contains("cannot be its own parent", error.Refused[1].Reason);
+        Assert.Contains("is empty", error.Refused[2].Reason);
+        Assert.StartsWith($"Nothing was written to the catalog 'nomenclature': 3 of 3 elements are refused. {error.Refused[0].Reason}", error.Message);
+    }
+
+    [Fact]
+    public void A_set_of_rows_with_one_id_twice_is_refused_before_the_database_is_touched()
+    {
+        var id = Guid.NewGuid();
+
+        var error = Assert.Throws<CatalogWriteException>(
+            () => InfobaseSession.Prepare(Model().GetCatalog<Country>(), [(id, 0L), (Guid.NewGuid(), 0L), (id, 5L)]));
+
+        Assert.Equal([id, id], error.Refused.Select(refusal => refusal.Id).ToArray());
+        Assert.All(error.Refused, refusal => Assert.Null(refusal.Element));
     }
 }

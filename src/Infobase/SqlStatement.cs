@@ -63,7 +63,24 @@ internal sealed class SqlText
     public string Param(object? value)
     {
         var name = NextName();
-        _parameters.Add(new NpgsqlParameter(name, Value(value)));
+        _parameters.Add(new NpgsqlParameter(name, value is null or DBNull ? DBNull.Value : Converted(value)));
+        return name;
+    }
+
+    /// <summary>
+    /// Adds an array as a parameter: the values of one column for every row of a set, each
+    /// converted as the parameter of a single row is. A null stays a null element.
+    /// </summary>
+    public string ParamArray(Type elementType, IReadOnlyList<object?> values)
+    {
+        var array = System.Array.CreateInstance(elementType, values.Count);
+        for (var index = 0; index < values.Count; index++)
+        {
+            array.SetValue(Converted(values[index]), index);
+        }
+
+        var name = NextName();
+        _parameters.Add(new NpgsqlParameter(name, array));
         return name;
     }
 
@@ -79,11 +96,12 @@ internal sealed class SqlText
 
     private string NextName() => "@p" + _parameters.Count.ToString(CultureInfo.InvariantCulture);
 
-    private static object Value(object? value)
+    // The value as PostgreSQL takes it; a null is left to the caller, which knows whether it is a NULL or a null element.
+    private static object? Converted(object? value)
     {
         if (value is null or DBNull)
         {
-            return DBNull.Value;
+            return null;
         }
 
         if (value is Enum enumeration)

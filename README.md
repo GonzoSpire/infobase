@@ -142,7 +142,7 @@ public sealed class StockTurnoverRow
 }
 ```
 
-Elements of a catalog are written one at a time. An element without an id gets one when it is inserted; an update writes a stored element. The library checks the parent and the owner, so nothing is written under a missing group, under a parent of another owner or to a missing owner.
+An element of a catalog is written on its own, or in a set in one statement: a set is written as a whole, and one refused element refuses it. An element without an id gets one when it is inserted; an update writes a stored element. The library checks the parent and the owner, so nothing is written under a missing group, under a parent of another owner or to a missing owner.
 
 ```csharp
 // A group needs no code in a catalog with a code; an element needs one.
@@ -151,6 +151,14 @@ await session.InsertAsync(lenses);                                      // lense
 var lens = new Nomenclature { Code = "00000000001", Description = "Lens 50mm", Parent = lenses.Id };
 await session.InsertAsync(lens);
 await session.InsertAsync(new Unit { Code = "00001", Description = "pcs", Owner = lens.Id, Factor = 1m });
+
+// A set of elements goes in one statement, as a whole: one refused element refuses the set,
+// and CatalogWriteException names each of them with its reason. A parent is stored first.
+var filters = new Nomenclature { Description = "Filters", IsGroup = true };
+await session.InsertAsync(filters);
+var uv = new Nomenclature { Code = "00000000002", Description = "UV filter", Parent = filters.Id };
+var polarizer = new Nomenclature { Code = "00000000003", Description = "Polarizer", Parent = filters.Id };
+await session.InsertManyAsync(new[] { uv, polarizer });                 // the Version of both is set
 
 // Read by code within its owner, as children of a group, as the whole tree, or by a condition.
 var pcs = await session.FindByCodeAsync<Unit>("00001", owner: lens.Id);
@@ -165,6 +173,13 @@ var page = await session.SelectAsync<Nomenclature>(offset: 40, limit: 20);
 // An update writes only while the row is of that version, as the optimistic lock of 1C does.
 lens.Description = "Lens 50mm f/1.8";
 await session.UpdateAsync(lens);
+
+// A set is updated and deleted the same way, as a whole.
+uv.Description = "UV filter 62mm";
+polarizer.Description = "Polarizer 72mm";
+await session.UpdateManyAsync(new[] { uv, polarizer });
+await session.DeleteManyAsync<Nomenclature>(new[] { (uv.Id, uv.Version), (polarizer.Id, polarizer.Version) });
+await session.DeleteAsync<Nomenclature>(filters.Id);
 
 // Mark, then delete from the leaves: the mark reaches everything under the group,
 // and a delete takes only what has nothing under it, with what the element owned.
@@ -231,6 +246,7 @@ A catalog is an element class marked with `[Catalog]`. Its standard attributes a
 - `CodeLength` (0: no code) and `DescriptionLength` (150 by default). In a catalog with a code every element has one, and an empty code is refused; a group may have none, and comes before the coded elements of its parent. A longer code or description is refused before the database is touched.
 - `CodeSeries`: where codes are unique. `WholeCatalog` by default, `WithinOwner`, `WithinParent` (the elements of the root share one series), or `None` to turn the check off.
 - `InsertAsync` gives an element without an id one; `UpdateAsync` writes a stored element and refuses one that is not stored. The kind of a stored element, a group or an element, cannot change.
+- `InsertManyAsync`, `UpdateManyAsync` and `DeleteManyAsync` write a set of elements in one statement, as a whole: one refused element refuses the set and nothing is written, in the transaction of the caller too, and `CatalogWriteException` names every refused element with its reason. The elements of a set do not refer to one another: a group is written before what goes under it. In a set, an id or a code that is stored already is a refusal with its reason, not the exception of PostgreSQL.
 - `Version` is set by an insert and an update, and answered by every reader. An update writes only while the stored row is of that version: an element that was not read, or one changed by another session since, is refused. `DeleteAsync` and `SetDeletionMarkAsync` take the version as well when you want the same check there, and a mark changes the version of everything it reaches.
 - The library checks the parent and the owner inside the statement: nothing is written under a missing parent, under an element where only a group can stand, under a parent of another owner, under the element itself or below it, or with a missing owner. The owner of an element does not change while elements or groups of another owner are under it: move them out first. The tables have no foreign keys: the application's own SQL is not protected.
 - `SetDeletionMarkAsync` marks an element, everything under it in a hierarchy, and the elements of the catalogs owned by it and by everything under it, as in 1C. A marked element is read like any other.
@@ -308,7 +324,7 @@ await transaction.CommitAsync();
 
 - Totals are opt-in, per register, and only a balance register keeps them: `TotalsPeriodicity` of the attribute. There are no splitters of the totals, and the recalculation is run by the application, never by the library on its own.
 - No documents: a recorder is a `Guid`, and the application stores the document behind it itself. There is no accounting register and no calculation register either.
-- A catalog has no predefined elements, no tabular sections and no autonumbering of codes: the application gives the codes. A code is a string of variable length; there is no numeric code and no fixed length. A catalog has one owner, and elements are written one at a time.
+- A catalog has no predefined elements, no tabular sections and no autonumbering of codes: the application gives the codes. A code is a string of variable length; there is no numeric code and no fixed length. A catalog has one owner, and the elements of a set do not refer to one another: a group is written before what goes under it.
 - Every requisite of a catalog belongs to every element of it: there are no requisites that belong to one type of item alone, as the additional attributes by a kind of item in 1C:Enterprise configurations do. Which requisites an element fills is the application's business, and an element that has no use for one leaves it empty. In 1C:Enterprise those attributes are made by the Properties subsystem of the standard library, not by the platform.
 - The parent and the owner of an element are checked by the library alone: the tables have no foreign keys, and the application's own SQL can write what the library refuses. Nothing checks the references to an element from a register or from another element: a dimension is a `Guid`, and a deleted element leaves them as they are. In 1C:Enterprise the deletion of marked objects checks where an object is used.
 - The owner of an element cannot change while something under it has another owner: what is under a parent has the owner of the parent, and 1C:Enterprise does not carry a new owner down to what is under it. Move what is under it out first.
@@ -354,5 +370,5 @@ The [Wiki](#documentation) is a repository of its own, `infobase.wiki`.
 
 1. An extension for `Microsoft.Extensions.DependencyInjection`.
 2. Documents: a recorder refers to a stored document, and a document is written together with the records it puts in the registers, in one transaction.
-3. The rest of the catalogs: predefined elements, tabular sections, the autonumbering of codes and the writing of many elements at once.
+3. The rest of the catalogs: predefined elements, tabular sections and the autonumbering of codes.
 4. Queries over the virtual tables, joined with catalogs and grouped as the application asks.

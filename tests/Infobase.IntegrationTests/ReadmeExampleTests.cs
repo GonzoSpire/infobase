@@ -27,6 +27,14 @@ public sealed class ReadmeExampleTests(PostgresFixture fixture)
         await session.InsertAsync(lens, Ct);
         await session.InsertAsync(new Unit { Code = "00001", Description = "pcs", Owner = lens.Id, Factor = 1m }, Ct);
 
+        // A set of elements goes in one statement, as a whole: one refused element refuses the set,
+        // and CatalogWriteException names each of them with its reason. A parent is stored first.
+        var filters = new Nomenclature { Description = "Filters " + token, IsGroup = true };
+        await session.InsertAsync(filters, Ct);
+        var uv = new Nomenclature { Code = Code(), Description = "UV filter", Parent = filters.Id };
+        var polarizer = new Nomenclature { Code = Code(), Description = "Polarizer", Parent = filters.Id };
+        await session.InsertManyAsync(new[] { uv, polarizer }, Ct);
+
         // Read by code within its owner, as children of a group, as the whole tree, or by a condition.
         var pcs = await session.FindByCodeAsync<Unit>("00001", owner: lens.Id, cancellationToken: Ct);
         var children = await session.SelectByParentAsync<Nomenclature>(lenses.Id, cancellationToken: Ct);
@@ -39,6 +47,14 @@ public sealed class ReadmeExampleTests(PostgresFixture fixture)
         // An update writes only while the row is of the version the element carries: the insert set it.
         lens.Description = "Lens 50mm f/1.8";
         await session.UpdateAsync(lens, Ct);
+
+        // A set is updated and deleted the same way, as a whole.
+        uv.Description = "UV filter 62mm";
+        polarizer.Description = "Polarizer 72mm";
+        await session.UpdateManyAsync(new[] { uv, polarizer }, Ct);
+        Assert.Equal("UV filter 62mm", (await session.GetAsync<Nomenclature>(uv.Id, Ct))!.Description);
+        await session.DeleteManyAsync<Nomenclature>(new[] { (uv.Id, uv.Version), (polarizer.Id, polarizer.Version) }, Ct);
+        await session.DeleteAsync<Nomenclature>(filters.Id, cancellationToken: Ct);
 
         // Mark, then delete from the leaves: the mark reaches everything under the group,
         // and a delete takes only what has nothing under it, with what the element owned.
@@ -53,6 +69,8 @@ public sealed class ReadmeExampleTests(PostgresFixture fixture)
         Assert.Equal([lens.Id], tree.Select(element => element.Id));
         Assert.Empty(services);
         Assert.InRange(page.Count, 0, 20);
+        Assert.Null(await session.GetAsync<Nomenclature>(uv.Id, Ct));
+        Assert.Null(await session.GetAsync<Nomenclature>(filters.Id, Ct));
         Assert.Null(await session.GetAsync<Nomenclature>(lens.Id, Ct));
         Assert.Null(await session.GetAsync<Unit>(pcs!.Id, Ct));
         Assert.Null(await session.GetAsync<Nomenclature>(lenses.Id, Ct));
