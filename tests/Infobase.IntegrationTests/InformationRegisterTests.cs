@@ -1,5 +1,6 @@
 using System.Linq.Expressions;
 using Infobase.IntegrationTests.Support;
+using Infobase.Registers;
 using Infobase.Tests.Samples;
 using Xunit;
 
@@ -332,5 +333,9 @@ public sealed class InformationRegisterTests(PostgresFixture fixture)
         Assert.All(records, record => Assert.Equal(default, record.Period));
         Assert.Contains("has no periodicity",
             (await Assert.ThrowsAsync<InvalidOperationException>(() => session.SliceLastAsync<StockReserve>(store.Local(2026, 3, 15), cancellationToken: Ct))).Message);
+
+        // An external server keeps the records of the earlier runs: the test takes its own away with it.
+        await session.WriteAsync(new RegisterSet<StockReserve> { Recorder = first }, Ct);
+        await session.WriteAsync(new RegisterSet<StockReserve> { Recorder = second }, Ct);
     }
 }

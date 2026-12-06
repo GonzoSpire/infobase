@@ -150,7 +150,7 @@ public sealed class RegisterSetTests
     }
 
     [Fact]
-    public async Task A_set_of_a_register_without_periodicity_is_refused_without_its_recorder()
+    public async Task A_set_of_a_register_subordinate_to_a_recorder_is_refused_without_its_recorder()
     {
         await using var store = CreateStore();
         await using var session = OpenSession(store);
