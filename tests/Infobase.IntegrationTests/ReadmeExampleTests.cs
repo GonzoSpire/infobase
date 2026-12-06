@@ -62,6 +62,10 @@ public sealed class ReadmeExampleTests(PostgresFixture fixture)
         // The same readers answer a page: at most 20 rows from the 40th, in the order of the catalog.
         var page = await session.SelectAsync<Nomenclature>(offset: 40, limit: 20, cancellationToken: Ct);
 
+        // A query composes the parts of a reader, call by call: conditions, an order and a page. Nothing is filtered by default.
+        var sorted = await session.Query<Unit>().Where(x => x.Owner == lens.Id).OrderByDescending(x => x.Code).Page(limit: 20).ToListAsync(Ct);
+        var units = await session.Query<Unit>().Where(x => x.Owner == lens.Id).CountAsync(Ct);
+
         // An update writes only while the row is of the version the element carries: the insert set it.
         lens.Description = "Lens 50mm f/1.8";
         await session.UpdateAsync(lens, Ct);
@@ -99,6 +103,8 @@ public sealed class ReadmeExampleTests(PostgresFixture fixture)
         Assert.Equal([lens.Id], tree.Select(element => element.Id));
         Assert.Empty(services);
         Assert.InRange(page.Count, 0, 20);
+        Assert.Equal([box.Id, pcs!.Id], sorted.Select(unit => unit.Id).ToArray());
+        Assert.Equal(2L, units);
         Assert.Null(await session.GetAsync<Nomenclature>(uv.Id, Ct));
         Assert.Null(await session.GetAsync<Nomenclature>(filters.Id, Ct));
         Assert.Null(await session.GetAsync<Nomenclature>(lens.Id, Ct));

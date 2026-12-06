@@ -688,6 +688,18 @@ public sealed partial class InfobaseSession
         QueryAsync<T>(_store.Sql.SelectInHierarchy<T>(parent, condition, offset, limit), cancellationToken);
 
     /// <summary>
+    /// A query over the elements of a catalog: conditions, an order and a page, composed call by
+    /// call, and answered by its last call. A query stands beside the readers and filters nothing
+    /// by default: the children of a parent are a condition of it, <c>Where(x => x.Parent == parent)</c>,
+    /// and a tree is read by <c>SelectInHierarchyAsync</c>. In a store that keeps tenants the
+    /// query reads in a transaction alone, as a reader does.
+    /// </summary>
+    /// <typeparam name="T">Element class of the catalog.</typeparam>
+    /// <exception cref="InvalidOperationException">The element class is not a catalog of this store.</exception>
+    public InfobaseQuery<T> Query<T>() where T : CatalogElement =>
+        new(this, _store.Sql, _store.Model.GetCatalog<T>(), QueryParts.None);
+
+    /// <summary>
     /// What refers to an element of the catalog: every field of a register and of a catalog
     /// which is a reference to it, with how many records or elements hold its id in that field.
     /// One row per field that holds at least one of them, in the order of the names; an empty
@@ -1563,6 +1575,17 @@ public sealed partial class InfobaseSession
     {
         await using var command = statement.ToCommand(Connection, Transaction);
         return await command.ExecuteNonQueryAsync(cancellationToken);
+    }
+
+    /// <summary>
+    /// Runs a statement that answers one count, the count of a query, and reads it. In a store
+    /// that keeps tenants the session has to have a transaction, as for any reading.
+    /// </summary>
+    internal async Task<long> CountAsync(SqlStatement statement, CancellationToken cancellationToken)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        RequireTransaction();
+        return (long)(await ExecuteScalarAsync(statement, cancellationToken))!;
     }
 
     /// <summary>Runs a statement and answers the first column of its first row, or null when there is none.</summary>

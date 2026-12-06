@@ -10,7 +10,8 @@ namespace Infobase;
 /// AND, OR, NOT, arithmetic, comparisons with null, <c>Contains</c> of a list or an array,
 /// <c>Contains</c>, <c>StartsWith</c> and <c>EndsWith</c> of a string and <c>Equals</c>. Values
 /// become parameters. A condition over the columns a statement answers is translated the same
-/// way, and a grouping of a virtual table becomes the dimensions it names.
+/// way, a grouping of a virtual table becomes the dimensions it names, and a key of an order
+/// over a catalog the column it names.
 /// </summary>
 internal static class FilterTranslator
 {
@@ -123,7 +124,7 @@ internal static class FilterTranslator
         };
 
     /// <summary>The column that stores a property of an element: a standard one, or a requisite.</summary>
-    private static string StoredColumn(CatalogDefinition catalog, string propertyName) =>
+    private static string StoredColumn(CatalogDefinition catalog, string propertyName, string usedIn = "condition") =>
         propertyName switch
         {
             nameof(CatalogElement.Id) => "id",
@@ -136,8 +137,25 @@ internal static class FilterTranslator
             nameof(CatalogElement.Predefined) when catalog.HasPredefined => "predefined",
             _ => catalog.Requisites.FirstOrDefault(field => field.PropertyName == propertyName)?.ColumnName
                 ?? throw new NotSupportedException(
-                    $"'{propertyName}' is not a stored field of the catalog '{catalog.Name}' and cannot be used in its condition."),
+                    $"'{propertyName}' is not a stored field of the catalog '{catalog.Name}' and cannot be used in its {usedIn}."),
         };
+
+    /// <summary>
+    /// The quoted column that stores the field an order of the elements of a catalog names,
+    /// <c>x => x.Code</c>.
+    /// </summary>
+    /// <exception cref="NotSupportedException">The key is anything else, or names a property that is not a stored field.</exception>
+    internal static string OrderColumn(CatalogDefinition catalog, LambdaExpression key)
+    {
+        var body = WithoutConversion(key.Body);
+        if (body is not MemberExpression { Expression: var owner } member || owner != key.Parameters[0])
+        {
+            throw new NotSupportedException(
+                $"Only a stored field of the element itself can order the elements of a catalog, like x => x.Code: {body}.");
+        }
+
+        return Naming.Quote(StoredColumn(catalog, member.Member.Name, "order"));
+    }
 
     /// <summary>
     /// The expression of a column of a statement as a property names it. A record class speaks of

@@ -358,6 +358,27 @@ public sealed class TenancyTests(PostgresFixture fixture) : IAsyncLifetime
     }
 
     [Fact]
+    public async Task A_tenant_queries_and_counts_its_elements_alone()
+    {
+        Assert.SkipUnless(fixture.Available, "PostgreSQL is not available");
+        await using var store = CreateStore();
+        var first = Guid.NewGuid();
+        var second = Guid.NewGuid();
+        await InTenantAsync(store, first, session => session.InsertManyAsync(
+        [
+            new TenantNomenclature { Code = "00000000001", Description = "Lens" },
+            new TenantNomenclature { Code = "00000000002", Description = "Filter" },
+        ], Ct));
+        await InTenantAsync(store, second, session => session.InsertAsync(new TenantNomenclature { Code = "00000000001", Description = "Foreign" }, Ct));
+
+        // The policy of the column narrows the query and the count to the rows of the tenant of the transaction.
+        Assert.Equal("Filter", await InTenantAsync(store, first, async session =>
+            (await session.Query<TenantNomenclature>().OrderByDescending(x => x.Code).ToListAsync(Ct))[0].Description));
+        Assert.Equal(2L, await InTenantAsync(store, first, session => session.Query<TenantNomenclature>().CountAsync(Ct)));
+        Assert.Equal(1L, await InTenantAsync(store, second, session => session.Query<TenantNomenclature>().CountAsync(Ct)));
+    }
+
+    [Fact]
     public async Task Tenants_number_their_codes_apart()
     {
         Assert.SkipUnless(fixture.Available, "PostgreSQL is not available");

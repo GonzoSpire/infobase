@@ -6,13 +6,13 @@
 
 Infobase is the kernel of a business application on .NET and PostgreSQL, with the semantics of 1C:Enterprise. In 1C:Enterprise an infobase is the data of an application together with the description of its objects; this library is what holds both for a .NET application.
 
-Today it holds the registers — dimensions, resources, recorders, record sets and the virtual tables: slices, balances and turnovers — and the catalogs, with their groups and the catalogs owned by another. Documents are on the [roadmap](#roadmap), and nothing of them is in the code. The library builds the SQL itself on top of Npgsql; EF Core and Dapper are not needed.
+Today it holds the registers — dimensions, resources, recorders, record sets and the virtual tables: slices, balances and turnovers — the catalogs, with their groups and the catalogs owned by another, and queries over the elements of a catalog. Documents are on the [roadmap](#roadmap), and nothing of them is in the code. The library builds the SQL itself on top of Npgsql; EF Core and Dapper are not needed.
 
 This project is not affiliated with, sponsored by or endorsed by the company behind 1C:Enterprise. "1С" and "1С:Предприятие" are trademarks of their owner and are mentioned here only to describe the semantics.
 
 ## Status
 
-The first public version, 0.1.0. It holds the registers and the catalogs; documents are planned, and no code speaks of them. Everything the version has is implemented and covered by tests against a real PostgreSQL 18 with Npgsql 10 and 11. What is missing relative to the 1C:Enterprise platform is listed in [Differences from 1C](#differences-from-1c).
+The first public version, 0.1.0. It holds the registers, the catalogs and queries over the elements of a catalog; documents are planned, and no code speaks of them. Everything the version has is implemented and covered by tests against a real PostgreSQL 18 with Npgsql 10 and 11. What is missing relative to the 1C:Enterprise platform is listed in [Differences from 1C](#differences-from-1c).
 
 - Information registers: periodic and not, with independent write mode and subordinate to a recorder; the virtual tables SliceLast and SliceFirst.
 - Accumulation registers: balance and turnover; the virtual tables Balance, Turnovers and BalanceAndTurnovers.
@@ -21,6 +21,7 @@ The first public version, 0.1.0. It holds the registers and the catalogs; docume
 - Conditions of the virtual tables are typed lambdas that become SQL with parameters: over the records before they are summed, and over the rows after it. A virtual table groups by all the dimensions, or by those a grouping names.
 - Catalogs: flat, hierarchical (groups and elements, or elements alone) and owned by another catalog; a code unique by its series; autonumbering of codes, as in 1C; predefined elements declared in the class; the deletion mark.
 - Elements: inserted, updated, moved under another parent with everything under them, deleted and marked, with the parent and the owner checked by the library and the version of the row kept, as the optimistic lock of 1C does; read by id, code, description, owner, parent, hierarchy, condition and the name of a predefined element, and every tree by a condition too; the four readers that answer several rows answer a page by an offset and a limit.
+- Queries: a query over the elements of one catalog composes conditions, an order and a page call by call, and answers its rows, its first element or its count. Nothing is filtered by default.
 - References: a dimension of a register and a requisite of an element can be typed to a catalog, `Ref<TElement>`. The store can check on a write that a reference names a stored element, and `UsedByAsync` answers what refers to an element.
 - Schema: a creation script and `EnsureCreated`, which writes too the predefined elements that are absent.
 - Tenants: a store can keep them. Every table starts with the tenant, which PostgreSQL fills from a setting of the transaction, and the row-level security of every table keeps the rows of tenants apart.
@@ -206,6 +207,10 @@ var services = await session.SelectAsync<Nomenclature>(x => x.Service);
 // The same readers answer a page: at most 20 rows from the 40th, in the order of the catalog.
 var page = await session.SelectAsync<Nomenclature>(offset: 40, limit: 20);
 
+// A query composes the parts of a reader, call by call: conditions, an order and a page. Nothing is filtered by default.
+var sorted = await session.Query<Unit>().Where(x => x.Owner == lens.Id).OrderByDescending(x => x.Code).Page(limit: 20).ToListAsync();
+var units = await session.Query<Unit>().Where(x => x.Owner == lens.Id).CountAsync();
+
 // An element carries the version of its row: a write sets it and every reader answers it.
 // An update writes only while the row is of that version, as the optimistic lock of 1C does.
 lens.Description = "Lens 50mm f/1.8";
@@ -235,6 +240,7 @@ Only the SQL is needed, for Dapper or EF Core? It is public:
 
 ```csharp
 SqlStatement statement = store.Sql.Balance<StockMovement>(moment, x => x.Warehouse == warehouse);
+SqlStatement byCode = session.Query<Nomenclature>().OrderBy(x => x.Code).Page(limit: 20).ToStatement();
 // statement.Text and statement.Parameters
 ```
 
@@ -251,7 +257,7 @@ await session.RecalculateTotalsAsync<StockMovement>();
 
 ## Documentation
 
-The [Wiki](https://github.com/GonzoSpire/infobase/wiki) is the reference of the registers and the catalogs: [how a record class is declared and checked](https://github.com/GonzoSpire/infobase/wiki/Registers), [record sets](https://github.com/GonzoSpire/infobase/wiki/Record-Sets), [every virtual table and the rows it answers](https://github.com/GonzoSpire/infobase/wiki/Virtual-Tables), [time and periodicity](https://github.com/GonzoSpire/infobase/wiki/Time-and-Periodicity), [conditions](https://github.com/GonzoSpire/infobase/wiki/Conditions), [totals](https://github.com/GonzoSpire/infobase/wiki/Totals), [catalogs: hierarchy, owners, codes and elements](https://github.com/GonzoSpire/infobase/wiki/Catalogs), [references to an element](https://github.com/GonzoSpire/infobase/wiki/Catalogs#references) and [storage](https://github.com/GonzoSpire/infobase/wiki/Storage). This README stays the overview.
+The [Wiki](https://github.com/GonzoSpire/infobase/wiki) is the reference of the registers and the catalogs: [how a record class is declared and checked](https://github.com/GonzoSpire/infobase/wiki/Registers), [record sets](https://github.com/GonzoSpire/infobase/wiki/Record-Sets), [every virtual table and the rows it answers](https://github.com/GonzoSpire/infobase/wiki/Virtual-Tables), [time and periodicity](https://github.com/GonzoSpire/infobase/wiki/Time-and-Periodicity), [conditions](https://github.com/GonzoSpire/infobase/wiki/Conditions), [totals](https://github.com/GonzoSpire/infobase/wiki/Totals), [catalogs: hierarchy, owners, codes and elements](https://github.com/GonzoSpire/infobase/wiki/Catalogs), [references to an element](https://github.com/GonzoSpire/infobase/wiki/Catalogs#references), [queries over the elements of a catalog](https://github.com/GonzoSpire/infobase/wiki/Queries) and [storage](https://github.com/GonzoSpire/infobase/wiki/Storage). This README stays the overview.
 
 ## Semantics
 
@@ -300,6 +306,7 @@ A catalog is an element class marked with `[Catalog]`. Its standard attributes a
 - `GetPredefinedAsync` reads a predefined element by its name; a name the class does not declare is refused before the database is touched. A predefined element is read, updated and moved like any other, and `Predefined` is a field of a condition, `x => x.Predefined != null`. It is never deleted and never marked for deletion, and neither is an element whose delete or mark would reach one: the owner of one in the catalogs it owns, or a group with one under it.
 - Readers answer in the order of the catalog: by code, else by description, else by id. `SelectInHierarchyAsync` answers in depth first, a parent before its children, and `SelectByParentAsync`, `SelectByOwnerAsync` and `SelectInHierarchyAsync` take a condition, as `SelectAsync` does.
 - The same four readers answer a page: `offset` rows are left out and at most `limit` are answered, after the condition, in the order of the catalog. Without a `limit` every row is answered from the offset, so a last page is one with fewer rows than its limit; no reader counts the rows. A page is a place in the order, not a set of elements: an element written before that place makes a row repeat on the page read next. Pages read in one transaction of the `RepeatableRead` isolation level see one snapshot, as PostgreSQL keeps one for the whole transaction.
+- A query composes the parts a reader takes, call by call: `session.Query<Unit>().Where(x => x.Owner == lens.Id).OrderBy(x => x.Code).Page(offset: 40, limit: 20).ToListAsync()`, and `FirstAsync` or `CountAsync` answer the first element or the count. Every call answers a query of its own, nothing is filtered by default, and `id` ends every order; without an order a query answers in the order of the catalog. A query reads the whole catalog: the children of a parent are its condition, and a tree is read by `SelectInHierarchyAsync`.
 - A standard attribute the catalog does not store is left out of a write, as `Period` of a register without periodicity.
 - A requisite can be a reference to an element of another catalog: see [References](#references).
 - `ColumnName` of a requisite cannot be the name of a standard column, stored by the catalog or not, nor `path`, `visited` or `trail`, which the reader of a hierarchy gives to columns of its own.
@@ -390,7 +397,7 @@ await transaction.CommitAsync();
 - The parent and the owner of an element, and a reference where the store checks them, are checked by the library alone: the tables have no foreign keys, and the application's own SQL can write what the library refuses. A reference is typed to its catalog and is checked on a write when the application turns the check on; a `Guid` is never checked. A delete does not look at what refers to an element, as a delete from code does not in 1C:Enterprise: the references stay, and `UsedByAsync` answers them, for the application to decide. In 1C:Enterprise the deletion of the marked objects checks where an object is used.
 - The owner of an element cannot change while something under it has another owner: what is under a parent has the owner of the parent, and 1C:Enterprise does not carry a new owner down to what is under it. Move what is under it out first.
 - There is no pessimistic lock of an element, no lock of a form: the version is checked by a write alone. An application that needs one holds a transaction with `SELECT … FOR UPDATE`.
-- A condition is a lambda over the fields of the record, and a `having` a lambda over the columns of a virtual table. There is no query language and no joins.
+- A condition is a lambda over the fields of the record, and a `having` a lambda over the columns of a virtual table. A query is typed calls over the elements of one catalog: conditions, an order and a page. It is not a language of text, as the query language of 1C:Enterprise is: there are no joins, no grouping and no query over the virtual tables.
 - A virtual table groups by all the dimensions, or by those a `grouping` names; 1C:Enterprise needs a query over the virtual table for a part of them.
 - `BalanceAndTurnoversAsync` is not split by recorder: only as a whole or by intervals.
 - The ordinary .NET runtime only: the mapping of rows and the translation of conditions rely on reflection and expression trees; NativeAOT and trimming are not supported.
@@ -432,4 +439,4 @@ The [Wiki](#documentation) is a repository of its own, `infobase.wiki`.
 1. An extension for `Microsoft.Extensions.DependencyInjection`.
 2. Documents: a recorder refers to a stored document, and a document is written together with the records it puts in the registers, in one transaction.
 3. The rest of the catalogs: a code of a fixed length and tabular sections.
-4. Queries over the virtual tables, joined with catalogs and grouped as the application asks.
+4. Queries: the rest of them. A query over the elements of one catalog is here, as typed calls; over the virtual tables, joined with catalogs and grouped as the application asks is to come.

@@ -271,21 +271,8 @@ public sealed partial class InfobaseSqlBuilder
     /// <param name="limit">How many rows are answered at most; null answers every row.</param>
     /// <exception cref="ArgumentOutOfRangeException">The offset or the limit is negative.</exception>
     public SqlStatement Select<T>(Expression<Func<T, bool>>? condition = null, int offset = 0, int? limit = null)
-        where T : CatalogElement
-    {
-        var catalog = _model.GetCatalog(typeof(T));
-        var sql = new SqlText();
-        sql.Append($"SELECT {SelectedColumns(catalog)}\nFROM {catalog.QuotedTableName}");
-        if (condition is not null)
-        {
-            sql.Append("\nWHERE ");
-            FilterTranslator.Append(sql, catalog, condition);
-        }
-
-        sql.Append($"\nORDER BY {Order(catalog)}");
-        Page(sql, offset, limit);
-        return sql.Build();
-    }
+        where T : CatalogElement =>
+        Query(_model.GetCatalog(typeof(T)), condition is null ? [] : [condition], [], offset, limit);
 
     /// <summary>
     /// The elements and groups directly under a parent, in the order of the catalog; without a
@@ -395,9 +382,69 @@ public sealed partial class InfobaseSqlBuilder
         return sql.Build();
     }
 
-    // The page of a reader: the rows from the offset, at most the limit. A clause stands for what
-    // is given alone, so a reader without a page is the statement it was, and the first page carries no offset.
-    private static void Page(SqlText sql, int offset, int? limit)
+    /// <summary>
+    /// The statement of a query over the elements of a catalog: its conditions joined by AND,
+    /// then its order, the keys it names with the id ending them, or the order of the catalog
+    /// when it names none, then its page. A query without a key and with one condition is the
+    /// statement of <c>Select</c>.
+    /// </summary>
+    internal SqlStatement Query(
+        CatalogDefinition catalog,
+        IReadOnlyList<LambdaExpression> conditions,
+        IReadOnlyList<(LambdaExpression Key, bool Descending)> keys,
+        int offset = 0,
+        int? limit = null)
+    {
+        var sql = new SqlText();
+        sql.Append($"SELECT {SelectedColumns(catalog)}\nFROM {catalog.QuotedTableName}");
+        AppendConditions(sql, catalog, conditions);
+        sql.Append($"\nORDER BY {(keys.Count > 0 ? OrderOf(catalog, keys) : Order(catalog))}");
+        Page(sql, offset, limit);
+        return sql.Build();
+    }
+
+    /// <summary>
+    /// The statement that counts the elements of a catalog its conditions match: the count of a
+    /// query, which the keys and the page of the query do not reach.
+    /// </summary>
+    internal SqlStatement Count(CatalogDefinition catalog, IReadOnlyList<LambdaExpression> conditions)
+    {
+        var sql = new SqlText();
+        sql.Append($"SELECT count(*)\nFROM {catalog.QuotedTableName}");
+        AppendConditions(sql, catalog, conditions);
+        return sql.Build();
+    }
+
+    // The conditions of a query after WHERE, joined by AND: each compound one is parenthesized as a
+    // whole, so that an OR inside it does not reach past the AND. The first stands alone, as the
+    // condition of a reader does.
+    private static void AppendConditions(SqlText sql, CatalogDefinition catalog, IReadOnlyList<LambdaExpression> conditions)
+    {
+        for (var index = 0; index < conditions.Count; index++)
+        {
+            sql.Append(index == 0 ? "\nWHERE " : " AND ");
+            FilterTranslator.Append(sql, catalog, conditions[index]);
+        }
+    }
+
+    // The order of a query by the keys it names. The id ends it, as it ends the order of the catalog: the
+    // order is total, so no tie repeats or loses a row between two pages.
+    private static string OrderOf(CatalogDefinition catalog, IReadOnlyList<(LambdaExpression Key, bool Descending)> keys)
+    {
+        var columns = keys.Select(key => FilterTranslator.OrderColumn(catalog, key.Key) + (key.Descending ? " DESC" : string.Empty)).ToList();
+        if (columns[^1] != "\"id\"")
+        {
+            columns.Add("\"id\"");
+        }
+
+        return string.Join(", ", columns);
+    }
+
+    /// <summary>
+    /// Refuses a negative offset or limit of a page before anything else happens: a reader when it
+    /// is called, and a query at the call of its <c>Page</c>.
+    /// </summary>
+    internal static void CheckPage(int offset, int? limit)
     {
         if (offset < 0)
         {
@@ -408,6 +455,13 @@ public sealed partial class InfobaseSqlBuilder
         {
             throw new ArgumentOutOfRangeException(nameof(limit), limit, "The limit of a page cannot be negative.");
         }
+    }
+
+    // The page of a reader: the rows from the offset, at most the limit. A clause stands for what
+    // is given alone, so a reader without a page is the statement it was, and the first page carries no offset.
+    private static void Page(SqlText sql, int offset, int? limit)
+    {
+        CheckPage(offset, limit);
 
         if (limit is not null)
         {

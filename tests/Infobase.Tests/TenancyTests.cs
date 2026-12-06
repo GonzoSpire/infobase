@@ -322,8 +322,12 @@ public sealed class TenancyTests
             () => session.WritePredefinedAsync(Ct));
         var predefinedByName = await Assert.ThrowsAsync<InvalidOperationException>(
             () => session.GetPredefinedAsync<Currency>(nameof(Currency.Usd), Ct));
+        var queried = await Assert.ThrowsAsync<InvalidOperationException>(
+            () => session.Query<TenantNomenclature>().ToListAsync(Ct));
+        var counted = await Assert.ThrowsAsync<InvalidOperationException>(
+            () => session.Query<TenantNomenclature>().CountAsync(Ct));
 
-        Assert.All([read, written, inserted, moved, predefined, predefinedByName], error => Assert.Contains(
+        Assert.All([read, written, inserted, moved, predefined, predefinedByName, queried, counted], error => Assert.Contains(
             "The store keeps tenants and the session has no transaction: open it over the transaction of the caller, "
             + "which sets 'infobase.tenant_id'",
             error.Message));
