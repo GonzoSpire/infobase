@@ -26,8 +26,8 @@ public sealed class SchemaTests(PostgresFixture fixture)
             new[]
             {
                 "batch_stock", "batch_stock_totals", "dealer_stock", "dealer_stock_totals", "discounts", "document_prices", "monthly_stock",
-                "monthly_stock_totals", "partner_stock", "partner_stock_totals", "prices", "rates", "sales", "settings", "stock", "till",
-                "till_totals",
+                "monthly_stock_totals", "partner_stock", "partner_stock_totals", "prices", "rates", "sales", "settings", "stock",
+                "stock_reserves", "till", "till_totals",
             },
             tables.Select(table => table.TableName).ToArray());
     }
@@ -53,7 +53,7 @@ public sealed class SchemaTests(PostgresFixture fixture)
                 "ix_prices_dims", "ix_rates_dims", "ix_sales_dims", "ix_stock_dims", "ix_till_period", "pk_batch_stock", "pk_batch_stock_totals",
                 "pk_dealer_stock", "pk_dealer_stock_totals", "pk_discounts", "pk_document_prices", "pk_monthly_stock",
                 "pk_monthly_stock_totals", "pk_partner_stock", "pk_partner_stock_totals", "pk_prices", "pk_rates", "pk_sales",
-                "pk_settings", "pk_stock", "pk_till", "pk_till_totals",
+                "pk_settings", "pk_stock", "pk_stock_reserves", "pk_till", "pk_till_totals",
             },
             indexes.Select(index => index.IndexName).ToArray());
     }

@@ -24,6 +24,7 @@ public sealed class RegisterSetTests
         options.WithConnectionString("Host=localhost")
             .Register<Price>()
             .Register<DocumentPrice>()
+            .Register<StockReserve>()
             .Register<Setting>()
             .Register<StockMovement>()
             .Register<BatchStockMovement>()
@@ -129,6 +130,36 @@ public sealed class RegisterSetTests
         session.Prepare(store.Model.Get<Setting>(), set);
 
         Assert.Equal(default, set.Records[0].Period);
+    }
+
+    [Fact]
+    public async Task A_set_of_a_register_subordinate_to_a_recorder_and_without_periodicity_gets_the_recorder_and_its_line_numbers()
+    {
+        await using var store = CreateStore();
+        await using var session = OpenSession(store);
+        var recorder = Guid.NewGuid();
+        var set = new RegisterSet<StockReserve> { Recorder = recorder };
+        set.Records.Add(new StockReserve { Warehouse = Guid.NewGuid(), Quantity = 3m });
+        set.Records.Add(new StockReserve { Warehouse = Guid.NewGuid(), Quantity = 1m });
+
+        session.Prepare(store.Model.Get<StockReserve>(), set);
+
+        Assert.Equal(new[] { 1, 2 }, set.Records.Select(record => record.LineNumber).ToArray());
+        Assert.All(set.Records, record => Assert.Equal(recorder, record.Recorder));
+        Assert.All(set.Records, record => Assert.Equal(default, record.Period));
+    }
+
+    [Fact]
+    public async Task A_set_of_a_register_subordinate_to_a_recorder_is_refused_without_its_recorder()
+    {
+        await using var store = CreateStore();
+        await using var session = OpenSession(store);
+        var set = new RegisterSet<StockReserve>();
+        set.Records.Add(new StockReserve { Quantity = 3m });
+
+        var error = Assert.Throws<InvalidOperationException>(() => session.Prepare(store.Model.Get<StockReserve>(), set));
+
+        Assert.Contains("is subordinate to a recorder: set Recorder of the set", error.Message);
     }
 
     // Both sides of Greenwich, from UTC-12 to UTC+14, by whole hours and by a quarter of an hour:

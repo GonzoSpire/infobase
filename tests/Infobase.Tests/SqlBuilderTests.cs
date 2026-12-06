@@ -22,6 +22,7 @@ public sealed class SqlBuilderTests
         .WithConnectionString("Host=localhost")
         .Register<Price>()
         .Register<DocumentPrice>()
+        .Register<StockReserve>()
         .Register<Setting>()
         .Register<StockMovement>()
         .Register<MonthlyStockMovement>()
@@ -774,6 +775,51 @@ public sealed class SqlBuilderTests
         Assert.Contains("INSERT INTO \"reg\".\"stock\" (\"period\", \"recorder\", \"line_number\", \"movement\", \"warehouse\", \"nomenclature\", \"quantity\", \"amount\")", statement.Text);
         Assert.DoesNotContain("ON CONFLICT", statement.Text);
         Assert.Equal((short)1, statement.Parameters[3].Value);
+    }
+
+    [Fact]
+    public void A_register_subordinate_to_a_recorder_and_without_periodicity_has_no_slices()
+    {
+        using var store = CreateStore();
+
+        Assert.Contains("has no periodicity",
+            Assert.Throws<InvalidOperationException>(() => store.Sql.SliceLast<StockReserve>(NoonMarch15)).Message);
+        Assert.Contains("has no periodicity",
+            Assert.Throws<InvalidOperationException>(() => store.Sql.SliceFirst<StockReserve>(NoonMarch15)).Message);
+    }
+
+    [Fact]
+    public void The_records_of_a_register_without_periodicity_are_ordered_by_the_recorder_the_line_and_the_dimensions()
+    {
+        using var store = CreateStore();
+        var warehouse = Guid.NewGuid();
+
+        var statement = store.Sql.Records<StockReserve>(x => x.Warehouse == warehouse);
+
+        Assert.Equal("""
+            SELECT "recorder", "line_number", "warehouse", "nomenclature", "quantity"
+            FROM "reg"."stock_reserves"
+            WHERE ("warehouse" = @p0)
+            ORDER BY "recorder", "line_number", "warehouse", "nomenclature"
+            """, statement.Text);
+        Assert.Equal(warehouse, statement.Parameters[0].Value);
+    }
+
+    [Fact]
+    public void A_set_of_a_register_without_periodicity_is_inserted_without_a_period()
+    {
+        using var store = CreateStore();
+        var recorder = Guid.NewGuid();
+
+        var statement = store.Sql.Insert(store.Model.Get<StockReserve>(),
+            [new StockReserve { Recorder = recorder, LineNumber = 1, Warehouse = Guid.Empty, Nomenclature = Guid.Empty, Quantity = 3m }], overwrite: false);
+
+        Assert.Equal("""
+            INSERT INTO "reg"."stock_reserves" ("recorder", "line_number", "warehouse", "nomenclature", "quantity")
+            VALUES
+                (@p0, @p1, @p2, @p3, @p4)
+            """, statement.Text);
+        Assert.Equal(new object?[] { recorder, (int)1, Guid.Empty, Guid.Empty, 3m }, statement.Parameters.Select(parameter => parameter.Value).ToArray());
     }
 
     [Fact]

@@ -52,6 +52,29 @@ public sealed class RegisterTypeInspectorTests
         Assert.False(definition.Dimensions[0].IsNullable);
     }
 
+    // A register subordinate to a recorder has a key whatever its periodicity: the recorder and the line number.
+    [Fact]
+    public void An_information_register_subordinate_to_a_recorder_needs_no_periodicity()
+    {
+        var definition = RegisterTypeInspector.Inspect(typeof(StockReserve));
+
+        Assert.Equal(RegisterPeriodicity.NonPeriodic, definition.Periodicity);
+        Assert.Equal(RegisterWriteMode.RecorderSubordinate, definition.WriteMode);
+        Assert.False(definition.IsPeriodic);
+        Assert.True(definition.HasRecorder);
+        Assert.Equal(new[] { "recorder", "line_number" }, definition.KeyColumns);
+    }
+
+    [Fact]
+    public void An_information_register_subordinate_to_a_recorder_needs_no_dimension_either()
+    {
+        var definition = RegisterTypeInspector.Inspect(typeof(ReserveWithoutDimensions));
+
+        Assert.False(definition.IsPeriodic);
+        Assert.Empty(definition.Dimensions);
+        Assert.Equal(new[] { "recorder", "line_number" }, definition.KeyColumns);
+    }
+
     [Fact]
     public void A_field_without_an_explicit_type_gets_the_PostgreSQL_type_of_its_property()
     {
@@ -203,6 +226,13 @@ public sealed class RegisterTypeInspectorTests
 
     private static string Error(Type type) =>
         Assert.Throws<InvalidOperationException>(() => RegisterTypeInspector.Inspect(type)).Message;
+
+    [InformationRegister("reserves_without_dimensions", WriteMode = RegisterWriteMode.RecorderSubordinate)]
+    private sealed class ReserveWithoutDimensions : InformationRecord
+    {
+        [Resource]
+        public decimal Quantity { get; set; }
+    }
 
     [Catalog("also_a_catalog"), InformationRegister("also_a_register")]
     private sealed class AlsoACatalog : InformationRecord

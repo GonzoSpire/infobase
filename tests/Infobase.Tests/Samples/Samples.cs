@@ -30,6 +30,20 @@ public sealed class DocumentPrice : InformationRecord
     public decimal Value { get; set; }
 }
 
+/// <summary>Stock reserved by a document, without a period.</summary>
+[InformationRegister("stock_reserves", WriteMode = RegisterWriteMode.RecorderSubordinate)]
+public sealed class StockReserve : InformationRecord
+{
+    [Dimension]
+    public Guid Warehouse { get; set; }
+
+    [Dimension]
+    public Guid Nomenclature { get; set; }
+
+    [Resource]
+    public decimal Quantity { get; set; }
+}
+
 /// <summary>Named settings without a period.</summary>
 [InformationRegister("settings")]
 public sealed class Setting : InformationRecord

@@ -49,6 +49,13 @@ public static class TestSupport
         return set;
     }
 
+    public static RegisterSet<StockReserve> Reserves(Guid recorder, params StockReserve[] records)
+    {
+        var set = Set(records);
+        set.Recorder = recorder;
+        return set;
+    }
+
     public static RegisterSet<StockMovement> Stock(DateTimeOffset period, Guid recorder, params StockMovement[] records)
     {
         var set = Set(records);
