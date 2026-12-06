@@ -73,6 +73,80 @@ public sealed class RegisterPeriodTests
     }
 
     [Fact]
+    public void The_last_hours_of_year_9999_east_of_UTC_are_the_first_day_of_year_10000()
+    {
+        // At UTC+3 the clock of year 10000 starts at 21:00 UTC. No DateTimeOffset holds that clock time: its moment stands with the offset of UTC.
+        var lastSecond = new DateTimeOffset(9999, 12, 31, 20, 59, 59, TimeSpan.Zero);
+        var firstMoment = new DateTimeOffset(9999, 12, 31, 21, 0, 0, TimeSpan.Zero);
+
+        Assert.Equal(lastSecond, RegisterPeriod.Normalize(RegisterPeriodicity.Second, lastSecond, Plus3));
+        Assert.Equal(Plus3Time(9999, 12, 31), RegisterPeriod.Normalize(RegisterPeriodicity.Day, lastSecond, Plus3));
+
+        // By a second the period is where it was; by the longer intervals it is the first of January 10000.
+        Assert.Equal(firstMoment, RegisterPeriod.Normalize(RegisterPeriodicity.Second, firstMoment.AddMilliseconds(500), Plus3));
+        Assert.Equal(firstMoment, RegisterPeriod.Normalize(RegisterPeriodicity.Day, firstMoment, Plus3));
+        Assert.Equal(TimeSpan.Zero, RegisterPeriod.Normalize(RegisterPeriodicity.Day, firstMoment, Plus3).Offset);
+        Assert.Equal(firstMoment, RegisterPeriod.Normalize(RegisterPeriodicity.Decade, firstMoment, Plus3));
+        Assert.Equal(firstMoment, RegisterPeriod.Normalize(RegisterPeriodicity.Month, firstMoment, Plus3));
+        Assert.Equal(firstMoment, RegisterPeriod.Normalize(RegisterPeriodicity.Quarter, firstMoment, Plus3));
+        Assert.Equal(firstMoment, RegisterPeriod.Normalize(RegisterPeriodicity.HalfYear, firstMoment, Plus3));
+        Assert.Equal(firstMoment, RegisterPeriod.Normalize(RegisterPeriodicity.Year, firstMoment, Plus3));
+
+        // The first of January 10000 is a Saturday: the week it lies in is that of Monday 27 December 9999.
+        Assert.Equal(Plus3Time(9999, 12, 27), RegisterPeriod.Normalize(RegisterPeriodicity.Week, firstMoment, Plus3));
+
+        // The last moment a DateTimeOffset holds is 23:59:59.9999999 UTC: at UTC+3 it is 00:59:59 on the first of January 10000.
+        Assert.Equal(
+            new DateTimeOffset(9999, 12, 31, 23, 59, 59, TimeSpan.Zero),
+            RegisterPeriod.Normalize(RegisterPeriodicity.Second, DateTimeOffset.MaxValue, Plus3));
+    }
+
+    [Fact]
+    public void The_last_hours_of_year_9999_west_of_UTC_stay_in_year_9999()
+    {
+        var minus5 = TimeZoneInfo.CreateCustomTimeZone("UTC-05", TimeSpan.FromHours(-5), "UTC-05", "UTC-05");
+        var lastSecond = new DateTimeOffset(9999, 12, 31, 23, 59, 59, TimeSpan.Zero);
+
+        Assert.Equal(lastSecond, RegisterPeriod.Normalize(RegisterPeriodicity.Second, lastSecond, minus5));
+        Assert.Equal(
+            new DateTimeOffset(9999, 12, 31, 0, 0, 0, TimeSpan.FromHours(-5)),
+            RegisterPeriod.Normalize(RegisterPeriodicity.Day, lastSecond, minus5));
+    }
+
+    // The last start of interval, at UTC+3, that the clock holds for each periodicity: the first of January 10000 follows it, and nothing follows that.
+    [Theory]
+    [InlineData(RegisterPeriodicity.Day, 12, 31)]
+    [InlineData(RegisterPeriodicity.Decade, 12, 21)]
+    [InlineData(RegisterPeriodicity.Month, 12, 1)]
+    [InlineData(RegisterPeriodicity.Quarter, 10, 1)]
+    [InlineData(RegisterPeriodicity.HalfYear, 7, 1)]
+    [InlineData(RegisterPeriodicity.Year, 1, 1)]
+    public void The_first_day_of_year_10000_starts_an_interval_east_of_UTC_and_none_follows_it(RegisterPeriodicity periodicity, int month, int day)
+    {
+        var firstMoment = new DateTimeOffset(9999, 12, 31, 21, 0, 0, TimeSpan.Zero);
+        var lastStart = Plus3Time(9999, month, day);
+
+        Assert.Equal(firstMoment, RegisterPeriod.Next(periodicity, lastStart, Plus3));
+        Assert.Null(RegisterPeriod.Next(periodicity, firstMoment, Plus3));
+    }
+
+    [Fact]
+    public void No_week_follows_the_one_of_the_first_day_of_year_10000_east_of_UTC()
+    {
+        Assert.Equal(Plus3Time(9999, 12, 27), RegisterPeriod.Next(RegisterPeriodicity.Week, Plus3Time(9999, 12, 20), Plus3));
+        Assert.Null(RegisterPeriod.Next(RegisterPeriodicity.Week, Plus3Time(9999, 12, 27), Plus3));
+    }
+
+    [Fact]
+    public void No_day_of_year_10000_starts_on_the_clock_west_of_UTC()
+    {
+        var minus5 = TimeZoneInfo.CreateCustomTimeZone("UTC-05", TimeSpan.FromHours(-5), "UTC-05", "UTC-05");
+        var lastDay = new DateTimeOffset(9999, 12, 31, 0, 0, 0, TimeSpan.FromHours(-5));
+
+        Assert.Null(RegisterPeriod.Next(RegisterPeriodicity.Day, lastDay, minus5));
+    }
+
+    [Fact]
     public void The_interval_is_counted_in_the_time_zone()
     {
         // 00:30 of March 15 at UTC+5 is still March 14 at UTC+3.

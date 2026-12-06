@@ -284,6 +284,7 @@ More rules:
 - A `having` applies to the rows after they are calculated, together with the rule about zero: `having: row => row.QuantityIncome > 0m` over the row class of `TurnoversAsync` and `BalanceAndTurnoversAsync`, `having: x => x.Quantity > 0m` over the record class of `BalanceAsync`. A property that is not a column of the table is refused when the statement is built.
 - The period of a record is rounded down to the periodicity of its register: day, week from Monday, decade, month, quarter, half-year or year. An accumulation register has one period for the whole set of a recorder, exact to a second.
 - A record of a periodic register is not written without a period: the write is refused before the database is touched, and the sentence names the record, as it names the set of an accumulation register written without the period of its records. On the set of an information register `Period` is refused too: every record has its own.
+- The rounding never moves a period. The calendar of .NET ends on 31 December 9999; in a zone east of UTC its last hours are the first day of year 10000, and a period there is stored as the moment it is. A movement in the last interval of the clock is written like any other and changes no total.
 - Intervals and rounding are counted in the time zone of the store: the zone of the machine by default; `WithTimeZone` changes it.
 - In `BalanceAndTurnoversAsync`, a combination that had a balance before the period but no movements in it gets the first interval.
 

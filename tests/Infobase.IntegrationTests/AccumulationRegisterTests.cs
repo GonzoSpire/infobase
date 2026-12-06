@@ -155,6 +155,27 @@ public sealed class AccumulationRegisterTests(PostgresFixture fixture)
     }
 
     [Fact]
+    public async Task The_last_hours_of_year_9999_are_the_first_day_of_year_10000_to_the_turnovers_east_of_UTC()
+    {
+        Assert.SkipUnless(fixture.Available, "PostgreSQL is not available");
+        await using var store = fixture.CreateStore(timeZone: TimeZoneInfo.FindSystemTimeZoneById("Europe/Berlin"));
+        await using var session = await store.OpenSessionAsync(Ct);
+        var warehouse = Guid.NewGuid();
+        var nomenclature = Guid.NewGuid();
+        // At 23:30 UTC on the last day of year 9999 it is 00:30 on the first of January 10000 in Berlin.
+        var period = new DateTimeOffset(9999, 12, 31, 23, 30, 0, TimeSpan.Zero);
+        await session.WriteAsync(TestSupport.Stock(period, Guid.NewGuid(), TestSupport.Income(warehouse, nomenclature, 3m, 30m)), Ct);
+
+        var row = Assert.Single(await session.TurnoversAsync<StockMovement, StockTurnoverRow>(
+            new DateTimeOffset(9999, 12, 31, 0, 0, 0, TimeSpan.Zero), DateTimeOffset.MaxValue, TurnoverPeriodicity.Day, x => x.Warehouse == warehouse, cancellationToken: Ct));
+
+        // The SQL cuts the day on the clock of Berlin, and the period of the row is the moment Normalize answers for its start.
+        Assert.Equal(RegisterPeriod.Normalize(RegisterPeriodicity.Day, period, store.TimeZone), row.Period);
+        Assert.Equal(new DateTimeOffset(9999, 12, 31, 23, 0, 0, TimeSpan.Zero), row.Period);
+        Assert.Equal(3m, row.QuantityIncome);
+    }
+
+    [Fact]
     public async Task Turnovers_split_by_recorder_answer_the_recorder()
     {
         Assert.SkipUnless(fixture.Available, "PostgreSQL is not available");

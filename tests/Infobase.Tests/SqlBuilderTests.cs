@@ -664,6 +664,22 @@ public sealed class SqlBuilderTests
     }
 
     [Fact]
+    public void Balances_and_turnovers_open_the_last_hours_of_year_9999_from_the_interval_before()
+    {
+        using var store = new InfobaseStore(options => options
+            .WithConnectionString("Host=localhost")
+            .WithTimeZone(TimeZoneInfo.FindSystemTimeZoneById("Europe/Moscow"))
+            .Register<StockMovement>());
+
+        // At 23:00 UTC the last day of year 9999 is the first of January 10000 on the clock of UTC+3, which no DateTime holds:
+        // the opening balance takes the day before, and a series of days from it holds the first one.
+        var statement = store.Sql.BalanceAndTurnovers<StockMovement, StockFlowRow>(
+            new DateTimeOffset(9999, 12, 31, 23, 0, 0, TimeSpan.Zero), DateTimeOffset.MaxValue, TurnoverPeriodicity.Day);
+
+        Assert.Equal(new DateTime(9999, 12, 31, 0, 0, 0), (DateTime)statement.Parameters[3].Value!);
+    }
+
+    [Fact]
     public void Balances_and_turnovers_of_the_whole_period_open_with_the_balance_before_it()
     {
         using var store = CreateStore();

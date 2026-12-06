@@ -25,6 +25,10 @@ public sealed class TotalsDiffTests
 
     private static readonly DateTimeOffset April1 = new(2026, 4, 1, 0, 0, 0, TimeSpan.Zero);
 
+    private static readonly DateTimeOffset November15Of9999 = new(9999, 11, 15, 12, 0, 0, TimeSpan.Zero);
+
+    private static readonly DateTimeOffset December15Of9999 = new(9999, 12, 15, 12, 0, 0, TimeSpan.Zero);
+
     [Fact]
     public void A_set_that_changes_nothing_changes_no_total()
     {
@@ -87,6 +91,24 @@ public sealed class TotalsDiffTests
         var rows = Rows([], [Income(East, Lenses, January10, 10m)], March1);
 
         Assert.Equal([February1, March1], rows.Select(row => row.Period).ToArray());
+    }
+
+    [Fact]
+    public void A_record_in_the_last_interval_of_the_clock_changes_no_total()
+    {
+        // No interval of the clock follows December 9999: there is nothing to carry the record to, whatever the horizon.
+        var rows = Rows([], [Income(East, Lenses, December15Of9999, 10m)], DateTimeOffset.MaxValue);
+
+        Assert.Empty(rows);
+    }
+
+    [Fact]
+    public void A_record_before_the_last_interval_is_carried_to_that_interval_alone()
+    {
+        var rows = Rows([], [Income(East, Lenses, November15Of9999, 10m)], DateTimeOffset.MaxValue);
+
+        // In UTC the first of January 10000 lies past the clock: December 9999 is the last interval.
+        Assert.Equal([new DateTimeOffset(9999, 12, 1, 0, 0, 0, TimeSpan.Zero)], rows.Select(row => row.Period).ToArray());
     }
 
     [Fact]
