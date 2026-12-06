@@ -115,17 +115,17 @@ _Avoid_: System element, fixed element, preset, seed
 The static property of an element class marked `[Predefined]`: the predefined element as an insert takes it, and the names of its parent and of its owner among the predefined elements. It is read once, when the store is built, and it is checked there as an insert checks an element.
 
 **Code, description**:
-The `Code` and the `Description` of an element: strings of at most `CodeLength` and `DescriptionLength` characters, and a length of zero means the catalog has none. In a catalog with a code every element has one, given by the application or by the autonumbering of the catalog; a group may have none where there is no autonumbering, and when it has one it is unique in the code series like the code of an element.
+The `Code` and the `Description` of an element: strings of at most `CodeLength` and `DescriptionLength` characters, and a length of zero means the catalog has none. In a catalog with a code every element has one, given by the application or by the autonumbering of the catalog; a group may have none where there is no autonumbering, and when it has one it is unique in the code series like the code of an element. A code is a string, and the library writes it as it is given: there is no numeric code, `9` and `00000000009` are two codes, and an application that keeps a number in a code writes it in all its digits.
 
 **Code series**:
 The scope in which the codes of a catalog are unique, `CodeSeries`: the whole catalog, the owner or the parent. `None`: they are not checked.
 
 **Autonumbering**:
-The giving of a code by the library to an element of a catalog with `Autonumbering` written without one, a group too: the prefix of the element and the next number of its code series. As in 1C:Enterprise, the next number is read from the codes stored, one more than the greatest of them, and nothing is kept apart from the elements: a code given by hand moves the numbering past it, and a transaction that is rolled back gives its number back.
+The giving of a code by the library to an element of a catalog with `Autonumbering` written without one, a group too: the prefix of the element and the next number of its code series. As in 1C:Enterprise, the next number is read from the codes stored, one more than the greatest number among them, and nothing is kept apart from the elements: a code given by hand that has a number moves the numbering past it, and a transaction that is rolled back gives its number back. A code of another form has no number, and the numbering takes no account of it.
 _Avoid_: Counter, sequence
 
 **Number**:
-The digits of a code given by autonumbering, after the prefix: one more than the greatest number stored under the prefix in the code series, or given in the same write, written in all the digits the code has left after the prefix.
+The digits of a code after its prefix, in a code as long as the code of the catalog and of digits alone after the prefix, which is the form the autonumbering writes. A number given by autonumbering is one more than the greatest number stored under the prefix in the code series, or given in the same write. A code of another form has no number.
 
 **Prefix**:
 The `CodePrefix` of an element: what stands before the number of the code given to it by autonumbering. Null by default, and then the number fills the code. Only an insert into a catalog with autonumbering reads it.
@@ -163,7 +163,7 @@ The keys a query sorts by, each a stored field of the element, from the smallest
 ### References
 
 **Reference**:
-A field of a record class or of an element class whose type is `Ref<TElement>`, with the element class of a catalog of the store: it names an element of that catalog, by its id. A dimension and a requisite can be a reference, and a resource cannot. The parent and the owner of an element are not references: the library always checks them. A property of the type `Guid` is not a reference either, and nothing checks it.
+A field of a record class or of an element class whose type is `Ref<TElement>`, with the element class of a catalog of the store: it names an element of that catalog, by its id. A reference names one catalog, never one of several: an application that needs either of two gives a requisite to each. A dimension and a requisite can be a reference, and a resource cannot. The parent and the owner of an element are not references: the library always checks them. A property of the type `Guid` is not a reference either, and nothing checks it.
 _Avoid_: Foreign key, link, pointer
 
 **Empty reference**:
