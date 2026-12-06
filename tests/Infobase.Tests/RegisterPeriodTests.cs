@@ -168,12 +168,12 @@ public sealed class RegisterPeriodTests
         Assert.Equal(TimeSpan.FromHours(-5), normalized.Offset);
     }
 
-    // The zone, the day its summer time starts at midnight, and the offset in effect before the clocks are put forward.
+    // The zone, the day its summer time starts at midnight, and the offset in effect before the clocks are put forward. The zones are the ones
+    // whose data is one on every platform: .NET reads America/Scoresbysund in March 2023 at UTC-2 before the jump on Ubuntu, and at UTC-1 on Windows.
     [Theory]
     [InlineData("Africa/Cairo", 2026, 4, 24, 2)]
     [InlineData("America/Havana", 2026, 3, 8, -5)]
     [InlineData("America/Santiago", 2026, 9, 6, -4)]
-    [InlineData("America/Scoresbysund", 2023, 3, 26, -1)]
     [InlineData("Asia/Beirut", 2026, 3, 29, 2)]
     [InlineData("Atlantic/Azores", 2026, 3, 29, -1)]
     public void A_midnight_the_zone_skips_stands_for_the_moment_the_day_began(string zoneId, int year, int month, int day, int hours)
