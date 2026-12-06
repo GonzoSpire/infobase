@@ -15,13 +15,15 @@ public sealed partial class InfobaseSqlBuilder
     private readonly TimeZoneInfo _timeZone;
     private readonly string _timeZoneId;
     private readonly InfobaseTenancy? _tenancy;
+    private readonly bool _checkReferences;
 
-    internal InfobaseSqlBuilder(InfobaseModel model, TimeZoneInfo timeZone, InfobaseTenancy? tenancy)
+    internal InfobaseSqlBuilder(InfobaseModel model, TimeZoneInfo timeZone, InfobaseTenancy? tenancy, bool checkReferences)
     {
         _model = model;
         _timeZone = timeZone;
         _timeZoneId = ToIanaId(timeZone);
         _tenancy = tenancy;
+        _checkReferences = checkReferences;
     }
 
     /// <summary>

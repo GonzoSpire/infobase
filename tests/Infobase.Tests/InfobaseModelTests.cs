@@ -174,6 +174,57 @@ public sealed class InfobaseModelTests
         Assert.Equal("\"cat\".\"prices\"", store.Model.GetCatalog<NamedPrices>().QuotedTableName);
     }
 
+    [Fact]
+    public void The_model_knows_the_catalog_every_reference_names()
+    {
+        using var store = new InfobaseStore(options => options
+            .WithConnectionString("Host=localhost")
+            .Register<Discount>()
+            .Register<PartnerStockMovement>()
+            .Catalog<Nomenclature>()
+            .Catalog<Currency>()
+            .Catalog<Partner>()
+            .Catalog<Deal>());
+
+        Assert.Equal(typeof(Nomenclature), store.Model.Get<Discount>().Dimensions[0].Reference);
+        Assert.Equal(typeof(Currency), store.Model.Get<Discount>().Requisites[0].Reference);
+        Assert.Equal(typeof(Partner), store.Model.Get<PartnerStockMovement>().Dimensions[0].Reference);
+        Assert.Equal(typeof(Partner), store.Model.GetCatalog<Deal>().Requisites[0].Reference);
+    }
+
+    [Fact]
+    public void A_reference_to_a_class_that_is_not_a_catalog_of_the_store_is_rejected()
+    {
+        var ofDimension = Assert.Throws<InvalidOperationException>(() => new InfobaseStore(options => options
+            .WithConnectionString("Host=localhost")
+            .Register<Discount>()));
+
+        // The dimension names a catalog the store has, and the requisite one it has not.
+        var ofRequisite = Assert.Throws<InvalidOperationException>(() => new InfobaseStore(options => options
+            .WithConnectionString("Host=localhost")
+            .Register<Discount>()
+            .Catalog<Nomenclature>()));
+        var ofCatalog = Assert.Throws<InvalidOperationException>(() => new InfobaseStore(options => options
+            .WithConnectionString("Host=localhost")
+            .Register<Discount>()
+            .Catalog<Nomenclature>()
+            .Catalog<Currency>()
+            .Catalog<Deal>()));
+
+        Assert.Equal(
+            $"The reference of the dimension 'Nomenclature' of the register 'discounts' is to '{typeof(Nomenclature).FullName}', "
+            + "which is not a catalog of this store. Add it with Catalog<T>() or CatalogFrom().",
+            ofDimension.Message);
+        Assert.Equal(
+            $"The reference of the requisite 'Currency' of the register 'discounts' is to '{typeof(Currency).FullName}', "
+            + "which is not a catalog of this store. Add it with Catalog<T>() or CatalogFrom().",
+            ofRequisite.Message);
+        Assert.Equal(
+            $"The reference of the requisite 'Partner' of the catalog 'deals' is to '{typeof(Partner).FullName}', "
+            + "which is not a catalog of this store. Add it with Catalog<T>() or CatalogFrom().",
+            ofCatalog.Message);
+    }
+
     private static InfobaseStore CreateCatalogStore(Action<InfobaseStoreOptions>? add = null) => new(options =>
     {
         options.WithConnectionString("Host=localhost")

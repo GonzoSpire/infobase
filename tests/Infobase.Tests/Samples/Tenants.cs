@@ -56,3 +56,26 @@ public sealed class TenantUnit : CatalogElement
     [Predefined]
     public static TenantUnit Kilogram => new() { Code = "KG", Description = "Kilogram" };
 }
+
+/// <summary>
+/// Partners of the tests of tenants: the catalog a reference names, whose elements are those of
+/// each tenant alone.
+/// </summary>
+[Catalog("tenant_partners", CodeLength = 9)]
+public sealed class TenantPartner : CatalogElement
+{
+}
+
+/// <summary>
+/// Discounts per partner for one day: the register of the tests of tenants whose dimension is a
+/// reference, so a tenant finds no element of another behind it.
+/// </summary>
+[InformationRegister("tenant_discounts", Periodicity = RegisterPeriodicity.Day)]
+public sealed class TenantDiscount : InformationRecord
+{
+    [Dimension]
+    public Ref<TenantPartner> Partner { get; set; }
+
+    [Resource]
+    public decimal Percent { get; set; }
+}

@@ -75,7 +75,8 @@ public sealed class TenancyTests(PostgresFixture fixture) : IAsyncLifetime
         await using var connection = new NpgsqlConnection(fixture.ConnectionString);
         await connection.OpenAsync(Ct);
         await using var command = new NpgsqlCommand(
-            "DROP TABLE IF EXISTS \"reg\".\"tenant_prices\", \"reg\".\"tenant_stock\", \"reg\".\"tenant_stock_totals\", \"cat\".\"tenant_nomenclature\", \"cat\".\"tenant_units\"",
+            "DROP TABLE IF EXISTS \"reg\".\"tenant_prices\", \"reg\".\"tenant_stock\", \"reg\".\"tenant_stock_totals\", \"reg\".\"tenant_discounts\", "
+            + "\"cat\".\"tenant_nomenclature\", \"cat\".\"tenant_units\", \"cat\".\"tenant_partners\"",
             connection);
         await command.ExecuteNonQueryAsync(Ct);
     }
@@ -212,9 +213,45 @@ public sealed class TenancyTests(PostgresFixture fixture) : IAsyncLifetime
         }
 
         Assert.Equal(
-            new[] { ("cat", "tenant_nomenclature"), ("cat", "tenant_units"), ("reg", "tenant_prices"), ("reg", "tenant_stock"), ("reg", "tenant_stock_totals") },
+            new[]
+            {
+                ("cat", "tenant_nomenclature"), ("cat", "tenant_partners"), ("cat", "tenant_units"), ("reg", "tenant_discounts"),
+                ("reg", "tenant_prices"), ("reg", "tenant_stock"), ("reg", "tenant_stock_totals"),
+            },
             tables.Select(table => (table.Schema, table.Table)).ToArray());
         Assert.All(tables, table => Assert.True(table.Secured, $"{table.Schema}.{table.Table}"));
+    }
+
+    [Fact]
+    public async Task A_tenant_finds_no_element_of_another_tenant_behind_a_reference()
+    {
+        Assert.SkipUnless(fixture.Available, "PostgreSQL is not available");
+        await using var store = CreateStore(checkReferences: true);
+        var first = Guid.NewGuid();
+        var second = Guid.NewGuid();
+        var partner = await InTenantAsync(store, first, async session =>
+        {
+            var element = new TenantPartner { Code = "000000001", Description = "Acme" };
+            await session.InsertAsync(element, Ct);
+            return element;
+        });
+
+        // The second tenant does not see the element of the first: behind a reference it is not stored.
+        var error = await InTenantAsync(
+            store, second, session => Assert.ThrowsAsync<InvalidOperationException>(() => session.WriteAsync(Discount(partner), Ct)));
+
+        Assert.Equal(
+            $"Nothing was written to the register 'tenant_discounts': the dimension 'Partner' of its records names the element '{partner.Id}' "
+            + "of the catalog 'tenant_partners', which is not stored.",
+            error.Message);
+
+        // In its own tenant the element is stored: the write goes, and what refers to it is read there alone.
+        await InTenantAsync(store, first, session => session.WriteAsync(Discount(partner), Ct));
+        Assert.Equal(
+            [("tenant_discounts", 1L)],
+            (await InTenantAsync(store, first, session => session.UsedByAsync<TenantPartner>(partner.Id, Ct)))
+            .Select(use => (use.Name, use.Count)).ToArray());
+        Assert.Empty(await InTenantAsync(store, second, session => session.UsedByAsync<TenantPartner>(partner.Id, Ct)));
     }
 
     [Fact]
@@ -444,13 +481,28 @@ public sealed class TenancyTests(PostgresFixture fixture) : IAsyncLifetime
         return (long)(await command.ExecuteScalarAsync(Ct))!;
     }
 
-    private InfobaseStore CreateStore() => new(options => options
-        .WithConnectionString(fixture.ConnectionString)
-        .WithTenancy()
-        .Register<TenantPrice>()
-        .Register<TenantStockMovement>()
-        .Catalog<TenantNomenclature>()
-        .Catalog<TenantUnit>());
+    /// <summary>A store that keeps tenants, with the samples of the tenants, which checks references when asked to.</summary>
+    private InfobaseStore CreateStore(bool checkReferences = false) => new(options =>
+    {
+        options.WithConnectionString(fixture.ConnectionString)
+            .WithTenancy()
+            .Register<TenantPrice>()
+            .Register<TenantStockMovement>()
+            .Register<TenantDiscount>()
+            .Catalog<TenantNomenclature>()
+            .Catalog<TenantUnit>()
+            .Catalog<TenantPartner>();
+
+        if (checkReferences)
+        {
+            options.WithReferenceChecks();
+        }
+    });
+
+    private static RegisterSet<TenantDiscount> Discount(TenantPartner partner) => new()
+    {
+        Records = { new TenantDiscount { Period = March15, Partner = partner, Percent = 10m } },
+    };
 
     /// <summary>
     /// Runs an action in a transaction under the role of an application and, for the transaction

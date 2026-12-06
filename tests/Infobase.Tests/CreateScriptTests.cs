@@ -269,6 +269,39 @@ public sealed class CreateScriptTests
         Assert.Equal(Script(typeof(NumberlessWarehouse)), Script(typeof(Warehouse)));
     }
 
+    [Fact]
+    public void A_reference_is_a_uuid_column_with_no_index_and_the_check_adds_nothing_to_the_script()
+    {
+        using var plain = ReferenceStore(checkReferences: false);
+        using var checking = ReferenceStore(checkReferences: true);
+
+        var script = plain.Sql.CreateScript();
+
+        // A reference stores the id alone: no table, no column and no index of its own.
+        Assert.Contains("    \"nomenclature\" uuid NOT NULL,\n    \"percent\" numeric,\n    \"currency\" uuid,", script);
+        Assert.Contains("    \"predefined\" text,\n    \"partner\" uuid,\n    \"currency\" uuid,\n    CONSTRAINT \"pk_deals\"", script);
+        Assert.DoesNotContain("ix_discounts_nomenclature", script);
+        Assert.DoesNotContain("ix_partner_stock_partner", script);
+        Assert.DoesNotContain("ix_deals", script);
+        Assert.Equal(script, checking.Sql.CreateScript());
+    }
+
+    private static InfobaseStore ReferenceStore(bool checkReferences) => new(options =>
+    {
+        options.WithConnectionString("Host=localhost")
+            .Register<Discount>()
+            .Register<PartnerStockMovement>()
+            .Catalog<Nomenclature>()
+            .Catalog<Currency>()
+            .Catalog<Partner>()
+            .Catalog<Deal>();
+
+        if (checkReferences)
+        {
+            options.WithReferenceChecks();
+        }
+    });
+
     // The same catalog as the warehouse of the samples, without autonumbering.
     [Catalog("warehouses", CodeLength = 6)]
     private sealed class NumberlessWarehouse : CatalogElement

@@ -4,8 +4,8 @@ using Npgsql;
 namespace Infobase;
 
 /// <summary>
-/// Settings of a <see cref="InfobaseStore"/>: the database, the time zone, the tenants, the
-/// registers and the catalogs.
+/// Settings of a <see cref="InfobaseStore"/>: the database, the time zone, the tenants, the check
+/// of the references, the registers and the catalogs.
 /// </summary>
 public sealed partial class InfobaseStoreOptions
 {
@@ -18,6 +18,8 @@ public sealed partial class InfobaseStoreOptions
     internal TimeZoneInfo TimeZone { get; private set; } = TimeZoneInfo.Local;
 
     internal InfobaseTenancy? Tenancy { get; private set; }
+
+    internal bool ReferenceChecks { get; private set; }
 
 
     /// <summary>Collects the registers and the catalogs of the store.</summary>
@@ -60,6 +62,20 @@ public sealed partial class InfobaseStoreOptions
     public InfobaseStoreOptions WithTenancy(string column = "tenant_id", string setting = "infobase.tenant_id")
     {
         Tenancy = InfobaseTenancy.Create(column, setting);
+        return this;
+    }
+
+    /// <summary>
+    /// The store checks the references of what it writes. A reference is a dimension of a record
+    /// or a requisite of an element of the type <see cref="Ref{TElement}"/>, and in such a store
+    /// a write is refused when one of them names no stored element of its catalog: nothing is
+    /// written to a register, and an element is refused as a missing parent refuses it. Off by
+    /// default: a store whose rows name elements that are gone writes as it did, and every check
+    /// reads the table of the catalog. The empty reference and NULL name no element, and pass.
+    /// </summary>
+    public InfobaseStoreOptions WithReferenceChecks()
+    {
+        ReferenceChecks = true;
         return this;
     }
 }

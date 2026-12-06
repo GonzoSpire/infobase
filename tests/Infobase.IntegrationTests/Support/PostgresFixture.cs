@@ -55,34 +55,50 @@ public sealed class PostgresFixture : IAsyncLifetime
         }
     }
 
-    /// <summary>A store with every sample register and every sample catalog.</summary>
-    public InfobaseStore CreateStore() => new(options => options
-        .WithConnectionString(ConnectionString)
-        .Register<Price>()
-        .Register<DocumentPrice>()
-        .Register<Setting>()
-        .Register<StockMovement>()
-        .Register<MonthlyStockMovement>()
-        .Register<BatchStockMovement>()
-        .Register<TillMovement>()
-        .Register<Rate>()
-        .Register<DealerStockMovement>()
-        .Register<Sale>()
-        .Catalog<Nomenclature>()
-        .Catalog<Unit>()
-        .Catalog<Package>()
-        .Catalog<Job>()
-        .Catalog<Country>()
-        .Catalog<Partner>()
-        .Catalog<Contract>()
-        .Catalog<Offer>()
-        .Catalog<Warehouse>()
-        .Catalog<Division>()
-        .Catalog<Project>()
-        .Catalog<Currency>()
-        .Catalog<Category>()
-        .Catalog<Vehicle>()
-        .Catalog<Wheel>());
+    /// <summary>
+    /// A store with every sample register and every sample catalog, which checks the references
+    /// of what is written when <paramref name="checkReferences"/> is true.
+    /// </summary>
+    public InfobaseStore CreateStore(bool checkReferences = false) => new(options => Configure(options, checkReferences));
+
+    private void Configure(InfobaseStoreOptions options, bool checkReferences)
+    {
+        options
+            .WithConnectionString(ConnectionString)
+            .Register<Price>()
+            .Register<DocumentPrice>()
+            .Register<Setting>()
+            .Register<StockMovement>()
+            .Register<MonthlyStockMovement>()
+            .Register<BatchStockMovement>()
+            .Register<TillMovement>()
+            .Register<Rate>()
+            .Register<DealerStockMovement>()
+            .Register<Sale>()
+            .Register<Discount>()
+            .Register<PartnerStockMovement>()
+            .Catalog<Nomenclature>()
+            .Catalog<Unit>()
+            .Catalog<Package>()
+            .Catalog<Job>()
+            .Catalog<Country>()
+            .Catalog<Partner>()
+            .Catalog<Contract>()
+            .Catalog<Offer>()
+            .Catalog<Warehouse>()
+            .Catalog<Division>()
+            .Catalog<Project>()
+            .Catalog<Currency>()
+            .Catalog<Category>()
+            .Catalog<Vehicle>()
+            .Catalog<Wheel>()
+            .Catalog<Deal>();
+
+        if (checkReferences)
+        {
+            options.WithReferenceChecks();
+        }
+    }
 }
 
 [CollectionDefinition(PostgresFixture.CollectionName)]

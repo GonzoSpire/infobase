@@ -82,6 +82,28 @@ public sealed class RegisterTypeInspectorTests
         Assert.Contains("has the resource 'Kind' of an enumeration type: a resource is summed", Error(type));
 
     [Fact]
+    public void A_reference_is_a_dimension_or_a_requisite_stored_as_a_uuid_and_naming_its_catalog()
+    {
+        var definition = RegisterTypeInspector.Inspect(typeof(Discount));
+
+        Assert.Equal("uuid", definition.Dimensions[0].SqlType);
+        Assert.False(definition.Dimensions[0].IsNullable);
+        Assert.Equal(typeof(Nomenclature), definition.Dimensions[0].Reference);
+        Assert.Equal("uuid", definition.Requisites[0].SqlType);
+        Assert.True(definition.Requisites[0].IsNullable);
+        Assert.Equal(typeof(Currency), definition.Requisites[0].Reference);
+        Assert.Null(definition.Resources[0].Reference);
+    }
+
+    [Fact]
+    public void A_field_that_is_no_reference_names_no_catalog() =>
+        Assert.All(RegisterTypeInspector.Inspect(typeof(Price)).Fields, field => Assert.Null(field.Reference));
+
+    [Fact]
+    public void A_reference_cannot_be_a_resource() =>
+        Assert.Contains("has the resource 'Partner' of a reference type: a resource is summed", Error(typeof(ReferredResource)));
+
+    [Fact]
     public void A_class_with_both_register_attributes_is_rejected() => Assert.Contains("has both", Error(typeof(Both)));
 
     [Fact]
@@ -193,6 +215,16 @@ public sealed class RegisterTypeInspectorTests
         [Requisite]
         [Dimension]
         public Guid Warehouse { get; set; }
+    }
+
+    [InformationRegister("referred_resources")]
+    private sealed class ReferredResource : InformationRecord
+    {
+        [Dimension]
+        public string Key { get; set; } = string.Empty;
+
+        [Resource]
+        public Ref<Partner> Partner { get; set; }
     }
 
     [InformationRegister("both"), AccumulationRegister("both")]

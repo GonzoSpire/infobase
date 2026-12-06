@@ -29,6 +29,43 @@ public sealed class SqlBuilderTests
         .Register<Sale>()
         .Register<DealerStockMovement>());
 
+    private static InfobaseStore CreateReferenceStore() => new(options => options
+        .WithConnectionString("Host=localhost")
+        .Register<Discount>()
+        .Catalog<Nomenclature>()
+        .Catalog<Currency>());
+
+    [Fact]
+    public void The_references_that_name_no_stored_element_are_read_among_the_ids_of_the_set()
+    {
+        using var store = CreateReferenceStore();
+        var ids = new[] { Guid.NewGuid(), Guid.NewGuid() };
+
+        var statement = store.Sql.MissingReferences(store.Model.Get<Discount>().Dimensions[0], ids);
+
+        Assert.Equal("""
+            SELECT DISTINCT "source"."id"
+            FROM unnest(@p0) AS "source" ("id")
+            WHERE NOT EXISTS (SELECT 1 FROM "cat"."nomenclature" "stored" WHERE "stored"."id" = "source"."id")
+            """, statement.Text);
+        Assert.Equal(ids, (Guid[]?)statement.Parameters[0].Value);
+    }
+
+    [Fact]
+    public void A_reference_of_a_record_goes_to_PostgreSQL_as_the_id_it_holds()
+    {
+        using var store = CreateReferenceStore();
+        var nomenclature = new Ref<Nomenclature>(Guid.NewGuid());
+        var currency = new Ref<Currency>(Guid.NewGuid());
+
+        var statement = store.Sql.Insert(
+            store.Model.Get<Discount>(),
+            [new Discount { Period = NoonMarch15, Nomenclature = nomenclature, Percent = 10m, Currency = currency }],
+            overwrite: true);
+
+        Assert.Equal(new object?[] { NoonMarch15, nomenclature.Id, 10m, currency.Id }, statement.Parameters.Select(parameter => parameter.Value).ToArray());
+    }
+
     [Fact]
     public void A_moment_includes_the_records_with_the_period_equal_to_it()
     {

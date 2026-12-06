@@ -180,4 +180,56 @@ public sealed class MaterializerTests
         Assert.Equal(OfferKind.Service, rows[1].Kind);
         Assert.Equal(DeliveryWay.Courier, rows[1].Delivery);
     }
+
+    private sealed class DiscountRow
+    {
+        public Ref<Nomenclature> Nomenclature { get; set; }
+
+        public Ref<Currency>? Currency { get; set; }
+    }
+
+    [Fact]
+    public async Task A_column_of_a_uuid_is_read_back_into_a_reference_of_a_record_and_of_a_row_class()
+    {
+        var table = new DataTable();
+        table.Columns.Add("nomenclature", typeof(Guid));
+        table.Columns.Add("currency", typeof(Guid));
+        var nomenclature = Guid.NewGuid();
+        var currency = Guid.NewGuid();
+        table.Rows.Add(nomenclature, currency);
+        table.Rows.Add(Guid.Empty, DBNull.Value);
+
+        var records = await Materializer.ReadAsync<Discount>(table.CreateDataReader(), RegisterTypeInspector.Inspect(typeof(Discount)), Ct);
+        var rows = await Materializer.ReadAsync<DiscountRow>(table.CreateDataReader(), register: null, Ct);
+
+        Assert.Equal(new Ref<Nomenclature>(nomenclature), records[0].Nomenclature);
+        Assert.Equal(new Ref<Currency>(currency), records[0].Currency);
+        Assert.Equal(Ref<Nomenclature>.Empty, records[1].Nomenclature);
+        Assert.Null(records[1].Currency);
+        Assert.Equal(records.Select(record => record.Nomenclature).ToArray(), rows.Select(row => row.Nomenclature).ToArray());
+        Assert.Equal(new Ref<Currency>(currency), rows[0].Currency);
+        Assert.Null(rows[1].Currency);
+    }
+
+    [Fact]
+    public async Task Into_an_element_a_column_of_a_uuid_is_read_back_into_a_reference()
+    {
+        var table = new DataTable();
+        table.Columns.Add("id", typeof(Guid));
+        table.Columns.Add("partner", typeof(Guid));
+        var id = Guid.NewGuid();
+        var partner = Guid.NewGuid();
+        table.Rows.Add(id, partner);
+        using var store = new InfobaseStore(options => options
+            .WithConnectionString("Host=localhost")
+            .Catalog<Deal>()
+            .Catalog<Partner>()
+            .Catalog<Currency>());
+
+        var element = Assert.Single(await Materializer.ReadAsync<Deal>(table.CreateDataReader(), store.Model.GetCatalog<Deal>(), Ct));
+
+        Assert.Equal(id, element.Id);
+        Assert.Equal(new Ref<Partner>(partner), element.Partner);
+        Assert.Null(element.Currency);
+    }
 }
