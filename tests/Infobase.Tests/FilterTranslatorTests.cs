@@ -284,6 +284,30 @@ public sealed class FilterTranslatorTests
     }
 
     [Fact]
+    public void A_key_of_an_order_is_the_column_of_its_field_and_nothing_else()
+    {
+        using var store = CreateCatalogStore();
+        var partners = store.Model.GetCatalog<Partner>();
+        var offers = store.Model.GetCatalog<Offer>();
+        Expression<Func<Partner, object?>> code = x => x.Code;
+        Expression<Func<Offer, object?>> kind = x => x.Kind;
+        Expression<Func<Offer, object?>> delivery = x => x.Delivery;
+        Expression<Func<Partner, object?>> version = x => x.Version;
+        Expression<Func<Partner, object?>> length = x => x.Code!.Length;
+
+        // A field of a value type is typed as an object in its key: the conversion is not a column.
+        Assert.Equal("\"code\"", FilterTranslator.OrderColumn(partners, code));
+        Assert.Equal("\"kind\"", FilterTranslator.OrderColumn(offers, kind));
+        Assert.Equal("\"delivery\"", FilterTranslator.OrderColumn(offers, delivery));
+        Assert.Equal(
+            "'Version' is not a stored field of the catalog 'partners' and cannot be used in its order.",
+            Assert.Throws<NotSupportedException>(() => FilterTranslator.OrderColumn(partners, version)).Message);
+        Assert.Equal(
+            "Only a stored field of the element itself can order the elements of a catalog, like x => x.Code: x.Code.Length.",
+            Assert.Throws<NotSupportedException>(() => FilterTranslator.OrderColumn(partners, length)).Message);
+    }
+
+    [Fact]
     public void The_version_of_an_element_is_no_field_of_its_condition()
     {
         using var store = CreateCatalogStore();

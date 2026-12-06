@@ -64,13 +64,13 @@ The lambda of a record set, `RegisterSet<T>.Filter`: it deletes records before t
 ### Virtual tables
 
 **Virtual table**:
-A query of the library that aggregates records: a slice, `Balance`, `Turnovers`, `BalanceAndTurnovers`.
+A read of the library that aggregates records: a slice, `Balance`, `Turnovers`, `BalanceAndTurnovers`.
 
 **Slice**:
 The last or the first record of a combination of dimensions: `SliceLast`, `SliceFirst`.
 
 **Condition**:
-The typed lambda of a virtual table or of a reader of a catalog, `Expression<Func<T, bool>>`. In a virtual table it selects the records before they are summed; in a catalog it selects the elements that are answered.
+The typed lambda of a virtual table, of a reader of a catalog or of a query, `Expression<Func<T, bool>>`. In a virtual table it selects the records before they are summed; in a catalog it selects the elements that are answered. A query takes one condition per `Where`, and joins them by `AND`.
 
 **Grouping**:
 The lambda that names the dimensions a virtual table groups by, `Expression<Func<T, object?>>`: a dimension, `x => x.Warehouse`, or an object of dimensions, `x => new { x.Warehouse, x.Kind }`. Without one, all the dimensions.
@@ -147,10 +147,18 @@ _Avoid_: Batch, bulk write
 An element of a set that fails a check, with the reason: the sentence the write of that element alone would be refused with. The refused elements of a set are the `Refused` of the `CatalogWriteException` it throws.
 
 **Page**:
-A part of the rows a reader of a catalog answers, asked by an offset and a limit: the elements and groups from the `offset`-th on, at most `limit` of them, in the order of the catalog and after the condition. A page is a place in that order, not a set of elements: an element written before the place shifts the rows of the page read next. No reader counts the rows.
+A part of the rows a reader or a query of a catalog answers, asked by an offset and a limit: the elements and groups from the `offset`-th on, at most `limit` of them, in the order of the reader or of the query and after the conditions. A page is a place in that order, not a set of elements: an element written before the place shifts the rows of the page read next. No reader counts the rows; a query does, by `CountAsync`, whatever its order and its page.
 
 **Offset, limit**:
 The two numbers a page is asked by. The offset says how many rows are left out before the first one answered, zero by default; the limit says how many are answered at most, and null, the default, answers every row. A negative one is refused before the database is touched.
+
+### Queries
+
+**Query**:
+`InfobaseQuery<T>`, which `Query<T>()` of a session answers over the elements of a catalog: conditions, an order and a page, composed call by call, and each call answers a query of its own. A last call builds the statement and answers the rows, the first element or the count. Nothing is filtered by default: a marked element is answered like any other. The readers of a fixed shape, a hierarchy, an owner or a search by code, stand beside it.
+
+**Order**:
+The keys a query sorts by, each a stored field of the element, from the smallest or from the greatest: `OrderBy` or `OrderByDescending`, then `ThenBy` or `ThenByDescending`. The `Id` of the element ends every order, so that no tie repeats or loses a row between two pages. A query which names no key answers in the order of the catalog.
 
 ### References
 

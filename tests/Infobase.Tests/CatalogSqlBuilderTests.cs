@@ -1,3 +1,4 @@
+using System.Linq.Expressions;
 using Infobase.Catalogs;
 using Infobase.Tests.Samples;
 using Npgsql;
@@ -437,6 +438,125 @@ public sealed class CatalogSqlBuilderTests
         Assert.Contains("The offset of a page cannot be negative.", offset.Message);
         Assert.Equal("limit", limit.ParamName);
         Assert.Contains("The limit of a page cannot be negative.", limit.Message);
+    }
+
+    [Fact]
+    public async Task A_query_without_a_key_is_the_statement_of_the_select()
+    {
+        using var store = CreateStore();
+        // The connection is never opened: a query that reached the database would fail another way.
+        await using var session = new InfobaseSession(new NpgsqlConnection("Host=localhost"), store);
+
+        var every = session.Query<Partner>().ToStatement();
+        var byLead = session.Query<Partner>().Where(x => x.Lead == Owner).ToStatement();
+
+        Assert.Equal(store.Sql.Select<Partner>().Text, every.Text);
+        Assert.Empty(every.Parameters);
+        Assert.Equal(store.Sql.Select<Partner>(x => x.Lead == Owner).Text, byLead.Text);
+        Assert.Equal(new object?[] { Owner }, byLead.Parameters.Select(parameter => parameter.Value).ToArray());
+
+        // With a page too: the order is that of the catalog, as the reader gives it.
+        var statement = session.Query<Country>().Where(x => x.Description == "Belarus").Page(offset: 40, limit: 20).ToStatement();
+
+        Assert.Equal(store.Sql.Select<Country>(x => x.Description == "Belarus", offset: 40, limit: 20).Text, statement.Text);
+        Assert.Equal(new object?[] { "Belarus", 20, 40 }, statement.Parameters.Select(parameter => parameter.Value).ToArray());
+    }
+
+    [Fact]
+    public async Task A_query_is_ordered_by_its_keys_and_the_id_ends_its_order()
+    {
+        using var store = CreateStore();
+        // The connection is never opened: a query that reached the database would fail another way.
+        await using var session = new InfobaseSession(new NpgsqlConnection("Host=localhost"), store);
+
+        Assert.Equal($"""
+            SELECT "id", "code", "description", "deletion_mark", "manager_id", {Version}
+            FROM "cat"."partners"
+            WHERE ("manager_id" = @p0)
+            ORDER BY "manager_id" DESC, "description", "id"
+            """, session.Query<Partner>().Where(x => x.Lead == Owner).OrderByDescending(x => x.Lead).ThenBy(x => x.Description).ToStatement().Text);
+
+        // A key which is the id ends the order by itself.
+        Assert.Contains("ORDER BY \"id\"", session.Query<Partner>().OrderBy(x => x.Id).ToStatement().Text);
+
+        // A requisite of a value type is typed as an object in its key: the conversion names no column.
+        Assert.Contains(
+            "ORDER BY \"kind\", \"delivery\" DESC, \"id\"",
+            session.Query<Offer>().OrderBy(x => x.Kind).ThenByDescending(x => x.Delivery).ToStatement().Text);
+    }
+
+    [Fact]
+    public async Task The_conditions_of_a_query_are_joined_by_and()
+    {
+        using var store = CreateStore();
+        // The connection is never opened: a query that reached the database would fail another way.
+        await using var session = new InfobaseSession(new NpgsqlConnection("Host=localhost"), store);
+
+        var statement = session.Query<Partner>()
+            .Where(x => x.DeletionMark)
+            .Where(x => x.Lead == Owner)
+            .Where(x => x.Code == "A" || x.Code == "B")
+            .ToStatement();
+
+        // Each compound condition is parenthesized as a whole, so that an OR inside it does not reach past the AND.
+        Assert.Equal($"""
+            SELECT "id", "code", "description", "deletion_mark", "manager_id", {Version}
+            FROM "cat"."partners"
+            WHERE "deletion_mark" AND ("manager_id" = @p0) AND (("code" = @p1) OR ("code" = @p2))
+            ORDER BY "code", "id"
+            """, statement.Text);
+        Assert.Equal(new object?[] { Owner, "A", "B" }, statement.Parameters.Select(parameter => parameter.Value).ToArray());
+
+        // A null condition adds none, as in a reader.
+        Assert.Equal(store.Sql.Select<Partner>().Text, session.Query<Partner>().Where(null).ToStatement().Text);
+    }
+
+    [Fact]
+    public async Task A_page_of_a_query_is_cut_after_its_order()
+    {
+        using var store = CreateStore();
+        // The connection is never opened: a query that reached the database would fail another way.
+        await using var session = new InfobaseSession(new NpgsqlConnection("Host=localhost"), store);
+
+        var statement = session.Query<Country>()
+            .Where(x => !x.DeletionMark && x.Description!.Contains("Bel"))
+            .OrderBy(x => x.Description)
+            .Page(offset: 40, limit: 20)
+            .ToStatement();
+
+        Assert.Equal($"""
+            SELECT "id", "description", "deletion_mark", {Version}
+            FROM "cat"."countries"
+            WHERE (NOT ("deletion_mark") AND ("description" LIKE @p0 ESCAPE '\'))
+            ORDER BY "description", "id"
+            LIMIT @p1
+            OFFSET @p2
+            """, statement.Text);
+
+        // The parameters of the conditions come first, then those of the page: the limit before the offset.
+        Assert.Equal(new object?[] { "%Bel%", 20, 40 }, statement.Parameters.Select(parameter => parameter.Value).ToArray());
+    }
+
+    [Fact]
+    public void A_query_counts_the_elements_its_conditions_match_by_the_conditions_alone()
+    {
+        using var store = CreateStore();
+        var partners = store.Model.GetCatalog<Partner>();
+        Expression<Func<Partner, bool>> byLead = x => x.Lead == Owner;
+
+        Assert.Equal(
+            """
+            SELECT count(*)
+            FROM "cat"."partners"
+            WHERE ("manager_id" = @p0)
+            """,
+            store.Sql.Count(partners, [byLead]).Text);
+        Assert.Equal(
+            """
+            SELECT count(*)
+            FROM "cat"."partners"
+            """,
+            store.Sql.Count(partners, []).Text);
     }
 
     [Fact]
