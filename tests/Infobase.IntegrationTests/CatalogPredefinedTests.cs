@@ -363,12 +363,21 @@ public sealed class CatalogPredefinedTests(PostgresFixture fixture)
         // The lock lives until the transaction ends: the first session holds it with its transaction left open.
         await first.BeginTransactionAsync(cancellationToken: Ct);
         await first.WritePredefinedAsync(Ct);
-        var waiting = second.WritePredefinedAsync(Ct);
-        await WaitUntilWaitingAsync();
-        Assert.False(waiting.IsCompleted);
+        using var writes = CancellationTokenSource.CreateLinkedTokenSource(Ct);
+        var waiting = second.WritePredefinedAsync(writes.Token);
+        try
+        {
+            await WaitUntilWaitingAsync();
+            Assert.False(waiting.IsCompleted);
 
-        await first.CommitAsync(Ct);
-        await waiting.WaitAsync(TimeSpan.FromSeconds(10), Ct);
+            await first.CommitAsync(Ct);
+            await waiting.WaitAsync(TimeSpan.FromSeconds(10), Ct);
+        }
+        finally
+        {
+            // Whatever the test saw, the write ends here: a session disposed under a write still running races the closing of its connection, and the desync of that race would hide the failure of the test.
+            await TestSupport.EndAsync(writes, waiting);
+        }
 
         // The second session read what the first stored after its wait: the unique index of the names refused nothing.
         Assert.Equal(
