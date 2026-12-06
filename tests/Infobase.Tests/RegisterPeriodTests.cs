@@ -167,4 +167,47 @@ public sealed class RegisterPeriodTests
         Assert.Equal(new DateTimeOffset(2026, 3, 8, 5, 0, 0, TimeSpan.Zero), normalized.UtcDateTime);
         Assert.Equal(TimeSpan.FromHours(-5), normalized.Offset);
     }
+
+    // The zone, the day its summer time starts at midnight, and the offset in effect before the clocks are put forward. The zones are the ones
+    // whose data is one on every platform: .NET reads America/Scoresbysund in March 2023 at UTC-2 before the jump on Ubuntu, and at UTC-1 on Windows.
+    [Theory]
+    [InlineData("Africa/Cairo", 2026, 4, 24, 2)]
+    [InlineData("America/Havana", 2026, 3, 8, -5)]
+    [InlineData("America/Santiago", 2026, 9, 6, -4)]
+    [InlineData("Asia/Beirut", 2026, 3, 29, 2)]
+    [InlineData("Atlantic/Azores", 2026, 3, 29, -1)]
+    public void A_midnight_the_zone_skips_stands_for_the_moment_the_day_began(string zoneId, int year, int month, int day, int hours)
+    {
+        var zone = TimeZoneInfo.FindSystemTimeZoneById(zoneId);
+        var dayBegan = new DateTimeOffset(year, month, day, 0, 0, 0, TimeSpan.FromHours(hours));
+        var midnightBefore = new DateTime(year, month, day).AddDays(-1);
+        var midnightAfter = new DateTime(year, month, day).AddDays(1);
+        var dayBefore = new DateTimeOffset(midnightBefore, zone.GetUtcOffset(midnightBefore));
+        var dayAfter = new DateTimeOffset(midnightAfter, zone.GetUtcOffset(midnightAfter));
+
+        // The day began when the clocks were put forward, and its start is the midnight read with the offset of the day before. The day before is asked
+        // a second back, not a tick: .NET puts the clocks of Santiago forward a millisecond before the midnight the zone skips.
+        Assert.Equal(dayBegan, RegisterPeriod.Normalize(RegisterPeriodicity.Day, dayBegan.ToUniversalTime(), zone));
+        Assert.Equal(dayBegan, RegisterPeriod.Normalize(RegisterPeriodicity.Day, dayBegan.AddHours(12), zone));
+        Assert.Equal(dayBegan, RegisterPeriod.Normalize(RegisterPeriodicity.Day, dayAfter.AddTicks(-1), zone));
+        Assert.Equal(dayBefore, RegisterPeriod.Normalize(RegisterPeriodicity.Day, dayBegan.AddSeconds(-1), zone));
+
+        Assert.Equal(dayBegan, RegisterPeriod.Next(RegisterPeriodicity.Day, dayBefore, zone));
+        Assert.Equal(dayAfter, RegisterPeriod.Next(RegisterPeriodicity.Day, dayBegan, zone));
+    }
+
+    [Fact]
+    public void An_interval_that_starts_on_a_midnight_the_zone_skips_begins_at_the_moment_the_day_began()
+    {
+        // The first of October 2023 in Asuncion and Monday 22 March 2021 in Teheran are midnights the zone skips.
+        var asuncion = TimeZoneInfo.FindSystemTimeZoneById("America/Asuncion");
+        var tehran = TimeZoneInfo.FindSystemTimeZoneById("Asia/Tehran");
+        var october = new DateTimeOffset(2023, 10, 1, 0, 0, 0, TimeSpan.FromHours(-4));
+        var thatMonday = new DateTimeOffset(2021, 3, 22, 0, 0, 0, TimeSpan.FromHours(3.5));
+
+        Assert.Equal(october, RegisterPeriod.Normalize(RegisterPeriodicity.Month, october.AddHours(12), asuncion));
+        Assert.Equal(october, RegisterPeriod.Normalize(RegisterPeriodicity.Decade, october.AddHours(12), asuncion));
+        Assert.Equal(october, RegisterPeriod.Normalize(RegisterPeriodicity.Quarter, october.AddHours(12), asuncion));
+        Assert.Equal(thatMonday, RegisterPeriod.Normalize(RegisterPeriodicity.Week, thatMonday.AddHours(12), tehran));
+    }
 }
