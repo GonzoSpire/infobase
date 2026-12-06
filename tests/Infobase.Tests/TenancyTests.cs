@@ -311,6 +311,7 @@ public sealed class TenancyTests
                 new RegisterSet<TenantStockMovement>
                 {
                     Recorder = Guid.NewGuid(),
+                    Period = NoonMarch15,
                     Records = { new TenantStockMovement { Movement = MovementType.Income, Store = "main", Quantity = 3m } },
                 },
                 Ct));

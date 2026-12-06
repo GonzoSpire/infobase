@@ -283,6 +283,7 @@ More rules:
 - A virtual table groups by all the dimensions, or by those a `grouping` names: `grouping: x => x.Warehouse`, or `grouping: x => new { x.Warehouse, x.Kind }` for several, in the order given. Only a dimension can be named. With `grouping: x => new { }` the rows are the totals of what the condition selects.
 - A `having` applies to the rows after they are calculated, together with the rule about zero: `having: row => row.QuantityIncome > 0m` over the row class of `TurnoversAsync` and `BalanceAndTurnoversAsync`, `having: x => x.Quantity > 0m` over the record class of `BalanceAsync`. A property that is not a column of the table is refused when the statement is built.
 - The period of a record is rounded down to the periodicity of its register: day, week from Monday, decade, month, quarter, half-year or year. An accumulation register has one period for the whole set of a recorder, exact to a second.
+- A record of a periodic register is not written without a period: the write is refused before the database is touched, and the sentence names the record, as it names the set of an accumulation register written without the period of its records. On the set of an information register `Period` is refused too: every record has its own.
 - Intervals and rounding are counted in the time zone of the store: the zone of the machine by default; `WithTimeZone` changes it.
 - In `BalanceAndTurnoversAsync`, a combination that had a balance before the period but no movements in it gets the first interval.
 

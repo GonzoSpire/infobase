@@ -6,6 +6,8 @@ public static class RegisterPeriod
     /// <summary>
     /// Rounds a period down to the start of the interval of the periodicity. The interval is
     /// counted in <paramref name="timeZone"/>, as 1C:Enterprise counts it in the local time of the server.
+    /// A start before the first moment a <see cref="DateTimeOffset"/> holds, as the first day of
+    /// year 1 in a zone east of UTC, answers <see cref="DateTimeOffset.MinValue"/>.
     /// </summary>
     public static DateTimeOffset Normalize(RegisterPeriodicity periodicity, DateTimeOffset value, TimeZoneInfo timeZone)
     {
@@ -29,7 +31,9 @@ public static class RegisterPeriod
         };
         // The local clock time of the start with the offset of the zone at that moment.
         var utc = TimeZoneInfo.ConvertTimeToUtc(start, timeZone);
-        return new DateTimeOffset(start, timeZone.GetUtcOffset(utc));
+        var offset = timeZone.GetUtcOffset(utc);
+        // East of UTC the start of an interval on the first day of year 1 lies before the first moment a DateTimeOffset holds.
+        return start.Ticks < offset.Ticks ? DateTimeOffset.MinValue : new DateTimeOffset(start, offset);
     }
 
     /// <summary>The start of the interval that follows the one that starts at <paramref name="start"/>.</summary>

@@ -21,8 +21,10 @@ public sealed partial class InfobaseSession
     /// </summary>
     /// <exception cref="InvalidOperationException">
     /// The set cannot be written: a register subordinate to a recorder has no <c>Recorder</c>, an
-    /// independent register has one, two records share one key, or a dimension of a record is null
-    /// where the register has independent write mode or keeps totals. Nothing reaches the database.
+    /// independent register has one, two records share one key, a dimension of a record is null
+    /// where the register has independent write mode or keeps totals, a record of a periodic
+    /// information register or the set of an accumulation register has no period, or the set of
+    /// an information register has one. Nothing reaches the database.
     /// Or, in a store that checks references, a reference of a record names no stored element of
     /// its catalog: nothing is written, in the transaction of the caller too.
     /// </exception>
@@ -182,6 +184,7 @@ public sealed partial class InfobaseSession
         {
             var recorder = set.Recorder
                 ?? throw new InvalidOperationException($"The register '{register.Name}' is subordinate to a recorder: set Recorder of the set.");
+            RequirePeriods(register, set);
             var period = register.AccumulationKind is null
                 ? (DateTimeOffset?)null
                 : RegisterPeriod.Normalize(RegisterPeriodicity.Second, set.Period, _store.TimeZone);
@@ -213,6 +216,7 @@ public sealed partial class InfobaseSession
             throw new InvalidOperationException($"The register '{register.Name}' has independent write mode: its records have no recorder.");
         }
 
+        RequirePeriods(register, set);
         RequireDimensions(register, records, "has independent write mode");
 
         // A double key would reach the primary key of the table in the middle of the write: the set is checked
@@ -232,6 +236,48 @@ public sealed partial class InfobaseSession
                 throw new InvalidOperationException(register.IsPeriodic
                     ? $"The set has more than one record with the period {record.Period:O} and the same dimensions: one key, one record."
                     : "The set has more than one record with the same dimensions: one key, one record.");
+            }
+        }
+    }
+
+    /// <summary>
+    /// The periods the records are written with are required before the database is touched, as a
+    /// null in a dimension is. A period left out is the default of DateTimeOffset, the first day of
+    /// year 1, and a record written with it would count in every slice and every balance read after
+    /// that year. An empty set writes no record and needs none.
+    /// </summary>
+    private static void RequirePeriods<T>(RegisterDefinition register, RegisterSet<T> set)
+        where T : InformationRecord
+    {
+        if (register.AccumulationKind is not null)
+        {
+            if (set.Records.Count > 0 && set.Period == default)
+            {
+                throw new InvalidOperationException(
+                    $"The register '{register.Name}' takes one period for all its records from the set: set Period of the set.");
+            }
+
+            return;
+        }
+
+        // The period of the set is the one an accumulation register takes: no record of an information register would be written with it.
+        if (set.Period != default)
+        {
+            throw new InvalidOperationException(
+                $"The register '{register.Name}' is an information register: every record has its own period, and the Period of the set is not looked at.");
+        }
+
+        if (!register.IsPeriodic)
+        {
+            return;
+        }
+
+        for (var index = 0; index < set.Records.Count; index++)
+        {
+            if (set.Records[index].Period == default)
+            {
+                throw new InvalidOperationException(
+                    $"The register '{register.Name}' is periodic, and record {index + 1} of the set has no period: set Period of the record.");
             }
         }
     }

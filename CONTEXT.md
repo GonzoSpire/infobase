@@ -47,7 +47,7 @@ Additional data of an element of a catalog or of a record of a register, beyond 
 _Avoid_: Attribute, extension, additional attribute
 
 **Period**:
-The `Period` of a record: a `DateTimeOffset`, rounded down to the periodicity of its register when the record is written.
+The `Period` of a record: a `DateTimeOffset`, rounded down to the periodicity of its register when the record is written. A record of a periodic register is not written without one. An accumulation register gives the `Period` of its set to all its records; an information register takes no period on its set.
 
 **Moment, boundary**:
 The point of time a slice or a balance is built on, a `RegisterMoment`. `At` is a moment, which includes the records of that period; `StartOf` is a boundary, which leaves them after it.

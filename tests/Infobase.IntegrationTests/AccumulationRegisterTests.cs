@@ -357,6 +357,41 @@ public sealed class AccumulationRegisterTests(PostgresFixture fixture)
     }
 
     [Fact]
+    public async Task A_set_of_a_recorder_without_a_period_leaves_its_records()
+    {
+        Assert.SkipUnless(fixture.Available, "PostgreSQL is not available");
+        await using var store = fixture.CreateStore();
+        await using var session = await store.OpenSessionAsync(Ct);
+        var warehouse = Guid.NewGuid();
+        var nomenclature = Guid.NewGuid();
+        var recorder = Guid.NewGuid();
+        var day = store.Local(2026, 3, 10);
+        await session.WriteAsync(TestSupport.Stock(day, recorder, TestSupport.Income(warehouse, nomenclature, 10m, 100m)), Ct);
+
+        var set = TestSupport.Stock(default, recorder, TestSupport.Income(warehouse, nomenclature, 2m, 20m));
+        var error = await Assert.ThrowsAsync<InvalidOperationException>(() => session.WriteAsync(set, Ct));
+
+        Assert.Contains("set Period of the set", error.Message);
+        Assert.Equal(10m, Assert.Single(await session.RecordsAsync<StockMovement>(x => x.Recorder == recorder, Ct)).Quantity);
+    }
+
+    [Fact]
+    public async Task An_empty_set_of_a_recorder_needs_no_period_to_clear_it()
+    {
+        Assert.SkipUnless(fixture.Available, "PostgreSQL is not available");
+        await using var store = fixture.CreateStore();
+        await using var session = await store.OpenSessionAsync(Ct);
+        var warehouse = Guid.NewGuid();
+        var nomenclature = Guid.NewGuid();
+        var recorder = Guid.NewGuid();
+        await session.WriteAsync(TestSupport.Stock(store.Local(2026, 3, 10), recorder, TestSupport.Income(warehouse, nomenclature, 10m, 100m)), Ct);
+
+        await session.WriteAsync(new RegisterSet<StockMovement> { Recorder = recorder }, Ct);
+
+        Assert.Empty(await session.RecordsAsync<StockMovement>(x => x.Recorder == recorder, Ct));
+    }
+
+    [Fact]
     public async Task Many_sessions_write_their_recorders_at_the_same_time()
     {
         Assert.SkipUnless(fixture.Available, "PostgreSQL is not available");
