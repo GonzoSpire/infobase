@@ -8,8 +8,10 @@ internal static class SqlTypes
     {
         var declared = Nullable.GetUnderlyingType(type) ?? type;
 
-        // PostgreSQL has no type for an enumeration: it is stored as its underlying integer.
-        var t = declared.IsEnum ? Enum.GetUnderlyingType(declared) : declared;
+        // PostgreSQL has no type for an enumeration: it is stored as its underlying integer. A reference is the id of an element, a uuid.
+        var t = declared.IsEnum
+            ? Enum.GetUnderlyingType(declared)
+            : ReferenceType.ElementOf(declared) is not null ? typeof(Guid) : declared;
         return t == typeof(Guid) ? "uuid"
             : t == typeof(string) ? "text"
             : t == typeof(bool) ? "boolean"

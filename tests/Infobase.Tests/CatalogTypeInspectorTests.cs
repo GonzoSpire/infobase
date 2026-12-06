@@ -89,6 +89,20 @@ public sealed class CatalogTypeInspectorTests
     }
 
     [Fact]
+    public void A_requisite_can_be_a_reference_and_names_its_catalog()
+    {
+        var requisites = CatalogTypeInspector.Inspect(typeof(Deal)).Requisites;
+
+        Assert.Equal("uuid", requisites[0].SqlType);
+        Assert.Equal(typeof(Ref<Partner>), requisites[0].ClrType);
+        Assert.Equal(typeof(Partner), requisites[0].Reference);
+        Assert.Equal("uuid", requisites[1].SqlType);
+        Assert.Equal(typeof(Ref<Currency>?), requisites[1].ClrType);
+        Assert.Equal(typeof(Currency), requisites[1].Reference);
+        Assert.Null(CatalogTypeInspector.Inspect(typeof(Partner)).Requisites[0].Reference);
+    }
+
+    [Fact]
     public void A_class_without_a_catalog_attribute_is_rejected() => Assert.Contains("has no [Catalog]", Error(typeof(Unmarked)));
 
     [Fact]

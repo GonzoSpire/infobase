@@ -1,12 +1,14 @@
 using Infobase.IntegrationTests.Support;
+using Infobase.Registers;
 using Infobase.Tests.Samples;
 using Xunit;
 
 namespace Infobase.IntegrationTests;
 
-// The example of the catalogs of the README, step for step as it stands there. A change of the
-// library changes the example, and this test is what tells when it does: the group without a code,
-// the update before the mark and the delete from the leaves each became what they are once.
+// The example of the catalogs of the README, step for step as it stands there, with the reference
+// of its register. A change of the library changes the example, and this test is what tells when
+// it does: the group without a code, the update before the mark and the delete from the leaves each
+// became what they are once.
 [Collection(PostgresFixture.CollectionName)]
 public sealed class ReadmeExampleTests(PostgresFixture fixture)
 {
@@ -16,7 +18,7 @@ public sealed class ReadmeExampleTests(PostgresFixture fixture)
     public async Task The_example_of_the_catalogs_in_the_readme_runs_as_it_is_written()
     {
         Assert.SkipUnless(fixture.Available, "PostgreSQL is not available");
-        await using var store = fixture.CreateStore();
+        await using var store = fixture.CreateStore(checkReferences: true);
         await using var session = await store.OpenSessionAsync(Ct);
         var token = Code();
 
@@ -30,6 +32,18 @@ public sealed class ReadmeExampleTests(PostgresFixture fixture)
         // Written without a code, a unit gets the next one of its owner, after the greatest code stored there.
         var box = new Unit { Description = "Box", Owner = lens.Id, Factor = 10m };
         await session.InsertAsync(box, Ct);
+
+        // A reference is checked on a write where the store checks references: this one names a stored element.
+        // One that names no stored element is refused, and nothing is written.
+        var day = store.Local(2026, 3, 15);
+        await session.WriteAsync(new RegisterSet<Discount> { Records = { new Discount { Period = day, Nomenclature = lens, Percent = 10m } } }, Ct);
+        var missing = Guid.NewGuid();
+        await Assert.ThrowsAsync<InvalidOperationException>(
+            () => session.WriteAsync(new RegisterSet<Discount> { Records = { new Discount { Period = day, Nomenclature = missing, Percent = 5m } } }, Ct));
+
+        // What refers to an element: every register and catalog that holds its id in a reference, and how many rows.
+        var uses = await session.UsedByAsync<Nomenclature>(lens.Id, Ct);
+        var rejected = await session.RecordsAsync<Discount>(x => x.Nomenclature == missing, cancellationToken: Ct);
 
         // A set of elements goes in one statement, as a whole: one refused element refuses the set,
         // and CatalogWriteException names each of them with its reason. A parent is stored first.
@@ -79,6 +93,8 @@ public sealed class ReadmeExampleTests(PostgresFixture fixture)
         Assert.NotEqual(0L, lens.Version);
         Assert.NotNull(pcs);
         Assert.Equal("00002", box.Code);
+        Assert.Equal([("discounts", "Nomenclature", 1L)], uses.Select(use => (use.Name, use.Field, use.Count)).ToArray());
+        Assert.Empty(rejected);
         Assert.Equal([lens.Id], children.Select(element => element.Id));
         Assert.Equal([lens.Id], tree.Select(element => element.Id));
         Assert.Empty(services);

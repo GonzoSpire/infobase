@@ -1825,6 +1825,216 @@ public sealed class CatalogSqlBuilderTests
         Assert.DoesNotContain("predefined", store.Sql.RowRefusals(model.GetCatalog<Partner>(), Id).Text);
     }
 
+    // The empty reference as SQL writes it: a check lets it pass as it lets a NULL pass.
+    private const string NoElement = "'00000000-0000-0000-0000-000000000000'::uuid";
+
+    // The registers and the catalogs of the samples which hold references, and the catalogs they name.
+    private static InfobaseStore CreateReferenceStore(bool checkReferences = false) => new(options =>
+    {
+        options.WithConnectionString("Host=localhost")
+            .Register<Discount>()
+            .Register<PartnerStockMovement>()
+            .Catalog<Nomenclature>()
+            .Catalog<Partner>()
+            .Catalog<Currency>()
+            .Catalog<Deal>();
+
+        if (checkReferences)
+        {
+            options.WithReferenceChecks();
+        }
+    });
+
+    [Fact]
+    public void Without_the_check_a_requisite_which_is_a_reference_is_written_as_any_requisite()
+    {
+        using var store = CreateReferenceStore();
+
+        var statement = store.Sql.Insert(store.Model.GetCatalog<Deal>(), new Deal { Id = Id, Code = "00001", Description = "Big", Partner = Owner, Currency = null });
+
+        Assert.Equal($"""
+            INSERT INTO "cat"."deals" ("id", "code", "description", "deletion_mark", "partner", "currency")
+            VALUES
+                (@p0, @p1, @p2, false, @p3, @p4)
+            {Returning}
+            """, statement.Text);
+
+        // A reference goes to PostgreSQL as the id it holds, and a nullable one as that or as NULL.
+        Assert.Equal(new object?[] { Id, "00001", "Big", Owner, DBNull.Value }, statement.Parameters.Select(parameter => parameter.Value).ToArray());
+    }
+
+    [Fact]
+    public void Where_the_store_checks_references_an_insert_and_an_update_check_that_every_reference_names_a_stored_element()
+    {
+        using var store = CreateReferenceStore(checkReferences: true);
+        var element = new Deal { Id = Id, Code = "00001", Description = "Big", Partner = Owner, Currency = null, Version = Read };
+
+        var inserted = store.Sql.Insert(store.Model.GetCatalog<Deal>(), element);
+        var updated = store.Sql.Update(store.Model.GetCatalog<Deal>(), element);
+
+        // NULL and the empty reference name no element, and pass: a NULL where the requisite is nullable, the empty reference everywhere.
+        // A parameter is cast to an id: PostgreSQL cannot tell the type of a parameter which is NULL from a test for NULL.
+        Assert.Equal($"""
+            INSERT INTO "cat"."deals" ("id", "code", "description", "deletion_mark", "partner", "currency")
+            SELECT @p0, @p1, @p2, false, @p3, @p4
+            WHERE (@p3::uuid = {NoElement} OR EXISTS (SELECT 1 FROM "cat"."partners" WHERE "id" = @p3::uuid))
+              AND (@p4::uuid IS NULL OR @p4::uuid = {NoElement} OR EXISTS (SELECT 1 FROM "cat"."currencies" WHERE "id" = @p4::uuid))
+            {Returning}
+            """, inserted.Text);
+        Assert.Equal($"""
+            UPDATE "cat"."deals" AS "stored"
+            SET "code" = @p0, "description" = @p1, "partner" = @p2, "currency" = @p3
+            WHERE "stored"."id" = @p4
+              AND ("stored"."xmin"::text)::bigint = @p5
+              AND (@p2::uuid = {NoElement} OR EXISTS (SELECT 1 FROM "cat"."partners" WHERE "id" = @p2::uuid))
+              AND (@p3::uuid IS NULL OR @p3::uuid = {NoElement} OR EXISTS (SELECT 1 FROM "cat"."currencies" WHERE "id" = @p3::uuid))
+            {Returning}
+            """, updated.Text);
+        Assert.Equal(new object?[] { "00001", "Big", Owner, DBNull.Value, Id, Read }, updated.Parameters.Select(parameter => parameter.Value).ToArray());
+    }
+
+    [Fact]
+    public void The_reasons_of_a_refused_write_say_of_each_reference_whether_it_names_a_stored_element_where_the_store_checks_them()
+    {
+        using var plain = CreateReferenceStore();
+        using var checking = CreateReferenceStore(checkReferences: true);
+        var element = new Deal { Id = Id, Code = "00001", Partner = Owner, Currency = null, Version = Read };
+
+        var statement = checking.Sql.Refusals(checking.Model.GetCatalog<Deal>(), element);
+
+        Assert.Equal(
+            $"SELECT EXISTS (SELECT 1 FROM \"cat\".\"deals\" WHERE \"id\" = @p0) AS \"stored\", "
+            + "EXISTS (SELECT 1 FROM \"cat\".\"deals\" WHERE \"id\" = @p0 AND (\"xmin\"::text)::bigint = @p1) AS \"unchanged\", "
+            + $"(@p2::uuid = {NoElement} OR EXISTS (SELECT 1 FROM \"cat\".\"partners\" WHERE \"id\" = @p2::uuid)) AS \"partner_exists\", "
+            + $"(@p3::uuid IS NULL OR @p3::uuid = {NoElement} OR EXISTS (SELECT 1 FROM \"cat\".\"currencies\" WHERE \"id\" = @p3::uuid)) AS \"currency_exists\"",
+            statement.Text);
+        Assert.Equal(new object?[] { Id, Read, Owner, DBNull.Value }, statement.Parameters.Select(parameter => parameter.Value).ToArray());
+        Assert.DoesNotContain("_exists", plain.Sql.Refusals(plain.Model.GetCatalog<Deal>(), element).Text);
+    }
+
+    [Fact]
+    public void Where_the_store_checks_references_a_set_is_checked_for_every_reference_and_sent_as_the_ids_it_holds()
+    {
+        using var store = CreateReferenceStore(checkReferences: true);
+        var deals = new[]
+        {
+            new Deal { Id = Id, Code = "00001", Description = "Big", Partner = Owner, Currency = null },
+            new Deal { Id = Other, Code = "00002", Partner = Ref<Partner>.Empty, Currency = Guid.Empty },
+        };
+
+        var statement = store.Sql.InsertMany(store.Model.GetCatalog<Deal>(), deals);
+
+        Assert.Equal($"""
+            WITH "set" AS (
+                SELECT * FROM unnest(@p0, @p1, @p2, @p3, @p4) AS "source" ("id", "code", "description", "partner", "currency")
+            ),
+            "checked" AS (
+                SELECT "id", "code", "description", "partner", "currency", (
+                    NOT EXISTS (SELECT 1 FROM "cat"."deals" "stored" WHERE "stored"."id" = "set"."id")
+                    AND NOT EXISTS (SELECT 1 FROM "cat"."deals" "stored" WHERE "stored"."code" IS NOT DISTINCT FROM "set"."code")
+                    AND ("set"."partner" = {NoElement} OR EXISTS (SELECT 1 FROM "cat"."partners" WHERE "id" = "set"."partner"))
+                    AND ("set"."currency" IS NULL OR "set"."currency" = {NoElement} OR EXISTS (SELECT 1 FROM "cat"."currencies" WHERE "id" = "set"."currency"))
+                ) AS "ok"
+                FROM "set"
+            )
+            INSERT INTO "cat"."deals" ("id", "code", "description", "deletion_mark", "partner", "currency")
+            SELECT "id", "code", "description", false, "partner", "currency"
+            FROM "checked"
+            WHERE (SELECT bool_and("ok") FROM "checked")
+            RETURNING "id", ("xmin"::text)::bigint
+            """, statement.Text);
+
+        // A reference is an array of the ids it holds, and a nullable one a nullable array.
+        Assert.Equal(new[] { Owner, Guid.Empty }, (Guid[]?)statement.Parameters[3].Value);
+        Assert.Equal(new Guid?[] { null, Guid.Empty }, (Guid?[]?)statement.Parameters[4].Value);
+    }
+
+    [Fact]
+    public void An_update_of_a_set_is_checked_for_every_reference_too()
+    {
+        using var store = CreateReferenceStore(checkReferences: true);
+        var deals = new[]
+        {
+            new Deal { Id = Id, Code = "00001", Partner = Owner, Currency = null, Version = Read },
+            new Deal { Id = Other, Code = "00002", Partner = Owner, Currency = Guid.Empty, Version = Read },
+        };
+
+        var statement = store.Sql.UpdateMany(store.Model.GetCatalog<Deal>(), deals);
+
+        Assert.Contains(
+            "\n\"checked\" AS (\n"
+            + $"    SELECT \"id\", \"code\", \"description\", \"partner\", \"currency\", \"version\", (\n"
+            + $"        EXISTS (SELECT 1 FROM \"cat\".\"deals\" \"stored\" WHERE \"stored\".\"id\" = \"set\".\"id\" AND (\"stored\".\"xmin\"::text)::bigint = \"set\".\"version\")\n"
+            + $"        AND (\"set\".\"partner\" = {NoElement} OR EXISTS (SELECT 1 FROM \"cat\".\"partners\" WHERE \"id\" = \"set\".\"partner\"))\n"
+            + $"        AND (\"set\".\"currency\" IS NULL OR \"set\".\"currency\" = {NoElement} OR EXISTS (SELECT 1 FROM \"cat\".\"currencies\" WHERE \"id\" = \"set\".\"currency\"))\n"
+            + "        AND NOT EXISTS (SELECT 1 FROM \"cat\".\"deals\" \"stored\" WHERE \"stored\".\"code\" IS NOT DISTINCT FROM \"set\".\"code\" AND \"stored\".\"id\" <> \"set\".\"id\")\n",
+            statement.Text);
+        Assert.Equal(new[] { Read, Read }, (long[]?)statement.Parameters[5].Value);
+    }
+
+    [Fact]
+    public void The_reasons_of_a_refused_set_say_of_each_reference_whether_it_names_a_stored_element()
+    {
+        using var store = CreateReferenceStore(checkReferences: true);
+
+        var statement = store.Sql.Refusals(store.Model.GetCatalog<Deal>(), new[] { new Deal { Id = Id, Code = "00001", Partner = Owner } }, inserting: true);
+
+        Assert.Equal($"""
+            WITH "set" AS (
+                SELECT * FROM unnest(@p0, @p1, @p2, @p3) AS "source" ("id", "code", "partner", "currency")
+            )
+            SELECT "id",
+                ("set"."partner" = {NoElement} OR EXISTS (SELECT 1 FROM "cat"."partners" WHERE "id" = "set"."partner")) AS "partner_exists",
+                ("set"."currency" IS NULL OR "set"."currency" = {NoElement} OR EXISTS (SELECT 1 FROM "cat"."currencies" WHERE "id" = "set"."currency")) AS "currency_exists",
+                EXISTS (SELECT 1 FROM "cat"."deals" "stored" WHERE "stored"."id" = "set"."id") AS "id_taken",
+                EXISTS (SELECT 1 FROM "cat"."deals" "stored" WHERE "stored"."code" IS NOT DISTINCT FROM "set"."code") AS "code_taken"
+            FROM "set"
+            """, statement.Text);
+    }
+
+    [Fact]
+    public void What_refers_to_an_element_is_read_from_every_field_which_is_a_reference_to_it()
+    {
+        using var store = CreateReferenceStore();
+        var partner = Guid.NewGuid();
+
+        var statement = store.Sql.UsedBy<Partner>(partner);
+
+        Assert.Equal($"""
+            SELECT "use"."is_register", "use"."name", "use"."field", "use"."count"
+            FROM (
+                SELECT true AS "is_register", 'partner_stock' AS "name", 'Partner' AS "field", count(*) AS "count"
+                FROM "reg"."partner_stock" "stored" WHERE "stored"."partner" = @p0
+                UNION ALL
+                SELECT false AS "is_register", 'deals' AS "name", 'Partner' AS "field", count(*) AS "count"
+                FROM "cat"."deals" "stored" WHERE "stored"."partner" = @p0
+            ) AS "use"
+            WHERE @p0 <> {NoElement} AND "use"."count" > 0
+            ORDER BY "use"."name", "use"."is_register", "use"."field"
+            """, statement.Text);
+        Assert.Equal(new object?[] { partner }, statement.Parameters.Select(parameter => parameter.Value).ToArray());
+    }
+
+    [Fact]
+    public void A_catalog_nothing_refers_to_answers_no_row_and_the_empty_reference_is_referred_to_by_nothing()
+    {
+        using var store = new InfobaseStore(options => options
+            .WithConnectionString("Host=localhost")
+            .Catalog<Country>());
+
+        var statement = store.Sql.UsedBy<Country>(Guid.Empty);
+
+        Assert.Equal($"""
+            SELECT "use"."is_register", "use"."name", "use"."field", "use"."count"
+            FROM (
+                SELECT false AS "is_register", '' AS "name", '' AS "field", 0::bigint AS "count" WHERE false
+            ) AS "use"
+            WHERE @p0 <> {NoElement} AND "use"."count" > 0
+            ORDER BY "use"."name", "use"."is_register", "use"."field"
+            """, statement.Text);
+        Assert.Equal(Guid.Empty, statement.Parameters[0].Value);
+    }
+
     [Catalog("bare", DescriptionLength = 0)]
     private sealed class Bare : CatalogElement
     {

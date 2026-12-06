@@ -21,6 +21,7 @@ The first public version, 0.1.0. It holds the registers and the catalogs; docume
 - Conditions of the virtual tables are typed lambdas that become SQL with parameters: over the records before they are summed, and over the rows after it. A virtual table groups by all the dimensions, or by those a grouping names.
 - Catalogs: flat, hierarchical (groups and elements, or elements alone) and owned by another catalog; a code unique by its series; autonumbering of codes, as in 1C; predefined elements declared in the class; the deletion mark.
 - Elements: inserted, updated, moved under another parent with everything under them, deleted and marked, with the parent and the owner checked by the library and the version of the row kept, as the optimistic lock of 1C does; read by id, code, description, owner, parent, hierarchy, condition and the name of a predefined element, and every tree by a condition too; the four readers that answer several rows answer a page by an offset and a limit.
+- References: a dimension of a register and a requisite of an element can be typed to a catalog, `Ref<TElement>`. The store can check on a write that a reference names a stored element, and `UsedByAsync` answers what refers to an element.
 - Schema: a creation script and `EnsureCreated`, which writes too the predefined elements that are absent.
 - Tenants: a store can keep them. Every table starts with the tenant, which PostgreSQL fills from a setting of the transaction, and the row-level security of every table keeps the rows of tenants apart.
 
@@ -84,6 +85,16 @@ public sealed class Currency : CatalogElement
     [Predefined] public static Currency Usd => new() { Code = "USD", Description = "US dollar" };
     [Predefined] public static Currency Eur => new() { Code = "EUR", Description = "Euro" };
 }
+
+// A reference is typed to its catalog: Ref<Nomenclature> holds the id of an element of it.
+// A dimension and a requisite can be references; a resource cannot.
+[InformationRegister("discounts", Periodicity = RegisterPeriodicity.Day)]
+public sealed class Discount : InformationRecord
+{
+    [Dimension] public Ref<Nomenclature> Nomenclature { get; set; }
+    [Resource] public decimal Percent { get; set; }
+    [Requisite] public Ref<Currency>? Currency { get; set; }
+}
 ```
 
 The store is one object for the whole application. A session is a connection through which records are written and read.
@@ -91,8 +102,10 @@ The store is one object for the whole application. A session is a connection thr
 ```csharp
 await using var store = new InfobaseStore(options => options
     .WithConnectionString(connectionString)
+    .WithReferenceChecks()                     // a write is refused when a reference names no stored element
     .Register<Price>()
     .Register<StockMovement>()
+    .Register<Discount>()
     .Catalog<Nomenclature>()
     .Catalog<Unit>()
     .Catalog<Currency>());
@@ -166,6 +179,16 @@ await session.InsertAsync(new Unit { Code = "00001", Description = "pcs", Owner 
 var box = new Unit { Description = "Box", Owner = lens.Id, Factor = 10m };
 await session.InsertAsync(box);
 
+// A reference is checked on a write where the store checks references: this one names a stored element.
+// One that names no stored element is refused, and nothing is written.
+await session.WriteAsync(new RegisterSet<Discount>
+{
+    Records = { new Discount { Period = day, Nomenclature = lens, Percent = 10m } },
+});
+
+// What refers to an element: every register and catalog that holds its id in a reference, and how many rows.
+var uses = await session.UsedByAsync<Nomenclature>(lens.Id);
+
 // A set of elements goes in one statement, as a whole: one refused element refuses the set,
 // and CatalogWriteException names each of them with its reason. A parent is stored first.
 var filters = new Nomenclature { Description = "Filters", IsGroup = true };
@@ -215,7 +238,7 @@ SqlStatement statement = store.Sql.Balance<StockMovement>(moment, x => x.Warehou
 // statement.Text and statement.Parameters
 ```
 
-Supported field types: `Guid`, `string`, `bool`, `short`, `int`, `long`, `float`, `double`, `decimal`, `DateTimeOffset`, `DateTime`, `DateOnly`, and their nullable versions. An enumeration is one too: it is stored as its underlying integer, so that is `short`, `int` or `long`. An enumeration cannot be a resource: a resource is summed.
+Supported field types: `Guid`, `string`, `bool`, `short`, `int`, `long`, `float`, `double`, `decimal`, `DateTimeOffset`, `DateTime`, `DateOnly`, and their nullable versions. An enumeration is one too: it is stored as its underlying integer, so that is `short`, `int` or `long`. An enumeration cannot be a resource: a resource is summed. A reference to an element of a catalog is one too, `Ref<TElement>`, stored as a `uuid`: see [References](#references).
 
 A balance register can keep totals, so that a balance is not a sum over the whole history. Build them once, when the register gets its totals; from then on every write corrects them.
 
@@ -228,7 +251,7 @@ await session.RecalculateTotalsAsync<StockMovement>();
 
 ## Documentation
 
-The [Wiki](https://github.com/GonzoSpire/infobase/wiki) is the reference of the registers and the catalogs: [how a record class is declared and checked](https://github.com/GonzoSpire/infobase/wiki/Registers), [record sets](https://github.com/GonzoSpire/infobase/wiki/Record-Sets), [every virtual table and the rows it answers](https://github.com/GonzoSpire/infobase/wiki/Virtual-Tables), [time and periodicity](https://github.com/GonzoSpire/infobase/wiki/Time-and-Periodicity), [conditions](https://github.com/GonzoSpire/infobase/wiki/Conditions), [totals](https://github.com/GonzoSpire/infobase/wiki/Totals), [catalogs: hierarchy, owners, codes and elements](https://github.com/GonzoSpire/infobase/wiki/Catalogs) and [storage](https://github.com/GonzoSpire/infobase/wiki/Storage). This README stays the overview.
+The [Wiki](https://github.com/GonzoSpire/infobase/wiki) is the reference of the registers and the catalogs: [how a record class is declared and checked](https://github.com/GonzoSpire/infobase/wiki/Registers), [record sets](https://github.com/GonzoSpire/infobase/wiki/Record-Sets), [every virtual table and the rows it answers](https://github.com/GonzoSpire/infobase/wiki/Virtual-Tables), [time and periodicity](https://github.com/GonzoSpire/infobase/wiki/Time-and-Periodicity), [conditions](https://github.com/GonzoSpire/infobase/wiki/Conditions), [totals](https://github.com/GonzoSpire/infobase/wiki/Totals), [catalogs: hierarchy, owners, codes and elements](https://github.com/GonzoSpire/infobase/wiki/Catalogs), [references to an element](https://github.com/GonzoSpire/infobase/wiki/Catalogs#references) and [storage](https://github.com/GonzoSpire/infobase/wiki/Storage). This README stays the overview.
 
 ## Semantics
 
@@ -278,7 +301,19 @@ A catalog is an element class marked with `[Catalog]`. Its standard attributes a
 - Readers answer in the order of the catalog: by code, else by description, else by id. `SelectInHierarchyAsync` answers in depth first, a parent before its children, and `SelectByParentAsync`, `SelectByOwnerAsync` and `SelectInHierarchyAsync` take a condition, as `SelectAsync` does.
 - The same four readers answer a page: `offset` rows are left out and at most `limit` are answered, after the condition, in the order of the catalog. Without a `limit` every row is answered from the offset, so a last page is one with fewer rows than its limit; no reader counts the rows. A page is a place in the order, not a set of elements: an element written before that place makes a row repeat on the page read next. Pages read in one transaction of the `RepeatableRead` isolation level see one snapshot, as PostgreSQL keeps one for the whole transaction.
 - A standard attribute the catalog does not store is left out of a write, as `Period` of a register without periodicity.
+- A requisite can be a reference to an element of another catalog: see [References](#references).
 - `ColumnName` of a requisite cannot be the name of a standard column, stored by the catalog or not, nor `path`, `visited` or `trail`, which the reader of a hierarchy gives to columns of its own.
+
+## References
+
+A dimension of a register and a requisite of an element can be a reference to an element of a catalog. Its type is `Ref<TElement>`, with the element class of that catalog, so the library knows which catalog a field names. The column is a `uuid`, as it is for a `Guid`. The catalog must be in the store: one that is not is refused when the store is built. A resource cannot be a reference, since a resource is summed. The parent and the owner of an element are not references: the library always checks them.
+
+- `Ref<TElement>` holds the id of the element. It comes from a `Guid` or from an element: `Nomenclature = lens` stores `lens.Id`. `Ref<TElement>.Empty` is the empty reference, the one a `Guid.Empty` gives. The empty reference and a NULL name no element.
+- The check is a setting of the store, `WithReferenceChecks()`, and it is off by default. With it off, a reference is a `Guid` to the library, and no statement changes. With it on, a write is refused when a reference names an element that is not stored. A record set is refused with an `InvalidOperationException` before anything is written, so the records and the totals stay as they were. An element is refused by its insert or its update, with the reason as for a missing parent; a set of elements is refused as a whole, with `CatalogWriteException`. The elements of a set do not refer to one another.
+- `UsedByAsync<TElement>(id)` answers what refers to an element: one `ElementUse` for every field of a register or of a catalog that holds its id, with the number of records or of elements. It answers with the check off too, and after a delete, since the references stay. The empty reference is referred to by nothing.
+- `DeleteAsync` does not look at what refers to an element, as a delete from code does not in 1C:Enterprise. Ask `UsedByAsync` where the application wants to refuse it.
+- A condition compares a reference with a `Guid`, with an element or with a reference: `x => x.Nomenclature == lens.Id`. `x => ids.Contains(x.Nomenclature)` takes a `Ref<TElement>[]`.
+- No index stands on a column that holds a reference: `UsedByAsync` reads every table that has one.
 
 ## Totals
 
@@ -352,7 +387,7 @@ await transaction.CommitAsync();
 - No documents: a recorder is a `Guid`, and the application stores the document behind it itself. There is no accounting register and no calculation register either.
 - A catalog has no tabular sections. A predefined element is told by the name of its declaration, not by a reference fixed in the metadata, and a declaration writes what is absent alone: it changes nothing of an element that is stored, where 1C:Enterprise can update its predefined data from the configuration. A code is a string of variable length; there is no numeric code and no fixed length. The autonumbering counts only the codes of its own form, the prefix and a number in all the remaining digits, where 1C:Enterprise increases the right numeric part of any greatest code. A catalog has one owner, and the elements of a set do not refer to one another: a group is written before what goes under it.
 - Every requisite of a catalog belongs to every element of it: there are no requisites that belong to one type of item alone, as the additional attributes by a kind of item in 1C:Enterprise configurations do. Which requisites an element fills is the application's business, and an element that has no use for one leaves it empty. In 1C:Enterprise those attributes are made by the Properties subsystem of the standard library, not by the platform.
-- The parent and the owner of an element are checked by the library alone: the tables have no foreign keys, and the application's own SQL can write what the library refuses. Nothing checks the references to an element from a register or from another element: a dimension is a `Guid`, and a deleted element leaves them as they are. In 1C:Enterprise the deletion of marked objects checks where an object is used.
+- The parent and the owner of an element, and a reference where the store checks them, are checked by the library alone: the tables have no foreign keys, and the application's own SQL can write what the library refuses. A reference is typed to its catalog and is checked on a write when the application turns the check on; a `Guid` is never checked. A delete does not look at what refers to an element, as a delete from code does not in 1C:Enterprise: the references stay, and `UsedByAsync` answers them, for the application to decide. In 1C:Enterprise the deletion of the marked objects checks where an object is used.
 - The owner of an element cannot change while something under it has another owner: what is under a parent has the owner of the parent, and 1C:Enterprise does not carry a new owner down to what is under it. Move what is under it out first.
 - There is no pessimistic lock of an element, no lock of a form: the version is checked by a write alone. An application that needs one holds a transaction with `SELECT … FOR UPDATE`.
 - A condition is a lambda over the fields of the record, and a `having` a lambda over the columns of a virtual table. There is no query language and no joins.
@@ -396,5 +431,5 @@ The [Wiki](#documentation) is a repository of its own, `infobase.wiki`.
 
 1. An extension for `Microsoft.Extensions.DependencyInjection`.
 2. Documents: a recorder refers to a stored document, and a document is written together with the records it puts in the registers, in one transaction.
-3. The rest of the catalogs: a code of a fixed length, references to an element and tabular sections.
+3. The rest of the catalogs: a code of a fixed length and tabular sections.
 4. Queries over the virtual tables, joined with catalogs and grouped as the application asks.

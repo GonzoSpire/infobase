@@ -117,8 +117,22 @@ internal static class Materializer
             return reader => Enum.ToObject(type, readInteger(reader)!);
         }
 
+        if (ReferenceType.ElementOf(type) is not null)
+        {
+            // The column holds the id of the element the reference names.
+            var reader = Expression.Parameter(typeof(DbDataReader), "reader");
+            var constructor = type.GetConstructor([typeof(Guid)])!;
+            var getId = typeof(DbDataReader).GetMethod(nameof(DbDataReader.GetGuid), [typeof(int)])!;
+            return Expression.Lambda<Func<DbDataReader, object?>>(
+                    Expression.Convert(
+                        Expression.New(constructor, Expression.Call(reader, getId, Expression.Constant(ordinal))),
+                        typeof(object)),
+                    reader)
+                .Compile();
+        }
+
         return type == typeof(Guid) ? reader => reader.GetGuid(ordinal)
-        : type == typeof(string) ? reader => reader.GetString(ordinal)
+            : type == typeof(string) ? reader => reader.GetString(ordinal)
         : type == typeof(bool) ? reader => reader.GetBoolean(ordinal)
         : type == typeof(short) ? reader => reader.GetInt16(ordinal)
         : type == typeof(int) ? reader => reader.GetInt32(ordinal)

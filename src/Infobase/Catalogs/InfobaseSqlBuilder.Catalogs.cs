@@ -24,6 +24,9 @@ public sealed partial class InfobaseSqlBuilder
     // A set is written as a whole or not at all: every write of a set stands on this, so that no error of the database aborts the transaction of the caller.
     private const string AllOrNothing = "(SELECT bool_and(\"ok\") FROM \"checked\")";
 
+    // The empty reference names no element, and passes a check as a NULL does.
+    private const string EmptyReference = "'00000000-0000-0000-0000-000000000000'::uuid";
+
     /// <summary>One column of the rows of a set: its name, the type of the elements of its array and the value of every row.</summary>
     private sealed record SetColumn(string Name, Type ElementType, object?[] Values);
 
@@ -470,6 +473,7 @@ public sealed partial class InfobaseSqlBuilder
         var values = string.Join(", ", columns.Select(Value));
         var insert = $"INSERT INTO {catalog.QuotedTableName} ({QuoteColumns(columns)})";
         var checks = ReferenceChecks(catalog, element, parameters);
+        checks.AddRange(RequisiteChecks(catalog, field => parameters[field.ColumnName] + AsUuid));
         if (checks.Count == 0)
         {
             sql.Append($"{insert}\nVALUES\n    ({values})\nRETURNING {RowVersion}");
@@ -536,6 +540,7 @@ public sealed partial class InfobaseSqlBuilder
         }
 
         conditions.AddRange(ReferenceChecks(catalog, element, parameters));
+        conditions.AddRange(RequisiteChecks(catalog, field => parameters[field.ColumnName] + AsUuid));
         if (catalog.IsOwned && catalog.IsHierarchical)
         {
             // What is under the element keeps its owner: under a parent of another owner it could not be written.
@@ -594,6 +599,54 @@ public sealed partial class InfobaseSqlBuilder
         }
 
         return checks;
+    }
+
+    /// <summary>
+    /// The conditions that a requisite which is a reference names a stored element of its catalog.
+    /// They stand in the statement where the store checks references, as the checks of the parent
+    /// and the owner do. NULL and the empty reference name no element, and pass.
+    /// </summary>
+    /// <param name="catalog">The catalog of the element.</param>
+    /// <param name="value">The SQL of the value of a requisite in the statement: a parameter, or a column of the rows of a set.</param>
+    private IEnumerable<string> RequisiteChecks(CatalogDefinition catalog, Func<CatalogField, string> value)
+    {
+        if (!_checkReferences)
+        {
+            return [];
+        }
+
+        return ReferencesOf(catalog).Select(field => RequisiteIsStored(field, value(field)));
+    }
+
+    // The requisites of a catalog which are references, in the order of the element class.
+    private static IEnumerable<CatalogField> ReferencesOf(CatalogDefinition catalog) =>
+        catalog.Requisites.Where(field => field.Reference is not null);
+
+    // The value of a requisite in the rows of a set.
+    private static string OfSet(CatalogField field) => $"\"set\".{field.QuotedColumnName}";
+
+    // What gives a parameter the type of an id: a parameter whose value is NULL has no type of its own, and PostgreSQL cannot tell it from a test for NULL.
+    private const string AsUuid = "::uuid";
+
+    // Whether a value names a stored element of the catalog a requisite refers to, or no element at all: NULL and the empty reference pass.
+    private string RequisiteIsStored(CatalogField field, string value)
+    {
+        var noValue = Nullable.GetUnderlyingType(field.ClrType) is not null ? $"{value} IS NULL OR " : string.Empty;
+        return $"({noValue}{value} = {EmptyReference} OR EXISTS (SELECT 1 FROM {_model.GetCatalog(field.Reference!).QuotedTableName} WHERE \"id\" = {value}))";
+    }
+
+    // The flags that say whether each requisite which is a reference names a stored element, one per requisite, where the store checks references.
+    private void AddReferenceFlags(List<string> flags, CatalogDefinition catalog, Func<CatalogField, string> value)
+    {
+        if (!_checkReferences)
+        {
+            return;
+        }
+
+        foreach (var field in ReferencesOf(catalog))
+        {
+            flags.Add($"{RequisiteIsStored(field, value(field))} AS \"{field.ColumnName}_exists\"");
+        }
     }
 
     // The parent of an element is a stored row, a group where only a group can stand above, and in an owned catalog has the owner of the element.
@@ -877,7 +930,43 @@ public sealed partial class InfobaseSqlBuilder
             }
         }
 
+        AddReferenceFlags(columns, catalog, field => sql.Param(Stored(catalog, element, field.ColumnName)) + AsUuid);
+
         sql.Append("SELECT ").Append(string.Join(", ", columns));
+        return sql.Build();
+    }
+
+    /// <summary>
+    /// What refers to an element of the catalog: for every field of a register and of a catalog
+    /// which is a reference to it, how many records or elements hold its id in that field. One
+    /// row per field that holds at least one of them; nothing refers through the other fields.
+    /// In a store that keeps tenants the policy of every table leaves the rows of the other tenants out.
+    /// </summary>
+    /// <typeparam name="T">Element class of the catalog.</typeparam>
+    /// <param name="id">The id of the element.</param>
+    public SqlStatement UsedBy<T>(Guid id)
+        where T : CatalogElement => UsedBy(_model.GetCatalog<T>(), id);
+
+    private SqlStatement UsedBy(CatalogDefinition catalog, Guid id)
+    {
+        var sql = new SqlText();
+        var parameter = sql.Param(id);
+        var element = catalog.ElementType;
+        var uses = _model.Registers
+            .SelectMany(register => register.Fields.Where(field => field.Reference == element), (register, field) => (Register: true, register.Name, field.PropertyName, Table: register.QuotedTableName, field.ColumnName))
+            .Concat(_model.Catalogs.SelectMany(other => other.Requisites.Where(field => field.Reference == element),
+                (other, field) => (Register: false, other.Name, field.PropertyName, Table: other.QuotedTableName, field.ColumnName)))
+            .ToList();
+
+        // Nothing in the store refers to the catalog: the statement keeps the shape of the answer and says no row.
+        var none = $"SELECT false AS \"is_register\", '' AS \"name\", '' AS \"field\", 0::bigint AS \"count\" WHERE false";
+        var branches = uses.Count == 0 ? none : string.Join("\n    UNION ALL\n    ", uses.Select(use =>
+            $"SELECT {(use.Register ? "true" : "false")} AS \"is_register\", '{use.Name}' AS \"name\", '{use.PropertyName}' AS \"field\", "
+            + $"count(*) AS \"count\"\n    FROM {use.Table} \"stored\" WHERE \"stored\".{Naming.Quote(use.ColumnName)} = {parameter}"));
+        sql.Append("SELECT \"use\".\"is_register\", \"use\".\"name\", \"use\".\"field\", \"use\".\"count\"\nFROM (\n    ")
+            .Append(branches)
+            .Append($"\n) AS \"use\"\nWHERE {parameter} <> {EmptyReference} AND \"use\".\"count\" > 0\n")
+            .Append("ORDER BY \"use\".\"name\", \"use\".\"is_register\", \"use\".\"field\"");
         return sql.Build();
     }
 
@@ -1016,6 +1105,8 @@ public sealed partial class InfobaseSqlBuilder
             checks.Add(OwnerExists(catalog));
         }
 
+        checks.AddRange(RequisiteChecks(catalog, OfSet));
+
         // Every column of the table is written, the mark as false: an element is never inserted marked.
         var values = catalog.Columns.Select(column => column == "deletion_mark" ? "false" : Naming.Quote(column));
         sql.Append("WITH ").Append(SetCte(sql, ColumnsOf(catalog, elements, columns))).Append(",\n")
@@ -1091,6 +1182,8 @@ public sealed partial class InfobaseSqlBuilder
                 checks.Add($"NOT {ChildrenOfAnotherOwner(catalog)}");
             }
         }
+
+        checks.AddRange(RequisiteChecks(catalog, OfSet));
 
         if (CodeTaken(catalog, updating: true) is { } code)
         {
@@ -1186,6 +1279,12 @@ public sealed partial class InfobaseSqlBuilder
             columns.Add("code");
         }
 
+        if (_checkReferences)
+        {
+            // The flags of the references read the value of each requisite in the rows of the set.
+            columns.AddRange(ReferencesOf(catalog).Select(field => field.ColumnName));
+        }
+
         sql.Append("WITH ");
         if (!inserting && catalog.IsHierarchical)
         {
@@ -1241,6 +1340,8 @@ public sealed partial class InfobaseSqlBuilder
         {
             flags.Add($"{CycleInSet} AS \"cycle\"");
         }
+
+        AddReferenceFlags(flags, catalog, OfSet);
 
         if (inserting)
         {
@@ -1468,7 +1569,7 @@ public sealed partial class InfobaseSqlBuilder
         new("version", typeof(long), rows.Select(row => (object?)row.Version).ToArray()),
     ];
 
-    // The type of the elements of the array of a column: what the property declares, an enumeration as its underlying integer.
+    // The type of the elements of the array of a column: what the property declares, an enumeration as its underlying integer, a reference as the id it holds.
     private static Type ArrayType(CatalogDefinition catalog, string column) => column switch
     {
         "id" => typeof(Guid),
@@ -1480,10 +1581,13 @@ public sealed partial class InfobaseSqlBuilder
         _ => StoredType(catalog.Requisites.First(field => field.ColumnName == column).ClrType),
     };
 
+    // A requisite is sent as PostgreSQL stores it: an enumeration as its underlying integer, a reference as the id it holds, and a nullable one in a nullable array.
     private static Type StoredType(Type clrType)
     {
         var declared = Nullable.GetUnderlyingType(clrType) ?? clrType;
-        var stored = declared.IsEnum ? Enum.GetUnderlyingType(declared) : declared;
+        var stored = declared.IsEnum
+            ? Enum.GetUnderlyingType(declared)
+            : ReferenceType.ElementOf(declared) is not null ? typeof(Guid) : declared;
         return clrType != declared && stored.IsValueType ? typeof(Nullable<>).MakeGenericType(stored) : stored;
     }
 

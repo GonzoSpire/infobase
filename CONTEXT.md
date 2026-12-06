@@ -140,7 +140,7 @@ The `Version` of an element: what tells the element as it was read from the same
 `MoveAsync`: the giving of another parent to an element of a hierarchical catalog, or of the root. The element alone is written, by its id, and everything under it goes with it without a write of its own, as in 1C:Enterprise: what is under it keeps its parent and the version of its row. Nothing else of the element is written, and the code of the element stays as it is.
 
 **Set of elements**:
-The elements of one catalog written, updated or deleted in one call, `InsertManyAsync`, `UpdateManyAsync` or `DeleteManyAsync`: one statement, and written as a whole. One element refused refuses the set, and nothing is written. The elements of a set do not refer to one another: the parent of an element of a set is stored before the set is written.
+The elements of one catalog written, updated or deleted in one call, `InsertManyAsync`, `UpdateManyAsync` or `DeleteManyAsync`: one statement, and written as a whole. One element refused refuses the set, and nothing is written. The elements of a set do not refer to one another: the parent of an element of a set is stored before the set is written, and so is an element that a reference of the set names.
 _Avoid_: Batch, bulk write
 
 **Refused element**:
@@ -151,3 +151,20 @@ A part of the rows a reader of a catalog answers, asked by an offset and a limit
 
 **Offset, limit**:
 The two numbers a page is asked by. The offset says how many rows are left out before the first one answered, zero by default; the limit says how many are answered at most, and null, the default, answers every row. A negative one is refused before the database is touched.
+
+### References
+
+**Reference**:
+A field of a record class or of an element class whose type is `Ref<TElement>`, with the element class of a catalog of the store: it names an element of that catalog, by its id. A dimension and a requisite can be a reference, and a resource cannot. The parent and the owner of an element are not references: the library always checks them. A property of the type `Guid` is not a reference either, and nothing checks it.
+_Avoid_: Foreign key, link, pointer
+
+**Empty reference**:
+A reference that names no element: `Ref<TElement>.Empty`, which a `Guid.Empty` gives, and a NULL. It passes the check of references, and no element is referred to through it.
+
+**Check of references**:
+The setting of the store, `WithReferenceChecks`: a write is refused when a reference names an element that is not stored. It is off by default, and then a reference is a `Guid` to the library and no statement changes. A delete never looks at what refers to an element, with the check on or off.
+_Avoid_: Foreign key, integrity constraint, cascade
+
+**Use**:
+A field of a register or of a catalog that holds the id of an element: the element is used through it. `UsedByAsync` answers one use per field that holds the id of the element, with how many records or elements, as `FindByRef` does in 1C:Enterprise.
+_Avoid_: Dependency, usage record

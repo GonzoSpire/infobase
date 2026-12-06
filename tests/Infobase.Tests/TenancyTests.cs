@@ -386,6 +386,44 @@ public sealed class TenancyTests
         + "END\n"
         + "$infobase$;\n";
 
+    [Fact]
+    public void The_references_are_read_and_what_refers_to_an_element_is_read_without_naming_the_tenant()
+    {
+        using var plain = ReferenceStore(checkReferences: true, tenants: false);
+        using var tenanted = ReferenceStore(checkReferences: true, tenants: true);
+        var id = Guid.NewGuid();
+
+        // The policy of every table leaves the rows of the other tenants out: a tenant sees its own elements behind a reference, and its own rows that refer.
+        Assert.Equal(plain.Sql.UsedBy<Partner>(id).Text, tenanted.Sql.UsedBy<Partner>(id).Text);
+        Assert.Equal(
+            plain.Sql.MissingReferences(plain.Model.Get<Discount>().Dimensions[0], [id]).Text,
+            tenanted.Sql.MissingReferences(tenanted.Model.Get<Discount>().Dimensions[0], [id]).Text);
+        Assert.Equal(
+            plain.Sql.Refusals(plain.Model.GetCatalog<Deal>(), new Deal { Id = id, Partner = id, Version = 1 }).Text,
+            tenanted.Sql.Refusals(tenanted.Model.GetCatalog<Deal>(), new Deal { Id = id, Partner = id, Version = 1 }).Text);
+    }
+
+    private static InfobaseStore ReferenceStore(bool checkReferences, bool tenants) => new(options =>
+    {
+        options.WithConnectionString("Host=localhost")
+            .Register<Discount>()
+            .Register<PartnerStockMovement>()
+            .Catalog<Nomenclature>()
+            .Catalog<Partner>()
+            .Catalog<Currency>()
+            .Catalog<Deal>();
+
+        if (tenants)
+        {
+            options.WithTenancy();
+        }
+
+        if (checkReferences)
+        {
+            options.WithReferenceChecks();
+        }
+    });
+
     [InformationRegister("dimension_in_column_of_tenant")]
     private sealed class DimensionInColumnOfTenant : InformationRecord
     {

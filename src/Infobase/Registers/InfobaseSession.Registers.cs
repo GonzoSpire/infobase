@@ -16,12 +16,15 @@ public sealed partial class InfobaseSession
     /// recorder first; a register with independent write mode replaces the stored records with
     /// the keys of the written ones, and those matching the filter of the set. A register that
     /// keeps totals gets them corrected by the difference between the records of the set and the
-    /// records they replace.
+    /// records they replace. In a store that checks references, the references of the set are read
+    /// before anything is written, and the set is refused while one names no stored element.
     /// </summary>
     /// <exception cref="InvalidOperationException">
     /// The set cannot be written: a register subordinate to a recorder has no <c>Recorder</c>, an
     /// independent register has one, two records share one key, or a dimension of a record is null
     /// where the register has independent write mode or keeps totals. Nothing reaches the database.
+    /// Or, in a store that checks references, a reference of a record names no stored element of
+    /// its catalog: nothing is written, in the transaction of the caller too.
     /// </exception>
     public async Task WriteAsync<T>(RegisterSet<T> set, CancellationToken cancellationToken = default)
         where T : InformationRecord
@@ -257,6 +260,8 @@ public sealed partial class InfobaseSession
     private async Task WriteCoreAsync<T>(RegisterDefinition register, RegisterSet<T> set, CancellationToken cancellationToken)
         where T : InformationRecord
     {
+        await RequireStoredReferencesAsync(register, set, cancellationToken);
+
         if (register.HasTotals)
         {
             await WriteWithTotalsAsync(register, set, cancellationToken);
@@ -264,6 +269,64 @@ public sealed partial class InfobaseSession
         }
 
         await WriteMovementsAsync(register, set, cancellationToken);
+    }
+
+    /// <summary>
+    /// In a store that checks references, reads before anything is written that every reference of
+    /// the set names a stored element of its catalog. The read comes first: a write is several
+    /// statements, and a refusal after the first of them would leave a register without the records
+    /// the write replaces, and the totals of a register that keeps them wrong.
+    /// </summary>
+    /// <exception cref="InvalidOperationException">
+    /// A reference of a record names no stored element. Nothing is written, in the transaction of the caller too.
+    /// </exception>
+    private async Task RequireStoredReferencesAsync<T>(RegisterDefinition register, RegisterSet<T> set, CancellationToken cancellationToken)
+        where T : InformationRecord
+    {
+        if (!_store.ChecksReferences)
+        {
+            return;
+        }
+
+        foreach (var field in register.Fields.Where(field => field.Reference is not null))
+        {
+            var ids = new HashSet<Guid>();
+            foreach (var record in set.Records)
+            {
+                // NULL and the empty reference name no element: nothing is looked for behind them.
+                if (ReferenceType.IdOf(field.Property.GetValue(record)) is { } id && id != Guid.Empty)
+                {
+                    ids.Add(id);
+                }
+            }
+
+            if (ids.Count == 0)
+            {
+                continue;
+            }
+
+            var missing = await ReadIdsAsync(_store.Sql.MissingReferences(field, [.. ids]), cancellationToken);
+            if (missing.Count > 0)
+            {
+                throw new InvalidOperationException(ReferencesNotStored(register, field, [.. missing]));
+            }
+        }
+    }
+
+    // How many elements a sentence names that name no stored one: the rest are the same refusal over again.
+    private const int IdsInASentence = 10;
+
+    private string ReferencesNotStored(RegisterDefinition register, RegisterField field, IReadOnlyList<Guid> missing)
+    {
+        var catalog = _store.Model.GetCatalog(field.Reference!);
+        var role = field.Kind.ToString().ToLowerInvariant();
+        var named = missing.Order().ToList();
+        var head = $"Nothing was written to the register '{register.Name}': the {role} '{field.PropertyName}' of its records names ";
+        return named.Count == 1
+            ? head + $"the element '{named[0]}' of the catalog '{catalog.Name}', which is not stored."
+            : head + $"{named.Count} elements of the catalog '{catalog.Name}' which are not stored: "
+                + string.Join(", ", named.Take(IdsInASentence).Select(id => $"'{id}'"))
+                + (named.Count > IdsInASentence ? $" and {named.Count - IdsInASentence} more." : ".");
     }
 
     /// <summary>Writes the movements of a set: the records of its recorder or of its filter go, then the records of the set come.</summary>

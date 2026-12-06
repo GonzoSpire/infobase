@@ -29,7 +29,8 @@ public sealed class InfobaseStore : IDisposable, IAsyncDisposable
         Model = options.Model.Build(options.Tenancy);
         TimeZone = options.TimeZone;
         Tenancy = Model.Tenancy;
-        Sql = new InfobaseSqlBuilder(Model, TimeZone, Tenancy);
+        ChecksReferences = options.ReferenceChecks;
+        Sql = new InfobaseSqlBuilder(Model, TimeZone, Tenancy, ChecksReferences);
         _dataSource = options.DataSource ?? new NpgsqlDataSourceBuilder(options.ConnectionString!).Build();
         _ownsDataSource = options.DataSource is null;
     }
@@ -45,6 +46,12 @@ public sealed class InfobaseStore : IDisposable, IAsyncDisposable
 
     /// <summary>The SQL of the registers, of the virtual tables and of the catalogs.</summary>
     public InfobaseSqlBuilder Sql { get; }
+
+    /// <summary>
+    /// Whether the store checks the references of what it writes, as <c>WithReferenceChecks</c>
+    /// asks: the session reads the references of a set of records before it writes.
+    /// </summary>
+    internal bool ChecksReferences { get; }
 
     /// <summary>
     /// Creates the schemas and the tables of the registers and the catalogs where they do not exist

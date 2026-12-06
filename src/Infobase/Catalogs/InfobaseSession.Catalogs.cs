@@ -21,7 +21,9 @@ public sealed partial class InfobaseSession
     /// its declaration, by <see cref="WritePredefinedAsync"/>. The statement itself checks the
     /// parent and the owner of the element, so nothing is written when the parent is missing,
     /// is no group where only a group can stand above, is of another owner, is the element
-    /// itself or below it, or when the owner is missing.
+    /// itself or below it, or when the owner is missing. In a store that checks references a
+    /// requisite which is a reference is checked the same way: nothing is written while it names
+    /// no stored element of its catalog.
     /// </summary>
     /// <typeparam name="T">Element class of the catalog.</typeparam>
     /// <param name="element">The element to insert. Its standard attributes the catalog does not store are left out.</param>
@@ -29,8 +31,9 @@ public sealed partial class InfobaseSession
     /// <exception cref="InvalidOperationException">
     /// Nothing is written: the catalog has a code and the code of an element is empty or too
     /// long, the description is too long, an owned catalog has an element without an owner, the
-    /// id is already stored, the code is not unique, or the parent or the owner cannot stand
-    /// above the element. The prefix of the code leaves no digit or no number is left under it.
+    /// id is already stored, the code is not unique, the parent or the owner cannot stand
+    /// above the element, or a requisite which is a reference names no stored element. The
+    /// prefix of the code leaves no digit or no number is left under it.
     /// The element is to be numbered in a transaction of another isolation level than ReadCommitted.
     /// </exception>
     public async Task InsertAsync<T>(T element, CancellationToken cancellationToken = default)
@@ -72,7 +75,8 @@ public sealed partial class InfobaseSession
     /// number in all the remaining digits. The statement checks the parent and the owner of
     /// every element, as an insert of one element does, and that no id and no code of the set
     /// is stored already. The elements of a set do not refer to one another: the parent of an
-    /// element of the set is stored before the set is written.
+    /// element of the set is stored before the set is written, and so is an element a requisite
+    /// of the set refers to, in a store that checks references.
     /// </summary>
     /// <typeparam name="T">Element class of the catalog.</typeparam>
     /// <param name="elements">
@@ -84,8 +88,8 @@ public sealed partial class InfobaseSession
     /// Nothing is written: an element cannot be written, as <see cref="InsertAsync{T}"/> refuses
     /// one; two elements of the set share an id or a code; the parent of an element is in the
     /// set; no number is left for an element under its prefix; or the statement refused an
-    /// element, by a check of the parent or of the owner or by an id or a code that is stored
-    /// already. The exception names every element refused with its reason.
+    /// element, by a check of the parent, of the owner or of a reference, or by an id or a code
+    /// that is stored already. The exception names every element refused with its reason.
     /// </exception>
     /// <exception cref="InvalidOperationException">
     /// The set has an element to be numbered and the transaction of the session is of another
@@ -142,7 +146,8 @@ public sealed partial class InfobaseSession
     /// predefined. The element carries the version it was read with, and nothing is written when
     /// the stored element is of another version: it was changed by another session, and the
     /// element is to be read again. The version of the written row is set on the object after
-    /// it. The statement itself checks the parent and the owner as an insert does.
+    /// it. The statement itself checks the parent and the owner as an insert does, and, in a
+    /// store that checks references, that every requisite which is a reference names a stored element.
     /// </summary>
     /// <typeparam name="T">Element class of the catalog.</typeparam>
     /// <param name="element">The element as it is to be stored, as it was read. Its standard attributes the catalog does not store are left out.</param>
@@ -151,8 +156,8 @@ public sealed partial class InfobaseSession
     /// Nothing is written: the element has no version, as it was not read, the element is not
     /// stored or was changed since it was read, its kind would change, its code is empty or too
     /// long, its description is too long, its owner would change while elements or groups of
-    /// another owner are under it, the code is not unique, or the parent or the owner cannot
-    /// stand above it.
+    /// another owner are under it, the code is not unique, the parent or the owner cannot
+    /// stand above it, or a requisite which is a reference names no stored element.
     /// </exception>
     public async Task UpdateAsync<T>(T element, CancellationToken cancellationToken = default)
         where T : CatalogElement
@@ -190,7 +195,8 @@ public sealed partial class InfobaseSession
     /// update of one element does, and the parent of each against the tree as the set would
     /// leave it: two moves that pass alone can make a cycle together. The elements of a set do
     /// not refer to one another: the parent of an element of the set is stored before the set
-    /// is written.
+    /// is written, and a reference of an element of the set names no element of the set, in a
+    /// store that checks references.
     /// </summary>
     /// <typeparam name="T">Element class of the catalog.</typeparam>
     /// <param name="elements">The elements as they are to be stored, as they were read. An empty set writes nothing and does not touch the database.</param>
@@ -253,9 +259,10 @@ public sealed partial class InfobaseSession
     /// groups under it is not deleted, as in 1C:Enterprise. The elements of the catalogs the
     /// catalog owns go with it, and of those they own. A predefined element is never deleted,
     /// and neither is an element that owns one in the catalogs it owns. What refers to the
-    /// element elsewhere, a dimension of a register or a requisite of another element, is not
-    /// looked at. A version other than zero makes the delete refuse the element when the stored
-    /// one is of another version, as an update does.
+    /// element elsewhere is not looked at, as a deletion in the code of 1C:Enterprise does not:
+    /// <see cref="UsedByAsync{T}(Guid, CancellationToken)"/> answers what refers to an element,
+    /// and the application decides whether to delete it. A version other than zero makes the
+    /// delete refuse the element when the stored one is of another version, as an update does.
     /// </summary>
     /// <typeparam name="T">Element class of the catalog.</typeparam>
     /// <param name="id">Id of the element.</param>
@@ -679,6 +686,22 @@ public sealed partial class InfobaseSession
         CancellationToken cancellationToken = default)
         where T : CatalogElement =>
         QueryAsync<T>(_store.Sql.SelectInHierarchy<T>(parent, condition, offset, limit), cancellationToken);
+
+    /// <summary>
+    /// What refers to an element of the catalog: every field of a register and of a catalog
+    /// which is a reference to it, with how many records or elements hold its id in that field.
+    /// One row per field that holds at least one of them, in the order of the names; an empty
+    /// answer when nothing refers to the element. A delete does not look at what refers to an
+    /// element, as a deletion in the code of 1C:Enterprise does not: the application asks this
+    /// reader first and decides. The reader works whether the store checks references or not.
+    /// In a store that keeps tenants these are the rows of the tenant of the transaction.
+    /// </summary>
+    /// <typeparam name="T">Element class of the catalog.</typeparam>
+    /// <param name="id">The id of the element. The empty reference is referred to by nothing.</param>
+    /// <param name="cancellationToken">Cancels the reading.</param>
+    public Task<IReadOnlyList<ElementUse>> UsedByAsync<T>(Guid id, CancellationToken cancellationToken = default)
+        where T : CatalogElement =>
+        QueryAsync<ElementUse>(_store.Sql.UsedBy<T>(id), cancellationToken);
 
     /// <summary>
     /// Checks that an element can be written, before the database is touched, and fills what a
@@ -1224,7 +1247,7 @@ public sealed partial class InfobaseSession
     /// passes. The flags are those of <c>Sql.Refusals</c>, for one element or for one row of a
     /// set, whose statement also tells whether the id and the code are stored already.
     /// </summary>
-    private static string? Refusal(CatalogDefinition catalog, CatalogElement element, bool inserting, Dictionary<string, object> flags)
+    private string? Refusal(CatalogDefinition catalog, CatalogElement element, bool inserting, Dictionary<string, object> flags)
     {
         var stored = Flag(flags, "stored");
         if (!inserting && !stored)
@@ -1264,6 +1287,11 @@ public sealed partial class InfobaseSession
                 + "have another owner. Move what is under it out of it first.";
         }
 
+        if (RequisiteNotStored(catalog, element, flags) is { } notStored)
+        {
+            return notStored;
+        }
+
         // Only the statement of a set looks for these: one element alone reaches the primary key and the index of the code series.
         if (Flag(flags, "id_taken"))
         {
@@ -1273,6 +1301,23 @@ public sealed partial class InfobaseSession
         if (Flag(flags, "code_taken"))
         {
             return $"The code '{element.Code}' of the element '{element.Id}' is not unique {Scope(catalog, element)}.";
+        }
+
+        return null;
+    }
+
+    // The first requisite of an element which is a reference and names no stored element, as the sentence that names it. Null when everyone does, and when the store checks no references: its statements carry no flag of a reference.
+    private string? RequisiteNotStored(CatalogDefinition catalog, CatalogElement element, Dictionary<string, object> flags)
+    {
+        foreach (var field in catalog.Requisites.Where(field => field.Reference is not null))
+        {
+            var column = field.ColumnName + "_exists";
+            if (flags.ContainsKey(column) && !Flag(flags, column))
+            {
+                return $"The requisite '{field.PropertyName}' of the element '{element.Id}' names the element "
+                    + $"'{ReferenceType.IdOf(field.Property.GetValue(element))}' of the catalog '{_store.Model.GetCatalog(field.Reference!).Name}', "
+                    + "which is not stored.";
+            }
         }
 
         return null;
@@ -1567,7 +1612,7 @@ public sealed partial class InfobaseSession
         return versions;
     }
 
-    /// <summary>Reads a statement that answers the id of every row of a set it wrote.</summary>
+    /// <summary>Reads a statement that answers ids in its first column: every row of a set it wrote, or every reference that is not stored.</summary>
     private async Task<HashSet<Guid>> ReadIdsAsync(SqlStatement statement, CancellationToken cancellationToken)
     {
         await using var command = statement.ToCommand(Connection, Transaction);

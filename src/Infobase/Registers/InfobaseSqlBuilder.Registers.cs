@@ -537,6 +537,22 @@ public sealed partial class InfobaseSqlBuilder
     }
 
     /// <summary>
+    /// The ids among the given ones that name no stored element of the catalog a field refers to:
+    /// what a write refuses before it writes anything. In a store that keeps tenants the policy of
+    /// the table of the catalog leaves the elements of the other tenants out.
+    /// </summary>
+    /// <param name="field">A field of the register which is a reference.</param>
+    /// <param name="ids">The ids the records of the set hold in the field, each once.</param>
+    internal SqlStatement MissingReferences(RegisterField field, IReadOnlyList<Guid> ids)
+    {
+        var sql = new SqlText();
+        sql.Append("SELECT DISTINCT \"source\".\"id\"\n")
+            .Append($"FROM unnest({sql.ParamArray(typeof(Guid), ids.Select(id => (object?)id).ToArray())}) AS \"source\" (\"id\")\n")
+            .Append($"WHERE NOT EXISTS (SELECT 1 FROM {_model.GetCatalog(field.Reference!).QuotedTableName} \"stored\" WHERE \"stored\".\"id\" = \"source\".\"id\")");
+        return sql.Build();
+    }
+
+    /// <summary>
     /// Inserts prepared records. With <paramref name="overwrite"/>, a record with the key of a
     /// stored one replaces it, as a register with independent write mode needs. The tenant of the
     /// new rows is that of the transaction.

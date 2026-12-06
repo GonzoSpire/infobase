@@ -379,6 +379,49 @@ public sealed class FilterTranslatorTests
         .Catalog<Warehouse>()
         .Catalog<Currency>());
 
+    private static InfobaseStore CreateReferenceStore() => new(options => options
+        .WithConnectionString("Host=localhost")
+        .Register<Discount>()
+        .Catalog<Nomenclature>()
+        .Catalog<Currency>());
+
+    [Fact]
+    public void A_reference_compares_with_an_id_with_a_reference_and_with_an_element()
+    {
+        using var store = CreateReferenceStore();
+        var id = Guid.NewGuid();
+        Ref<Nomenclature> reference = id;
+        var element = new Nomenclature { Id = id };
+
+        var byId = store.Sql.SliceLast<Discount>(NoonMarch15, x => x.Nomenclature == id);
+        var byReference = store.Sql.SliceLast<Discount>(NoonMarch15, x => x.Nomenclature == reference);
+        var byElement = store.Sql.SliceLast<Discount>(NoonMarch15, x => x.Nomenclature == element);
+
+        Assert.Equal("""AND ("nomenclature" = @p1)""", Condition(byId.Text));
+        Assert.Equal(new object?[] { id }, byId.Parameters.Skip(1).Select(parameter => parameter.Value).ToArray());
+        Assert.Equal(byId.Text, byReference.Text);
+        Assert.Equal(byId.Text, byElement.Text);
+        Assert.Equal(new object?[] { id }, byElement.Parameters.Skip(1).Select(parameter => parameter.Value).ToArray());
+    }
+
+    [Fact]
+    public void A_list_of_references_becomes_IN_and_a_nullable_reference_tests_for_null()
+    {
+        using var store = CreateReferenceStore();
+        Ref<Nomenclature>[] ids = [Guid.NewGuid(), Guid.NewGuid()];
+        Ref<Currency> currency = Guid.NewGuid();
+
+        var contained = store.Sql.SliceLast<Discount>(NoonMarch15, x => ids.Contains(x.Nomenclature));
+        var noCurrency = store.Sql.SliceLast<Discount>(NoonMarch15, x => x.Currency == null);
+        var byCurrency = store.Sql.SliceLast<Discount>(NoonMarch15, x => x.Currency == currency);
+
+        Assert.Equal("""AND ("nomenclature" IN (@p1, @p2))""", Condition(contained.Text));
+        Assert.Equal(ids.Select(id => (object?)id.Id).ToArray(), contained.Parameters.Skip(1).Select(parameter => parameter.Value).ToArray());
+        Assert.Equal("""AND ("currency" IS NULL)""", Condition(noCurrency.Text));
+        Assert.Equal("""AND ("currency" = @p1)""", Condition(byCurrency.Text));
+        Assert.Equal(currency.Id, byCurrency.Parameters[1].Value);
+    }
+
     // The condition part of a statement: from the first AND to the end of its line.
     private static string Condition(string text)
     {

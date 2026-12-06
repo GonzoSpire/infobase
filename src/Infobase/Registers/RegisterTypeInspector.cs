@@ -111,6 +111,15 @@ public static class RegisterTypeInspector
                 + "and the values of an enumeration are not summed. Make it a dimension or a requisite.");
         }
 
+        // A reference is the id of an element, which is not summed either.
+        var referred = resources.FirstOrDefault(field => field.Reference is not null);
+        if (referred is not null)
+        {
+            throw new InvalidOperationException(
+                $"'{type.FullName}' has the resource '{referred.PropertyName}' of a reference type: a resource is summed, "
+                + "and a reference is not summed. Make it a dimension or a requisite.");
+        }
+
         if (accumulation is null
             && writeMode == RegisterWriteMode.Independent
             && periodicity == RegisterPeriodicity.NonPeriodic
@@ -197,6 +206,12 @@ public static class RegisterTypeInspector
 
         // A dimension of a key cannot be NULL: the primary key of the table rejects it.
         var isKey = keyDimension && kind == RegisterFieldKind.Dimension;
-        return new RegisterField(kind, column.Property, column.ColumnName, column.SqlType, !isKey && column.IsNullable);
+        return new RegisterField(
+            kind,
+            column.Property,
+            column.ColumnName,
+            column.SqlType,
+            !isKey && column.IsNullable,
+            ReferenceType.ElementOf(column.Property.PropertyType));
     }
 }

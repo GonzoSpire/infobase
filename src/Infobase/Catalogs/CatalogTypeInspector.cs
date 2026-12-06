@@ -314,6 +314,6 @@ public static class CatalogTypeInspector
                 $"The field '{property.Name}' is marked with '{column.Attribute.GetType().Name}': a field of an element is a requisite.");
         }
 
-        return new CatalogField(column.Property, column.ColumnName, column.SqlType);
+        return new CatalogField(column.Property, column.ColumnName, column.SqlType, ReferenceType.ElementOf(column.Property.PropertyType));
     }
 }

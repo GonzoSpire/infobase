@@ -111,6 +111,12 @@ internal sealed class SqlText
             return Convert.ChangeType(Convert.ToInt64(enumeration, CultureInfo.InvariantCulture), underlying, CultureInfo.InvariantCulture)!;
         }
 
+        // A reference is the id of the element it names: the column holds a uuid, whatever the type of the field says.
+        if (ReferenceType.IdOf(value) is { } id)
+        {
+            return id;
+        }
+
         if (value is DateTimeOffset instant)
         {
             // Npgsql writes a timestamptz only from an offset of zero: the instant is what matters.

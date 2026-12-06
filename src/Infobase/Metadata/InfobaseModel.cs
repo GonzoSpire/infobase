@@ -105,6 +105,23 @@ public sealed class InfobaseModel
             }
         }
 
+        // A reference names a catalog of the model, which is known only here, as the owner does.
+        foreach (var register in definitions)
+        {
+            foreach (var field in register.Fields.Where(field => field.Reference is not null))
+            {
+                RequireCatalog(_byElementType, field.Reference!, $"the {field.Kind.ToString().ToLowerInvariant()} '{field.PropertyName}' of the register '{register.Name}'");
+            }
+        }
+
+        foreach (var catalog in catalogs)
+        {
+            foreach (var field in catalog.Requisites.Where(field => field.Reference is not null))
+            {
+                RequireCatalog(_byElementType, field.Reference!, $"the requisite '{field.PropertyName}' of the catalog '{catalog.Name}'");
+            }
+        }
+
         Tenancy = tenancy;
         if (tenancy is not null)
         {
@@ -117,6 +134,21 @@ public sealed class InfobaseModel
 
     /// <summary>Every catalog of the model.</summary>
     public IReadOnlyCollection<CatalogDefinition> Catalogs { get; }
+
+    /// <summary>
+    /// A reference of a field names a catalog of the model, and nowhere else can the store check
+    /// it or read what refers to an element: a catalog that is not in the store is refused.
+    /// </summary>
+    /// <exception cref="InvalidOperationException">The element class the reference names is not a catalog of the store.</exception>
+    private static void RequireCatalog(Dictionary<Type, CatalogDefinition> catalogs, Type elementType, string of)
+    {
+        if (!catalogs.ContainsKey(elementType))
+        {
+            throw new InvalidOperationException(
+                $"The reference of {of} is to '{elementType.FullName}', which is not a catalog of this store. "
+                + "Add it with Catalog<T>() or CatalogFrom().");
+        }
+    }
 
     /// <summary>The tenancy of the store, or null when it keeps no tenants.</summary>
     public InfobaseTenancy? Tenancy { get; }
