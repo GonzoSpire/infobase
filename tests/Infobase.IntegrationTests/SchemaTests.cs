@@ -58,6 +58,109 @@ public sealed class SchemaTests(PostgresFixture fixture)
             indexes.Select(index => index.IndexName).ToArray());
     }
 
+    [Fact]
+    public async Task EnsureCreated_creates_every_table_of_the_catalogs_and_runs_again()
+    {
+        Assert.SkipUnless(fixture.Available, "PostgreSQL is not available");
+        await using var store = fixture.CreateStore();
+        await using var session = await store.OpenSessionAsync(Ct);
+
+        await store.EnsureCreatedAsync(Ct);
+        await store.EnsureCreatedAsync(Ct);
+
+        var tables = await session.QueryAsync<TableNameRow>(OverTheCatalogsOf(store, """
+            SELECT table_name FROM information_schema.tables
+            WHERE table_schema = 'cat' AND table_name = ANY(@p0)
+            ORDER BY table_name
+            """), Ct);
+
+        Assert.Equal(
+            new[]
+            {
+                "categories", "contracts", "countries", "currencies", "deals", "divisions", "jobs", "nomenclature", "offers", "packages", "partners",
+                "projects", "units", "vehicles", "warehouses", "wheels",
+            },
+            tables.Select(table => table.TableName).ToArray());
+    }
+
+    [Fact]
+    public async Task The_tables_of_the_catalogs_have_their_primary_keys_and_their_indexes()
+    {
+        Assert.SkipUnless(fixture.Available, "PostgreSQL is not available");
+        await using var store = fixture.CreateStore();
+        await using var session = await store.OpenSessionAsync(Ct);
+
+        var indexes = await session.QueryAsync<IndexRow>(OverTheCatalogsOf(store, """
+            SELECT indexname AS index_name FROM pg_indexes
+            WHERE schemaname = 'cat' AND tablename = ANY(@p0)
+              AND (indexname LIKE 'pk\_%' OR indexname LIKE 'ix\_%' OR indexname LIKE 'ux\_%')
+            ORDER BY indexname
+            """), Ct);
+
+        Assert.Equal(
+            new[]
+            {
+                "ix_categories_parent", "ix_contracts_owner", "ix_contracts_parent", "ix_divisions_parent", "ix_jobs_parent", "ix_nomenclature_parent",
+                "ix_packages_owner", "ix_projects_parent", "ix_units_owner", "ix_wheels_owner", "pk_categories", "pk_contracts", "pk_countries",
+                "pk_currencies", "pk_deals", "pk_divisions", "pk_jobs", "pk_nomenclature", "pk_offers", "pk_packages", "pk_partners", "pk_projects",
+                "pk_units", "pk_vehicles", "pk_warehouses", "pk_wheels", "ux_categories_code", "ux_categories_predef", "ux_contracts_code",
+                "ux_currencies_code", "ux_currencies_predef", "ux_deals_code", "ux_divisions_code", "ux_jobs_code", "ux_nomenclature_code",
+                "ux_offers_code", "ux_partners_code", "ux_projects_code", "ux_units_code", "ux_vehicles_code", "ux_vehicles_predef",
+                "ux_warehouses_code", "ux_wheels_code", "ux_wheels_predef",
+            },
+            indexes.Select(index => index.IndexName).ToArray());
+    }
+
+    [Fact]
+    public async Task The_unique_indexes_of_the_catalogs_are_partial_alone_where_a_row_may_have_no_code_or_no_name()
+    {
+        Assert.SkipUnless(fixture.Available, "PostgreSQL is not available");
+        await using var store = fixture.CreateStore();
+        await using var session = await store.OpenSessionAsync(Ct);
+
+        // The database tells which indexes are unique and which stand on a part of the rows alone: the names of the indexes say neither.
+        var uniques = await session.QueryAsync<UniqueIndexRow>(OverTheCatalogsOf(store, """
+            SELECT c.relname AS index_name,
+                   (SELECT string_agg(pg_get_indexdef(i.indexrelid, k, true), ', ' ORDER BY k)
+                    FROM generate_series(1, i.indnkeyatts) AS k) AS columns,
+                   pg_get_expr(i.indpred, i.indrelid) AS predicate
+            FROM pg_index i
+            JOIN pg_class c ON c.oid = i.indexrelid
+            JOIN pg_class t ON t.oid = i.indrelid
+            JOIN pg_namespace n ON n.oid = t.relnamespace
+            WHERE n.nspname = 'cat' AND t.relname = ANY(@p0) AND i.indisunique AND NOT i.indisprimary
+            ORDER BY c.relname
+            """), Ct);
+
+        Assert.Equal(
+            new[]
+            {
+                ("ux_categories_code", "code", "(code IS NOT NULL)"),
+                ("ux_categories_predef", "predefined", "(predefined IS NOT NULL)"),
+                ("ux_contracts_code", "owner, code", "(code IS NOT NULL)"),
+                ("ux_currencies_code", "code", null),
+                ("ux_currencies_predef", "predefined", "(predefined IS NOT NULL)"),
+                ("ux_deals_code", "code", null),
+                ("ux_divisions_code", "code", "(code IS NOT NULL)"),
+                ("ux_jobs_code", "parent, code", null),
+                ("ux_nomenclature_code", "code", "(code IS NOT NULL)"),
+                ("ux_offers_code", "code", null),
+                ("ux_partners_code", "code", null),
+                ("ux_projects_code", "parent, code", null),
+                ("ux_units_code", "owner, code", null),
+                ("ux_vehicles_code", "code", null),
+                ("ux_vehicles_predef", "predefined", "(predefined IS NOT NULL)"),
+                ("ux_warehouses_code", "code", null),
+                ("ux_wheels_code", "owner, code", null),
+                ("ux_wheels_predef", "predefined", "(predefined IS NOT NULL)"),
+            },
+            uniques.Select(index => (index.IndexName, index.Columns, index.Predicate)).ToArray());
+    }
+
+    // Other tests leave the tables of the catalogs of their own in the schema: a test of the catalogs reads the tables of its store alone.
+    private static SqlStatement OverTheCatalogsOf(InfobaseStore store, string sql) =>
+        new(sql, [new NpgsqlParameter("@p0", store.Model.Catalogs.Select(catalog => catalog.Name).ToArray())]);
+
     public sealed class TableNameRow
     {
         public string TableName { get; set; } = string.Empty;
@@ -66,5 +169,14 @@ public sealed class SchemaTests(PostgresFixture fixture)
     public sealed class IndexRow
     {
         public string IndexName { get; set; } = string.Empty;
+    }
+
+    public sealed class UniqueIndexRow
+    {
+        public string IndexName { get; set; } = string.Empty;
+
+        public string Columns { get; set; } = string.Empty;
+
+        public string? Predicate { get; set; }
     }
 }
