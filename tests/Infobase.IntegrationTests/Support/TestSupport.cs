@@ -4,7 +4,7 @@ using Infobase.Tests.Samples;
 
 namespace Infobase.IntegrationTests.Support;
 
-/// <summary>Sample registers written as sets, and moments on the wall clock of the time zone of the store.</summary>
+/// <summary>Sample registers written as sets, moments on the wall clock of the time zone of the store, and the ending of the writes a test leaves in flight.</summary>
 public static class TestSupport
 {
     /// <summary>A moment of the time zone of the store, whatever the time zone of the machine is.</summary>
@@ -12,6 +12,27 @@ public static class TestSupport
     {
         var wallClock = new DateTime(year, month, day, hour, minute, second, DateTimeKind.Unspecified);
         return new DateTimeOffset(wallClock, store.TimeZone.GetUtcOffset(wallClock));
+    }
+
+    /// <summary>
+    /// Ends the writes a test started as tasks, whatever came of the test itself: a session that
+    /// disposes under a write still running races the closing of its connection, and Npgsql answers
+    /// the race with a desync of the protocol that would hide the failure of the test. The source
+    /// the writes carry is cancelled first, so that a write the test stopped waiting for ends at
+    /// once and not at the command timeout of Npgsql; what a write cancelled or refused this way
+    /// throws stands behind what the test itself threw.
+    /// </summary>
+    public static async Task EndAsync(CancellationTokenSource cancellation, params Task[] writes)
+    {
+        cancellation.Cancel();
+        try
+        {
+            await Task.WhenAll(writes);
+        }
+        catch
+        {
+            // A write that the cancel or the refusal of the test ended is its consequence, never its cause.
+        }
     }
 
     public static Price Price(DateTimeOffset period, Guid nomenclature, Guid priceType, decimal value, string? note = null) =>

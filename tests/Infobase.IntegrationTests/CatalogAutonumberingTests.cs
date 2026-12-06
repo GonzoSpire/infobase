@@ -307,12 +307,21 @@ public sealed class CatalogAutonumberingTests(PostgresFixture fixture)
         var held = new Unit { Owner = owner, Description = "Held" };
         await first.InsertAsync(held, Ct);
         var waited = new Unit { Owner = owner, Description = "Waiting" };
-        var waiting = second.InsertAsync(waited, Ct);
-        await WaitUntilWaitingAsync(first, 1);
-        Assert.False(waiting.IsCompleted);
+        using var writes = CancellationTokenSource.CreateLinkedTokenSource(Ct);
+        var waiting = second.InsertAsync(waited, writes.Token);
+        try
+        {
+            await WaitUntilWaitingAsync(first, 1);
+            Assert.False(waiting.IsCompleted);
 
-        await first.CommitAsync(Ct);
-        await waiting;
+            await first.CommitAsync(Ct);
+            await waiting;
+        }
+        finally
+        {
+            // Whatever the test saw, the write ends here: a session disposed under a write still running races the closing of its connection, and the desync of that race would hide the failure of the test.
+            await TestSupport.EndAsync(writes, waiting);
+        }
 
         Assert.Equal("00001", held.Code);
         Assert.Equal("00002", waited.Code);
@@ -337,14 +346,23 @@ public sealed class CatalogAutonumberingTests(PostgresFixture fixture)
         await holding.InsertAsync(new Unit { Owner = lesser }, Ct);
         Unit[] ascending = [new() { Owner = lesser }, new() { Owner = greater }];
         Unit[] descending = [new() { Owner = greater }, new() { Owner = lesser }];
-        var firstSet = one.InsertManyAsync(ascending, Ct);
-        var secondSet = other.InsertManyAsync(descending, Ct);
-        await WaitUntilWaitingAsync(holding, 2);
+        using var writes = CancellationTokenSource.CreateLinkedTokenSource(Ct);
+        var firstSet = one.InsertManyAsync(ascending, writes.Token);
+        var secondSet = other.InsertManyAsync(descending, writes.Token);
+        try
+        {
+            await WaitUntilWaitingAsync(holding, 2);
 
-        // Both lock the lesser series first: when it is released, one goes after the other. Each starting from the series it has in front of it would make them wait for each other.
-        await holding.CommitAsync(Ct);
-        await firstSet;
-        await secondSet;
+            // Both lock the lesser series first: when it is released, one goes after the other. Each starting from the series it has in front of it would make them wait for each other.
+            await holding.CommitAsync(Ct);
+            await firstSet;
+            await secondSet;
+        }
+        finally
+        {
+            // Whatever the test saw, both sets end here: a session disposed under a set still running races the closing of its connection, and the desync of that race would hide the failure of the test.
+            await TestSupport.EndAsync(writes, firstSet, secondSet);
+        }
 
         // Each series got its two numbers in a row, whichever of the sets went first.
         var codes = ascending.Concat(descending).GroupBy(element => element.Owner!.Value).ToDictionary(group => group.Key, group => group.Select(element => element.Code).Order().ToArray());
