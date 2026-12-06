@@ -9,6 +9,9 @@ public abstract class InformationRecord
     /// <summary>
     /// Period of the record. A register without periodicity does not store it; a register with
     /// periodicity rounds it down to the start of the interval when the record is written.
+    /// A periodic information register refuses a record left at the default of
+    /// <see cref="DateTimeOffset"/>, which means no period; an accumulation register takes the
+    /// period of the set for all its records.
     /// </summary>
     public DateTimeOffset Period { get; set; }
 

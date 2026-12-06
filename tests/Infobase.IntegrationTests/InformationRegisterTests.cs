@@ -210,6 +210,40 @@ public sealed class InformationRegisterTests(PostgresFixture fixture)
     }
 
     [Fact]
+    public async Task A_record_without_a_period_writes_nothing()
+    {
+        Assert.SkipUnless(fixture.Available, "PostgreSQL is not available");
+        await using var store = fixture.CreateStore();
+        await using var session = await store.OpenSessionAsync(Ct);
+        var nomenclature = Guid.NewGuid();
+        var day = store.Local(2026, 3, 15);
+        await session.WriteAsync(TestSupport.Prices(TestSupport.Price(day, nomenclature, Guid.NewGuid(), 1m)), Ct);
+
+        var set = TestSupport.Prices(TestSupport.Price(day, nomenclature, Guid.NewGuid(), 2m), new Price { Nomenclature = nomenclature, Value = 3m });
+        var error = await Assert.ThrowsAsync<InvalidOperationException>(() => session.WriteAsync(set, Ct));
+
+        Assert.Contains("record 2 of the set has no period: set Period of the record", error.Message);
+        Assert.Equal(1m, Assert.Single(await session.RecordsAsync<Price>(x => x.Nomenclature == nomenclature, Ct)).Value);
+    }
+
+    [Fact]
+    public async Task A_record_without_a_period_of_a_recorder_leaves_its_records()
+    {
+        Assert.SkipUnless(fixture.Available, "PostgreSQL is not available");
+        await using var store = fixture.CreateStore();
+        await using var session = await store.OpenSessionAsync(Ct);
+        var recorder = Guid.NewGuid();
+        var at = store.Local(2026, 3, 15, 10, 30, 45);
+        await session.WriteAsync(TestSupport.DocumentPrices(recorder, new DocumentPrice { Period = at, Nomenclature = Guid.NewGuid(), Value = 5m }), Ct);
+
+        var set = TestSupport.DocumentPrices(recorder, new DocumentPrice { Nomenclature = Guid.NewGuid(), Value = 6m });
+        var error = await Assert.ThrowsAsync<InvalidOperationException>(() => session.WriteAsync(set, Ct));
+
+        Assert.Contains("record 1 of the set has no period: set Period of the record", error.Message);
+        Assert.Equal(5m, Assert.Single(await session.RecordsAsync<DocumentPrice>(x => x.Recorder == recorder, Ct)).Value);
+    }
+
+    [Fact]
     public async Task Writing_the_set_of_a_recorder_replaces_its_records()
     {
         Assert.SkipUnless(fixture.Available, "PostgreSQL is not available");

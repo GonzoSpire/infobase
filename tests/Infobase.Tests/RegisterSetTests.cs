@@ -19,14 +19,20 @@ public sealed class RegisterSetTests
         public string Second { get; set; } = string.Empty;
     }
 
-    private static InfobaseStore CreateStore() => new(options => options
-        .WithConnectionString("Host=localhost")
-        .Register<Price>()
-        .Register<DocumentPrice>()
-        .Register<Setting>()
-        .Register<StockMovement>()
-        .Register<BatchStockMovement>()
-        .Register<Label>());
+    private static InfobaseStore CreateStore(TimeZoneInfo? timeZone = null) => new(options =>
+    {
+        options.WithConnectionString("Host=localhost")
+            .Register<Price>()
+            .Register<DocumentPrice>()
+            .Register<Setting>()
+            .Register<StockMovement>()
+            .Register<BatchStockMovement>()
+            .Register<Label>();
+        if (timeZone is not null)
+        {
+            options.WithTimeZone(timeZone);
+        }
+    });
 
     // The session is never connected: a set is prepared and checked before the database is touched.
     private static InfobaseSession OpenSession(InfobaseStore store) => new(new NpgsqlConnection("Host=localhost"), store);
@@ -83,6 +89,140 @@ public sealed class RegisterSetTests
 
         Assert.Equal(RegisterPeriod.Normalize(RegisterPeriodicity.Day, March15HalfPastTen, store.TimeZone), set.Records[0].Period);
         Assert.Null(set.Records[0].Recorder);
+    }
+
+    [Fact]
+    public async Task A_record_without_a_period_cannot_be_written_to_a_periodic_register()
+    {
+        await using var store = CreateStore();
+        await using var session = OpenSession(store);
+        var set = new RegisterSet<Price>();
+        set.Records.Add(new Price { Period = March15HalfPastTen, Nomenclature = Guid.NewGuid() });
+        set.Records.Add(new Price { Nomenclature = Guid.NewGuid() });
+
+        var error = Assert.Throws<InvalidOperationException>(() => session.Prepare(store.Model.Get<Price>(), set));
+
+        Assert.Contains("is periodic, and record 2 of the set has no period: set Period of the record", error.Message);
+    }
+
+    [Fact]
+    public async Task A_record_without_a_period_cannot_be_written_to_a_register_subordinate_to_a_recorder()
+    {
+        await using var store = CreateStore();
+        await using var session = OpenSession(store);
+        var set = new RegisterSet<DocumentPrice> { Recorder = Guid.NewGuid() };
+        set.Records.Add(new DocumentPrice { Nomenclature = Guid.NewGuid() });
+
+        var error = Assert.Throws<InvalidOperationException>(() => session.Prepare(store.Model.Get<DocumentPrice>(), set));
+
+        Assert.Contains("is periodic, and record 1 of the set has no period: set Period of the record", error.Message);
+    }
+
+    [Fact]
+    public async Task A_record_without_a_period_can_be_written_to_a_register_without_periodicity()
+    {
+        await using var store = CreateStore();
+        await using var session = OpenSession(store);
+        var set = new RegisterSet<Setting>();
+        set.Records.Add(new Setting { Key = "currency", Value = "BYN" });
+
+        session.Prepare(store.Model.Get<Setting>(), set);
+
+        Assert.Equal(default, set.Records[0].Period);
+    }
+
+    // Both sides of Greenwich, from UTC-12 to UTC+14, by whole hours and by a quarter of an hour:
+    // a period left out was the error of the clock in a zone east of UTC, and the first day of year 1 in the others.
+    [Theory]
+    [InlineData("Etc/GMT+12")]
+    [InlineData("America/Adak")]
+    [InlineData("America/New_York")]
+    [InlineData("UTC")]
+    [InlineData("Europe/Berlin")]
+    [InlineData("Europe/Moscow")]
+    [InlineData("Asia/Kathmandu")]
+    [InlineData("Pacific/Kiritimati")]
+    public async Task A_set_without_a_period_is_refused_in_every_time_zone(string zoneId)
+    {
+        var zone = TimeZoneInfo.FindSystemTimeZoneById(zoneId);
+        await using var store = CreateStore(zone);
+        await using var session = OpenSession(store);
+        var prices = new RegisterSet<Price>();
+        prices.Records.Add(new Price { Nomenclature = Guid.NewGuid() });
+        var documentPrices = new RegisterSet<DocumentPrice> { Recorder = Guid.NewGuid() };
+        documentPrices.Records.Add(new DocumentPrice { Nomenclature = Guid.NewGuid() });
+        var stock = new RegisterSet<StockMovement> { Recorder = Guid.NewGuid() };
+        stock.Records.Add(new StockMovement { Movement = MovementType.Income });
+
+        var ofARecord = Assert.Throws<InvalidOperationException>(() => session.Prepare(store.Model.Get<Price>(), prices));
+        var ofARecordOfARecorder = Assert.Throws<InvalidOperationException>(() => session.Prepare(store.Model.Get<DocumentPrice>(), documentPrices));
+        var ofASet = Assert.Throws<InvalidOperationException>(() => session.Prepare(store.Model.Get<StockMovement>(), stock));
+
+        Assert.Contains("record 1 of the set has no period: set Period of the record", ofARecord.Message);
+        Assert.Contains("record 1 of the set has no period: set Period of the record", ofARecordOfARecorder.Message);
+        Assert.Contains("set Period of the set", ofASet.Message);
+    }
+
+    [Fact]
+    public async Task A_set_of_an_accumulation_register_with_records_needs_a_period()
+    {
+        await using var store = CreateStore();
+        await using var session = OpenSession(store);
+        var set = new RegisterSet<StockMovement> { Recorder = Guid.NewGuid() };
+        set.Records.Add(new StockMovement { Movement = MovementType.Income, Warehouse = Guid.NewGuid(), Nomenclature = Guid.NewGuid() });
+
+        var error = Assert.Throws<InvalidOperationException>(() => session.Prepare(store.Model.Get<StockMovement>(), set));
+
+        Assert.Contains("takes one period for all its records from the set: set Period of the set", error.Message);
+    }
+
+    [Fact]
+    public async Task An_empty_set_of_an_accumulation_register_needs_no_period()
+    {
+        await using var store = CreateStore();
+        await using var session = OpenSession(store);
+
+        // An empty set writes no record: it only clears the recorder.
+        session.Prepare(store.Model.Get<StockMovement>(), new RegisterSet<StockMovement> { Recorder = Guid.NewGuid() });
+    }
+
+    [Fact]
+    public async Task A_period_on_the_set_of_a_register_with_independent_write_cannot_be_written()
+    {
+        await using var store = CreateStore();
+        await using var session = OpenSession(store);
+        var set = new RegisterSet<Price> { Period = March15HalfPastTen };
+        set.Records.Add(new Price { Period = March15HalfPastTen, Nomenclature = Guid.NewGuid() });
+
+        var error = Assert.Throws<InvalidOperationException>(() => session.Prepare(store.Model.Get<Price>(), set));
+
+        Assert.Contains("is an information register: every record has its own period, and the Period of the set is not looked at", error.Message);
+    }
+
+    [Fact]
+    public async Task A_period_on_the_set_of_a_register_subordinate_to_a_recorder_cannot_be_written()
+    {
+        await using var store = CreateStore();
+        await using var session = OpenSession(store);
+        var set = new RegisterSet<DocumentPrice> { Recorder = Guid.NewGuid(), Period = March15HalfPastTen };
+        set.Records.Add(new DocumentPrice { Period = March15HalfPastTen, Nomenclature = Guid.NewGuid() });
+
+        var error = Assert.Throws<InvalidOperationException>(() => session.Prepare(store.Model.Get<DocumentPrice>(), set));
+
+        Assert.Contains("is an information register: every record has its own period, and the Period of the set is not looked at", error.Message);
+    }
+
+    [Fact]
+    public async Task A_period_on_the_set_of_a_register_without_periodicity_cannot_be_written()
+    {
+        await using var store = CreateStore();
+        await using var session = OpenSession(store);
+        var set = new RegisterSet<Setting> { Period = March15HalfPastTen };
+        set.Records.Add(new Setting { Key = "currency", Value = "BYN" });
+
+        var error = Assert.Throws<InvalidOperationException>(() => session.Prepare(store.Model.Get<Setting>(), set));
+
+        Assert.Contains("is an information register: every record has its own period, and the Period of the set is not looked at", error.Message);
     }
 
     [Fact]

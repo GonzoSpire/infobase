@@ -59,6 +59,20 @@ public sealed class RegisterPeriodTests
     }
 
     [Fact]
+    public void A_start_before_the_first_moment_of_the_clock_answers_the_first_moment()
+    {
+        // East of UTC the first day of year 1 starts before the first moment a DateTimeOffset holds.
+        var firstDay = new DateTimeOffset(1, 1, 1, 10, 0, 0, TimeSpan.Zero);
+        var lastMinuteOfTheDay = new DateTimeOffset(1, 1, 1, 20, 59, 59, TimeSpan.Zero);
+        var nextDay = new DateTimeOffset(1, 1, 1, 21, 0, 0, TimeSpan.Zero);
+
+        Assert.Equal(DateTimeOffset.MinValue, RegisterPeriod.Normalize(RegisterPeriodicity.Day, firstDay, Plus3));
+        Assert.Equal(DateTimeOffset.MinValue, RegisterPeriod.Normalize(RegisterPeriodicity.Day, DateTimeOffset.MinValue, Plus3));
+        Assert.Equal(DateTimeOffset.MinValue, RegisterPeriod.Normalize(RegisterPeriodicity.Day, lastMinuteOfTheDay, Plus3));
+        Assert.Equal(Plus3Time(1, 1, 2), RegisterPeriod.Normalize(RegisterPeriodicity.Day, nextDay, Plus3));
+    }
+
+    [Fact]
     public void The_interval_is_counted_in_the_time_zone()
     {
         // 00:30 of March 15 at UTC+5 is still March 14 at UTC+3.

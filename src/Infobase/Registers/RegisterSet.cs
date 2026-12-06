@@ -15,7 +15,8 @@ public sealed class RegisterSet<T>
 
     /// <summary>
     /// Period of the set. An accumulation register has one period for all its records, so it is
-    /// taken from here; an information register takes the period of every record.
+    /// taken from here, and a set with records needs it; an information register takes the period
+    /// of every record, and a period set here is refused.
     /// </summary>
     public DateTimeOffset Period { get; set; }
 
