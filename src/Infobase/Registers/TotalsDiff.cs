@@ -40,11 +40,12 @@ internal static class TotalsDiff
         var rows = new Dictionary<string, Sum>(StringComparer.Ordinal);
         foreach (var change in changes.Values.Where(change => !change.IsZero()))
         {
-            for (var interval = RegisterPeriod.Next(periodicity, RegisterPeriod.Normalize(periodicity, change.Period, timeZone), timeZone);
-                 interval <= horizon;
-                 interval = RegisterPeriod.Next(periodicity, interval, timeZone))
+            // No interval follows the last one of the clock: a record there is carried nowhere, whatever the horizon.
+            var interval = RegisterPeriod.Next(periodicity, RegisterPeriod.Normalize(periodicity, change.Period, timeZone), timeZone);
+            while (interval is { } within && within <= horizon)
             {
-                Add(register, rows, interval, change.Dimensions, change);
+                Add(register, rows, within, change.Dimensions, change);
+                interval = RegisterPeriod.Next(periodicity, within, timeZone);
             }
         }
 

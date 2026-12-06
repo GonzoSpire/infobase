@@ -322,7 +322,7 @@ public sealed partial class InfobaseSqlBuilder
         {
             key.Add("\"bucket_local\"");
             movements.Add("\"bucket_local\"");
-            var first = RegisterPeriod.Normalize(PeriodicityOf(periodicity), begin, _timeZone).DateTime;
+            var first = RegisterPeriod.Bucket(PeriodicityOf(periodicity), begin, _timeZone);
             opening.Add($"{sql.ParamLocal(first)} AS \"bucket_local\"");
         }
 
@@ -749,8 +749,8 @@ public sealed partial class InfobaseSqlBuilder
         var periodicity = register.TotalsPeriodicity!.Value;
         var timeZone = sql.Param(_timeZoneId);
         // The beginning of time cannot be rounded in a zone east of Greenwich; as a bound it needs no rounding.
-        var begin = sql.ParamLocal(from == DateTimeOffset.MinValue ? from.DateTime : RegisterPeriod.Normalize(periodicity, from, _timeZone).DateTime);
-        var end = sql.ParamLocal(RegisterPeriod.Normalize(periodicity, horizon, _timeZone).DateTime);
+        var begin = sql.ParamLocal(from == DateTimeOffset.MinValue ? from.DateTime : RegisterPeriod.Bucket(periodicity, from, _timeZone));
+        var end = sql.ParamLocal(RegisterPeriod.Bucket(periodicity, horizon, _timeZone));
         var dimensions = register.Dimensions.Select(field => field.ColumnName).ToList();
         var key = QuoteColumns(dimensions);
         var partition = dimensions.Count == 0 ? string.Empty : $"PARTITION BY {key} ";

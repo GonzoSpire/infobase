@@ -340,6 +340,23 @@ public sealed class TotalsTests(PostgresFixture fixture)
     }
 
     [Fact]
+    public async Task A_movement_in_the_last_interval_of_the_clock_is_written_and_changes_no_total()
+    {
+        Assert.SkipUnless(fixture.Available, "PostgreSQL is not available");
+        // At 23:30 UTC on the last day of year 9999 it is 00:30 on the first of January 10000 in Berlin: the last month whose start the clock holds.
+        await using var store = fixture.CreateStore(timeZone: TimeZoneInfo.FindSystemTimeZoneById("Europe/Berlin"));
+        await using var session = await store.OpenSessionAsync(Ct);
+        var warehouse = Guid.NewGuid();
+        var lenses = Guid.NewGuid();
+        var period = new DateTimeOffset(9999, 12, 31, 23, 30, 0, TimeSpan.Zero);
+        await WriteAsync(session, period, TestSupport.MonthlyIncome(warehouse, lenses, 5m, 50m));
+
+        var record = Assert.Single(await session.RecordsAsync<MonthlyStockMovement>(x => x.Warehouse == warehouse, Ct));
+        Assert.Equal(period, record.Period);
+        Assert.Empty(await TotalsAsync(session, warehouse));
+    }
+
+    [Fact]
     public async Task Totals_by_day_with_a_text_dimension_are_kept_the_same_way()
     {
         Assert.SkipUnless(fixture.Available, "PostgreSQL is not available");
@@ -592,12 +609,15 @@ public sealed class TotalsTests(PostgresFixture fixture)
     private static DateTimeOffset DayHorizon(InfobaseStore store) => Horizon(store, RegisterPeriodicity.Day);
 
     private static DateTimeOffset Horizon(InfobaseStore store, RegisterPeriodicity periodicity) =>
-        RegisterPeriod.Next(periodicity, RegisterPeriod.Normalize(periodicity, DateTimeOffset.UtcNow, store.TimeZone), store.TimeZone);
+        RegisterPeriod.Next(periodicity, RegisterPeriod.Normalize(periodicity, DateTimeOffset.UtcNow, store.TimeZone), store.TimeZone)
+            ?? throw new InvalidOperationException("No interval of the clock follows the current one.");
 
     private static List<DateTimeOffset> Intervals(InfobaseStore store, DateTimeOffset from, DateTimeOffset to)
     {
         var intervals = new List<DateTimeOffset>();
-        for (var interval = RegisterPeriod.Normalize(RegisterPeriodicity.Month, from, store.TimeZone); interval <= to; interval = RegisterPeriod.Next(RegisterPeriodicity.Month, interval, store.TimeZone))
+        for (var interval = RegisterPeriod.Normalize(RegisterPeriodicity.Month, from, store.TimeZone); interval <= to;
+             interval = RegisterPeriod.Next(RegisterPeriodicity.Month, interval, store.TimeZone)
+                 ?? throw new InvalidOperationException("No interval of the clock follows."))
         {
             intervals.Add(interval);
         }

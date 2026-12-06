@@ -532,7 +532,12 @@ public sealed partial class InfobaseSession
         var target = AfterCurrentInterval(register);
         while (horizon < target)
         {
-            var next = RegisterPeriod.Next(register.TotalsPeriodicity!.Value, horizon, _store.TimeZone);
+            // The totals go as far as the clock does: no interval follows its last one.
+            if (RegisterPeriod.Next(register.TotalsPeriodicity!.Value, horizon, _store.TimeZone) is not { } next)
+            {
+                break;
+            }
+
             await ExecuteAsync(_store.Sql.OpenTotals(register, horizon, next), cancellationToken);
             horizon = next;
         }
@@ -540,11 +545,15 @@ public sealed partial class InfobaseSession
         return horizon;
     }
 
-    /// <summary>The start of the interval that follows the current one: the horizon the totals are kept to.</summary>
+    /// <summary>
+    /// The start of the interval that follows the current one: the horizon the totals are kept to.
+    /// The last moment of the clock when no interval follows the current one.
+    /// </summary>
     private DateTimeOffset AfterCurrentInterval(RegisterDefinition register)
     {
         var periodicity = register.TotalsPeriodicity!.Value;
-        return RegisterPeriod.Next(periodicity, RegisterPeriod.Normalize(periodicity, DateTimeOffset.UtcNow, _store.TimeZone), _store.TimeZone);
+        return RegisterPeriod.Next(periodicity, RegisterPeriod.Normalize(periodicity, DateTimeOffset.UtcNow, _store.TimeZone), _store.TimeZone)
+            ?? DateTimeOffset.MaxValue;
     }
 
     private async Task ExecuteAsync(SqlStatement statement, CancellationToken cancellationToken)

@@ -57,11 +57,12 @@ public sealed class PostgresFixture : IAsyncLifetime
 
     /// <summary>
     /// A store with every sample register and every sample catalog, which checks the references
-    /// of what is written when <paramref name="checkReferences"/> is true.
+    /// of what is written when <paramref name="checkReferences"/> is true, and rounds the periods
+    /// in the zone of the machine, or in <paramref name="timeZone"/> when one is given.
     /// </summary>
-    public InfobaseStore CreateStore(bool checkReferences = false) => new(options => Configure(options, checkReferences));
+    public InfobaseStore CreateStore(bool checkReferences = false, TimeZoneInfo? timeZone = null) => new(options => Configure(options, checkReferences, timeZone));
 
-    private void Configure(InfobaseStoreOptions options, bool checkReferences)
+    private void Configure(InfobaseStoreOptions options, bool checkReferences, TimeZoneInfo? timeZone)
     {
         options
             .WithConnectionString(ConnectionString)
@@ -97,6 +98,11 @@ public sealed class PostgresFixture : IAsyncLifetime
         if (checkReferences)
         {
             options.WithReferenceChecks();
+        }
+
+        if (timeZone is not null)
+        {
+            options.WithTimeZone(timeZone);
         }
     }
 }
