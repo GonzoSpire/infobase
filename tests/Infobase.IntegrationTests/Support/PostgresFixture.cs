@@ -68,6 +68,7 @@ public sealed class PostgresFixture : IAsyncLifetime
             .WithConnectionString(ConnectionString)
             .Register<Price>()
             .Register<DocumentPrice>()
+            .Register<StockReserve>()
             .Register<Setting>()
             .Register<StockMovement>()
             .Register<MonthlyStockMovement>()

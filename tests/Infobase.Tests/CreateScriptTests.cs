@@ -109,6 +109,27 @@ public sealed class CreateScriptTests
     }
 
     [Fact]
+    public void A_register_subordinate_to_a_recorder_and_without_periodicity_gets_no_column_of_period_and_no_index()
+    {
+        using var store = new InfobaseStore(options => options
+            .WithConnectionString("Host=localhost")
+            .Register<StockReserve>());
+
+        Assert.Equal("""
+            CREATE SCHEMA IF NOT EXISTS "reg";
+            CREATE TABLE IF NOT EXISTS "reg"."stock_reserves" (
+                "recorder" uuid NOT NULL,
+                "line_number" integer NOT NULL,
+                "warehouse" uuid,
+                "nomenclature" uuid,
+                "quantity" numeric,
+                CONSTRAINT "pk_stock_reserves" PRIMARY KEY ("recorder", "line_number")
+            );
+
+            """, store.Sql.CreateScript());
+    }
+
+    [Fact]
     public void Every_catalog_gets_its_table_and_the_indexes_of_its_hierarchy_its_owner_and_its_code_series()
     {
         using var store = new InfobaseStore(options => options

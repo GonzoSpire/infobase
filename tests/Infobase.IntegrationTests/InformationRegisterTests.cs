@@ -307,4 +307,30 @@ public sealed class InformationRegisterTests(PostgresFixture fixture)
         var record = Assert.Single(await second.RecordsAsync<Price>(x => x.Nomenclature == nomenclature, Ct));
         Assert.Contains(record.Value, new[] { 1m, 2m });
     }
+
+    [Fact]
+    public async Task A_register_subordinate_to_a_recorder_and_without_periodicity_keeps_the_records_of_its_recorders()
+    {
+        Assert.SkipUnless(fixture.Available, "PostgreSQL is not available");
+        await using var store = fixture.CreateStore();
+        await using var session = await store.OpenSessionAsync(Ct);
+        var warehouse = Guid.NewGuid();
+        var nomenclature = Guid.NewGuid();
+        var first = Guid.NewGuid();
+        var second = Guid.NewGuid();
+
+        await session.WriteAsync(TestSupport.Reserves(first, new StockReserve { Warehouse = warehouse, Nomenclature = nomenclature, Quantity = 3m }), Ct);
+        await session.WriteAsync(TestSupport.Reserves(second, new StockReserve { Warehouse = warehouse, Nomenclature = nomenclature, Quantity = 5m }), Ct);
+        // The second write of the first recorder replaces its records and leaves the others alone, as in any register subordinate to a recorder.
+        await session.WriteAsync(TestSupport.Reserves(first, new StockReserve { Warehouse = warehouse, Nomenclature = nomenclature, Quantity = 7m }), Ct);
+
+        var records = await session.RecordsAsync<StockReserve>(x => x.Warehouse == warehouse, Ct);
+
+        Assert.Equal(2, records.Count);
+        Assert.Equal(7m, records.Single(record => record.Recorder == first).Quantity);
+        Assert.Equal(5m, records.Single(record => record.Recorder == second).Quantity);
+        Assert.All(records, record => Assert.Equal(default, record.Period));
+        Assert.Contains("has no periodicity",
+            (await Assert.ThrowsAsync<InvalidOperationException>(() => session.SliceLastAsync<StockReserve>(store.Local(2026, 3, 15), cancellationToken: Ct))).Message);
+    }
 }
