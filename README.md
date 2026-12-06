@@ -257,15 +257,11 @@ await session.RecalculateTotalsAsync<StockMovement>();
 
 ## Documentation
 
-The [Wiki](https://github.com/GonzoSpire/infobase/wiki) is the reference of the registers and the catalogs: [how a record class is declared and checked](https://github.com/GonzoSpire/infobase/wiki/Registers), [record sets](https://github.com/GonzoSpire/infobase/wiki/Record-Sets), [every virtual table and the rows it answers](https://github.com/GonzoSpire/infobase/wiki/Virtual-Tables), [time and periodicity](https://github.com/GonzoSpire/infobase/wiki/Time-and-Periodicity), [conditions](https://github.com/GonzoSpire/infobase/wiki/Conditions), [totals](https://github.com/GonzoSpire/infobase/wiki/Totals), [catalogs: hierarchy, owners, codes and elements](https://github.com/GonzoSpire/infobase/wiki/Catalogs), [references to an element](https://github.com/GonzoSpire/infobase/wiki/Catalogs#references), [queries over the elements of a catalog](https://github.com/GonzoSpire/infobase/wiki/Queries) and [storage](https://github.com/GonzoSpire/infobase/wiki/Storage). This README stays the overview.
+The [Wiki](https://github.com/GonzoSpire/infobase/wiki) is the reference of the registers and the catalogs: [how a record class is declared and checked](https://github.com/GonzoSpire/infobase/wiki/Registers), [record sets](https://github.com/GonzoSpire/infobase/wiki/Record-Sets), [every virtual table and the rows it answers](https://github.com/GonzoSpire/infobase/wiki/Virtual-Tables), [time and periodicity](https://github.com/GonzoSpire/infobase/wiki/Time-and-Periodicity), [conditions](https://github.com/GonzoSpire/infobase/wiki/Conditions), [totals](https://github.com/GonzoSpire/infobase/wiki/Totals), [catalogs: hierarchy, owners, codes and elements](https://github.com/GonzoSpire/infobase/wiki/Catalogs), [references to an element](https://github.com/GonzoSpire/infobase/wiki/Catalogs#references), [queries over the elements of a catalog](https://github.com/GonzoSpire/infobase/wiki/Queries), [storage](https://github.com/GonzoSpire/infobase/wiki/Storage) and [tenants](https://github.com/GonzoSpire/infobase/wiki/Tenants). This README stays the overview.
 
 ## Semantics
 
-Period boundaries are read as in 1C:
-
-- A date without time is a boundary, the start of that day. `BalanceAsync(stock, date)` answers the balance at the start of the day; the records of that day are still ahead.
-- A date with time is a moment. The records with that moment are part of the slice of the last records and of the balance.
-- A period of turnovers runs from its begin, included, to its end, not included.
+Period boundaries are read as in 1C: a date without time is a boundary, the start of that day, and the records of that day are still ahead; a date with time is a moment, and the records with that moment are part of the slice of the last records and of the balance; a period of turnovers runs from its begin, included, to its end, not included.
 
 The virtual tables:
 
@@ -276,119 +272,29 @@ The virtual tables:
 | `TurnoversAsync` | The income and the expense (the turnover, for a turnover register) of a period: as a whole, per recorder, or per interval |
 | `BalanceAndTurnoversAsync` | The balance at the start, the income, the expense, the turnover and the balance at the end of every interval |
 
-More rules:
-
-- Combinations of dimensions where every balance (or every turnover) is zero are left out.
-- A condition applies to the records before they are aggregated, like the Condition parameter in 1C.
-- A virtual table groups by all the dimensions, or by those a `grouping` names: `grouping: x => x.Warehouse`, or `grouping: x => new { x.Warehouse, x.Kind }` for several, in the order given. Only a dimension can be named. With `grouping: x => new { }` the rows are the totals of what the condition selects.
-- A `having` applies to the rows after they are calculated, together with the rule about zero: `having: row => row.QuantityIncome > 0m` over the row class of `TurnoversAsync` and `BalanceAndTurnoversAsync`, `having: x => x.Quantity > 0m` over the record class of `BalanceAsync`. A property that is not a column of the table is refused when the statement is built.
-- The period of a record is rounded down to the periodicity of its register: day, week from Monday, decade, month, quarter, half-year or year. An accumulation register has one period for the whole set of a recorder, exact to a second.
-- A record of a periodic register is not written without a period: the write is refused before the database is touched, and the sentence names the record, as it names the set of an accumulation register written without the period of its records. On the set of an information register `Period` is refused too: every record has its own.
-- The rounding never moves a period. The calendar of .NET ends on 31 December 9999; in a zone east of UTC its last hours are the first day of year 10000, and a period there is stored as the moment it is. A movement in the last interval of the clock is written like any other and changes no total.
-- Intervals and rounding are counted in the time zone of the store: the zone of the machine by default; `WithTimeZone` changes it.
-- In `BalanceAndTurnoversAsync`, a combination that had a balance before the period but no movements in it gets the first interval.
+The period of a record is rounded down to the periodicity of its register, and intervals and rounding are counted in the time zone of the store, the zone of the machine by default; `WithTimeZone` changes it. A condition applies to the records before they are aggregated, and combinations where every value is zero are left out. Every rule of the boundaries, the rounding, the `grouping` and the `having` is on the [Time and Periodicity](https://github.com/GonzoSpire/infobase/wiki/Time-and-Periodicity) and [Conditions](https://github.com/GonzoSpire/infobase/wiki/Conditions) pages of the Wiki.
 
 ## Catalogs
 
-A catalog is an element class marked with `[Catalog]`. Its standard attributes are `Id`, `Code`, `Description`, `Parent`, `IsGroup`, `Owner` and `DeletionMark`; which of them it stores follows from the attribute of the catalog, and `Predefined` follows from the declarations of the class. `Version` is the version of the row of an element: no column of its own is stored for it.
-
-- `Hierarchy`: `None` (flat), `GroupsAndElements` (only a group can be a parent) or `Elements` (an element can be the parent of another; there are no groups).
-- `Owner`: the element class of the catalog that owns this one. Every element and group of an owned catalog has an owner, and so does its parent: an element and its parent have one owner.
-- `CodeLength` (0: no code) and `DescriptionLength` (150 by default). In a catalog with a code every element has one, and an empty code is refused; a group may have none, and comes before the coded elements of its parent. A longer code or description is refused before the database is touched.
-- `CodeSeries`: where codes are unique. `WholeCatalog` by default, `WithinOwner`, `WithinParent` (the elements of the root share one series), or `None` to turn the check off.
-- `Autonumbering`: the library gives a code to an element written without one, a group too: `CodePrefix` of the element and the next number of the code series, with leading zeros in all the digits the code has left after the prefix (`00000000001`, `AB000000001`). As in 1C, the next number is one more than the greatest code stored, so a code given by hand moves the numbering past it, a transaction that is rolled back gives its number back, and the number of a deleted element that was the greatest is taken again. A numbered write locks its series until the transaction ends, so two writes never take one number, and runs in `ReadCommitted` alone. No table and no column are added for it.
-- `InsertAsync` gives an element without an id one; `UpdateAsync` writes a stored element and refuses one that is not stored. The kind of a stored element, a group or an element, cannot change.
-- `MoveAsync` moves an element of a hierarchical catalog under another parent, or to the root, in one statement: the element alone is written and everything under it goes with it without a write of its own, as in 1C. It takes the id, the new parent and the version when you want it checked, as a delete does. The parent is checked as an update checks it: nothing is written under a missing group, under an element where only a group can stand, under a parent of another owner or under the element itself or below it. A move changes the version of the moved element alone.
-- `InsertManyAsync`, `UpdateManyAsync` and `DeleteManyAsync` write a set of elements in one statement, as a whole: one refused element refuses the set and nothing is written, in the transaction of the caller too, and `CatalogWriteException` names every refused element with its reason. The elements of a set do not refer to one another: a group is written before what goes under it. In a set, an id or a code that is stored already is a refusal with its reason, not the exception of PostgreSQL.
-- `Version` is set by an insert and an update, and answered by every reader. An update writes only while the stored row is of that version: an element that was not read, or one changed by another session since, is refused. `DeleteAsync` and `SetDeletionMarkAsync` take the version as well when you want the same check there, and a mark changes the version of everything it reaches.
-- The library checks the parent and the owner inside the statement: nothing is written under a missing parent, under an element where only a group can stand, under a parent of another owner, under the element itself or below it, or with a missing owner. The owner of an element does not change while elements or groups of another owner are under it: move them out first. The tables have no foreign keys: the application's own SQL is not protected.
-- `SetDeletionMarkAsync` marks an element, everything under it in a hierarchy, and the elements of the catalogs owned by it and by everything under it, as in 1C. A marked element is read like any other.
-- `DeleteAsync` deletes an element only when nothing is under it, a group too; an owner takes the elements of its owned catalogs with it.
-- A catalog declares predefined elements in its class: a public static property marked `[Predefined]` answers an element as an insert takes it, and the name of the property is the name of the predefined element. `Parent` and `Owner` of the attribute name another declaration, of the same catalog or of the owner. The declaration is checked when the store is built. `EnsureCreatedAsync` writes the elements that are absent and changes nothing of those that are stored: a declaration removed from the class leaves its row. An element declared without a code gets the next one of its series in a catalog with autonumbering.
-- `GetPredefinedAsync` reads a predefined element by its name; a name the class does not declare is refused before the database is touched. A predefined element is read, updated and moved like any other, and `Predefined` is a field of a condition, `x => x.Predefined != null`. It is never deleted and never marked for deletion, and neither is an element whose delete or mark would reach one: the owner of one in the catalogs it owns, or a group with one under it.
-- Readers answer in the order of the catalog: by code, else by description, else by id. `SelectInHierarchyAsync` answers in depth first, a parent before its children, and `SelectByParentAsync`, `SelectByOwnerAsync` and `SelectInHierarchyAsync` take a condition, as `SelectAsync` does.
-- The same four readers answer a page: `offset` rows are left out and at most `limit` are answered, after the condition, in the order of the catalog. Without a `limit` every row is answered from the offset, so a last page is one with fewer rows than its limit; no reader counts the rows. A page is a place in the order, not a set of elements: an element written before that place makes a row repeat on the page read next. Pages read in one transaction of the `RepeatableRead` isolation level see one snapshot, as PostgreSQL keeps one for the whole transaction.
-- A query composes the parts a reader takes, call by call: `session.Query<Unit>().Where(x => x.Owner == lens.Id).OrderBy(x => x.Code).Page(offset: 40, limit: 20).ToListAsync()`, and `FirstAsync` or `CountAsync` answer the first element or the count. Every call answers a query of its own, nothing is filtered by default, and `id` ends every order; without an order a query answers in the order of the catalog. A query reads the whole catalog: the children of a parent are its condition, and a tree is read by `SelectInHierarchyAsync`.
-- A standard attribute the catalog does not store is left out of a write, as `Period` of a register without periodicity.
-- A requisite can be a reference to an element of another catalog: see [References](#references).
-- `ColumnName` of a requisite cannot be the name of a standard column, stored by the catalog or not, nor `path`, `visited` or `trail`, which the reader of a hierarchy gives to columns of its own.
+A catalog is an element class marked with `[Catalog]`; its standard attributes are `Id`, `Code`, `Description`, `Parent`, `IsGroup`, `Owner` and `DeletionMark`. A catalog is flat, hierarchical (groups and elements, or elements alone) or owned by another; the code is a string, unique by its series, and `Autonumbering` gives the next code to an element written without one. `Version` is the version of the row of an element, no column of its own: an update writes only while the row is of that version, as the optimistic lock of 1C does. The parent and the owner are checked by the library inside its statements: nothing is written under a missing parent, under a parent of another owner, under the element itself or below it, or with a missing owner. Elements are inserted, updated, deleted and marked one by one, `MoveAsync` moves one with everything under it in one statement, and `InsertManyAsync`, `UpdateManyAsync` and `DeleteManyAsync` write a set as a whole: one refused element refuses the set, and `CatalogWriteException` names every refused element with its reason. Readers answer in the order of the catalog, by code, else by description, else by id, and take a condition, a page or a whole hierarchy; a query composes conditions, an order and a page call by call. The attributes, the autonumbering, the predefined elements, the deletion mark and every check and reader are on the [Catalogs](https://github.com/GonzoSpire/infobase/wiki/Catalogs) and [Queries](https://github.com/GonzoSpire/infobase/wiki/Queries) pages of the Wiki.
 
 ## References
 
 A dimension of a register and a requisite of an element can be a reference to an element of a catalog. Its type is `Ref<TElement>`, with the element class of that catalog, so the library knows which catalog a field names. The column is a `uuid`, as it is for a `Guid`. The catalog must be in the store: one that is not is refused when the store is built. A resource cannot be a reference, since a resource is summed. The parent and the owner of an element are not references: the library always checks them.
 
-- `Ref<TElement>` holds the id of the element. It comes from a `Guid` or from an element: `Nomenclature = lens` stores `lens.Id`. `Ref<TElement>.Empty` is the empty reference, the one a `Guid.Empty` gives. The empty reference and a NULL name no element.
-- The check is a setting of the store, `WithReferenceChecks()`, and it is off by default. With it off, a reference is a `Guid` to the library, and no statement changes. With it on, a write is refused when a reference names an element that is not stored. A record set is refused with an `InvalidOperationException` before anything is written, so the records and the totals stay as they were. An element is refused by its insert or its update, with the reason as for a missing parent; a set of elements is refused as a whole, with `CatalogWriteException`. The elements of a set do not refer to one another.
-- `UsedByAsync<TElement>(id)` answers what refers to an element: one `ElementUse` for every field of a register or of a catalog that holds its id, with the number of records or of elements. It answers with the check off too, and after a delete, since the references stay. The empty reference is referred to by nothing.
-- `DeleteAsync` does not look at what refers to an element, as a delete from code does not in 1C:Enterprise. Ask `UsedByAsync` where the application wants to refuse it.
-- A condition compares a reference with a `Guid`, with an element or with a reference: `x => x.Nomenclature == lens.Id`. `x => ids.Contains(x.Nomenclature)` takes a `Ref<TElement>[]`.
-- No index stands on a requisite, on the description or on a column that holds a reference: the script indexes the columns the library reads by alone, and an application makes its own where a condition reads often. `UsedByAsync` reads every table that has the reference.
+`Ref<TElement>` holds the id of the element and comes from a `Guid` or from an element: `Nomenclature = lens` stores `lens.Id`. The check is a setting of the store, `WithReferenceChecks()`, and it is off by default: with it on, a write is refused when a reference names an element that is not stored, and nothing is written. `UsedByAsync<TElement>(id)` answers what refers to an element, with the check off too and after a delete, since the references stay; `DeleteAsync` does not look at what refers to an element, as a delete from code does not in 1C:Enterprise. The empty reference, the conditions over a reference and the sentences of a refusal are on the [References](https://github.com/GonzoSpire/infobase/wiki/Catalogs#references) part of the Catalogs page of the Wiki.
 
 ## Totals
 
-`TotalsPeriodicity` of the attribute of a balance register, from `Day` to `Year`, gives it a totals table. For every combination of dimensions, `reg.stock_totals` holds the balance at the start of every interval. `BalanceAsync` reads it instead of summing the whole history: the totals of the interval of the moment and the movements since the start of the interval.
-
-- `RecalculateTotalsAsync<T>()` builds the totals from the movements. Run it once when a register with movements gets its totals, and when its movements were changed without the library. `from` keeps the totals of the earlier intervals. It reads every movement, so run it as a job: the writes of the register wait until it ends.
-- A write corrects the totals itself, by the difference between its records and the records of the recorder it replaces. The totals are current right after a write, also one dated in the past.
-- The first write after the start of an interval opens the new interval for every combination. A register that never had movements gets its totals from its first write.
-- A write and a recalculation run in `ReadCommitted` alone: in a transaction of another isolation level, the write of a register with totals is refused.
-- A condition over the dimensions alone is answered from the totals: it selects whole combinations. Any other condition sums the movements.
-- A register that keeps totals needs numeric resources, dimensions that are never null, and a name of at most 50 characters.
-
-Without `TotalsPeriodicity` nothing changes: no table, and a write is what it was.
+`TotalsPeriodicity` of the attribute of a balance register, from `Day` to `Year`, gives it a totals table: for every combination of dimensions it holds the balance at the start of every interval, and `BalanceAsync` reads it instead of summing the whole history. Every write corrects the totals itself, by the difference between its records and the records of the recorder it replaces, so the totals are current right after a write, also one dated in the past. `RecalculateTotalsAsync<T>()` builds them from the movements: run it once when the register gets its totals, and when its movements were changed without the library. A write and a recalculation run in `ReadCommitted` alone. Without `TotalsPeriodicity` nothing changes: no table, and a write is what it was. The rules are on the [Totals](https://github.com/GonzoSpire/infobase/wiki/Totals) page of the Wiki.
 
 ## Storage
 
-The schema `reg`, one table per register. The columns `period`, `recorder`, `line_number` and `movement` depend on the kind of the register; then come the fields by kind, the dimensions, the resources and the requisites, each in the order of their declaration. Column names are the snake_case form of the property names, and the column type is derived from the property type; both can be set in the field attribute.
-
-| Register | Primary key |
-|---|---|
-| Information register with independent write mode | The period and the dimensions: the key of a record |
-| Information register subordinate to a recorder, accumulation register | `recorder`, `line_number` |
-
-Periodic registers with dimensions get an index `ix_<name>_dims` on the dimensions and the period. PostgreSQL gives an identifier 63 bytes, so keep the name of such a register to 55 characters: with a longer one the server cuts the name of the index. A register with totals gets its table `reg.<name>_totals` and an index `ix_<name>_period` on the period of its records, and refuses a name longer than 50 characters. `EnsureCreated` is safe to run again; for managed migrations take `store.Sql.CreateScript()`.
-
-The catalogs are in the schema `cat`, one table per catalog, named after it. The columns `id`, `deletion_mark`, `predefined` and the requisites are always there; `code` (`varchar(CodeLength)`), `description` (`varchar(DescriptionLength)`), `parent`, `is_group` and `owner` come when the catalog has them. The primary key is `id`. A hierarchical catalog gets `ix_<name>_parent`, an owned one `ix_<name>_owner`, and one with a code series the unique index `ux_<name>_code`, on the rows with a code alone where a group may have none. A catalog with predefined elements gets the unique index `ux_<name>_predef` on the rows that have a name. No index stands on a requisite or on the description: an application makes its own where a condition reads often. The column `predefined` stands on every table, so that a declaration can come later, and the statements of a catalog name it from its first declaration on. An index that exists is not altered: the partial index is for a new store, as tenancy is, and on an older one a second group without a code is refused as a duplicate. A store made before the column works as it did, and a catalog that gets predefined elements on one of its tables is refused by `EnsureCreated` until the column is added by hand; the index comes with the next run. No column stores the version of an element: it is the system column `xmin` of its row. A catalog name has at most 53 characters, so that every index name fits in 63 bytes. The part of the script that creates the catalogs comes only when the model has one.
-
-A store that keeps tenants starts every table with the column `tenant_id`, and every key and index with it: see [Tenants](#tenants). Autonumbering adds no table, no sequence and no column: the next number is read from the codes stored.
+The schema `reg`, one table per register; the schema `cat`, one table per catalog, named after it. The columns follow the fields in the order of their declaration, and the snake_case column name and the column type can be set in the field attribute. The primary key of a register is the key of a record, or `recorder` and `line_number`; of a catalog it is `id`. No foreign keys: the parent, the owner and a reference where the store checks one are checked by the library alone. `EnsureCreated` is safe to run again; for managed migrations take `store.Sql.CreateScript()`. The columns of every table, the keys and the indexes are listed on the [Storage](https://github.com/GonzoSpire/infobase/wiki/Storage) page of the Wiki.
 
 ## Tenants
 
-A store can keep tenants: the rows of one customer of the application are never seen or changed on behalf of another, and PostgreSQL itself enforces it. Tenancy is a setting of the store; without it nothing of this section exists.
-
-```csharp
-await using var store = new InfobaseStore(options => options
-    .WithConnectionString(connectionString)
-    .WithTenancy()                              // the column tenant_id and the setting infobase.tenant_id
-    .Register<Price>()
-    .Catalog<Nomenclature>());
-
-// The application sets the tenant inside its transaction, before it reads or writes.
-await using var connection = new NpgsqlConnection(connectionString);
-await connection.OpenAsync();
-await using var transaction = await connection.BeginTransactionAsync();
-await using (var set = new NpgsqlCommand("SELECT set_config('infobase.tenant_id', $1, true)", connection, transaction))
-{
-    set.Parameters.AddWithValue(tenantId.ToString());
-    await set.ExecuteNonQueryAsync();
-}
-
-// The session rides the connection and the transaction of the application.
-await using var session = await store.OpenSessionAsync(connection, transaction);
-var prices = await session.SliceLastAsync<Price>(date);
-await transaction.CommitAsync();
-```
-
-- The tenant is the standard column `tenant_id` of every table. A record and an element have no field for it: it is no dimension, and it takes no part in a slice or in a grouping.
-- PostgreSQL fills the column and lets a session see the rows of the tenant of its transaction alone, by the setting `infobase.tenant_id`. Set it inside the transaction, with `set_config(..., true)`: a setting of the session outlives the transaction and reaches the next user of the pooled connection.
-- Every key and index starts with `tenant_id`. A code, an id and a recorder are unique within a tenant, and two tenants can hold one key of a register.
-- The autonumbering numbers every tenant apart, from the codes of that tenant alone, and its lock is that of the tenant's own series: a tenant does not wait for the numbering of another.
-- `CreateScript` and `EnsureCreated` enable and force the row-level security of every table and create its policy `tenant`. A superuser and a role with `BYPASSRLS` see every tenant: run the application under neither. A policy the application replaced is kept when the script runs again.
-- A session of such a store works in the transaction of the caller and owns nothing of it: `OpenSessionAsync(connection, transaction)` neither closes the connection nor commits or rolls back the transaction. Without a transaction the session refuses to read and to write, because nothing would be read and nothing written: the column takes no NULL and the policy shows no row.
-- The totals are those of the tenant of the transaction. Their table is locked as a whole: a recalculation, or the first write of a tenant without totals, pauses the writes of the register in every tenant while it runs.
-- The names are yours: `WithTenancy("customer_id", "app.customer_id")`. No field can map to the column of the tenant.
-- The predefined elements are rows of a tenant, and `EnsureCreated` writes none of them. The application writes them with `session.WritePredefinedAsync()` in the transaction of a tenant when it creates it: every tenant then has its own, with ids of its own.
-- `EnsureCreated` adds nothing to a table that exists: tenancy is for a new store.
+A store can keep tenants: the rows of one customer of the application are never seen or changed on behalf of another, and PostgreSQL itself enforces it. `WithTenancy()` starts every table with the column `tenant_id`, and PostgreSQL fills it from the setting `infobase.tenant_id`, which the application sets inside its transaction, with `set_config(..., true)`, before it reads or writes. A session of such a store works in the transaction of the caller and refuses to read and to write without one: without a setting the policy shows no row and the column takes no NULL. The script, the keys and the indexes, the numbering per tenant, the totals and the predefined elements under tenancy are on the [Tenants](https://github.com/GonzoSpire/infobase/wiki/Tenants) page of the Wiki.
 
 ## Differences from 1C
 
