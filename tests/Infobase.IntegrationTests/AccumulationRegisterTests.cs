@@ -450,4 +450,25 @@ public sealed class AccumulationRegisterTests(PostgresFixture fixture)
         Assert.Contains("has no balances",
             (await Assert.ThrowsAsync<InvalidOperationException>(() => session.BalanceAsync<Sale>(first.AddDays(2), cancellationToken: Ct))).Message);
     }
+
+    [Fact]
+    public async Task The_turnovers_of_the_day_the_zone_skips_midnight_start_where_the_rounding_starts()
+    {
+        Assert.SkipUnless(fixture.Available, "PostgreSQL is not available");
+        // In Cairo the clocks go forward at midnight on 24 April 2026, and that midnight is on no clock: the day began at 22:00 UTC the day before.
+        await using var store = fixture.CreateStore(timeZone: TimeZoneInfo.FindSystemTimeZoneById("Africa/Cairo"));
+        await using var session = await store.OpenSessionAsync(Ct);
+        var warehouse = Guid.NewGuid();
+        var nomenclature = Guid.NewGuid();
+        var noon = store.Local(2026, 4, 24, 12, 0, 0);
+        await session.WriteAsync(TestSupport.Stock(noon, Guid.NewGuid(), TestSupport.Income(warehouse, nomenclature, 3m, 30m)), Ct);
+
+        var row = Assert.Single(await session.TurnoversAsync<StockMovement, StockTurnoverRow>(
+            store.Local(2026, 4, 24), store.Local(2026, 4, 25), TurnoverPeriodicity.Day, x => x.Warehouse == warehouse, cancellationToken: Ct));
+
+        // The SQL cuts the day where PostgreSQL starts it, and it is the moment Normalize answers for its start.
+        Assert.Equal(RegisterPeriod.Normalize(RegisterPeriodicity.Day, noon, store.TimeZone), row.Period);
+        Assert.Equal(new DateTimeOffset(2026, 4, 24, 0, 0, 0, TimeSpan.FromHours(2)), row.Period);
+        Assert.Equal(3m, row.QuantityIncome);
+    }
 }

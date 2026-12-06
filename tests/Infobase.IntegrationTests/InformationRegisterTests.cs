@@ -307,4 +307,20 @@ public sealed class InformationRegisterTests(PostgresFixture fixture)
         var record = Assert.Single(await second.RecordsAsync<Price>(x => x.Nomenclature == nomenclature, Ct));
         Assert.Contains(record.Value, new[] { 1m, 2m });
     }
+
+    [Fact]
+    public async Task A_record_of_the_day_the_zone_skips_midnight_is_written_at_the_start_of_that_day()
+    {
+        Assert.SkipUnless(fixture.Available, "PostgreSQL is not available");
+        // In Cairo the clocks go forward at midnight on 24 April 2026, and that midnight is on no clock: the day began at 22:00 UTC the day before.
+        await using var store = fixture.CreateStore(timeZone: TimeZoneInfo.FindSystemTimeZoneById("Africa/Cairo"));
+        await using var session = await store.OpenSessionAsync(Ct);
+        var nomenclature = Guid.NewGuid();
+        var priceType = Guid.NewGuid();
+
+        await session.WriteAsync(TestSupport.Prices(TestSupport.Price(store.Local(2026, 4, 24, 12, 0, 0), nomenclature, priceType, 100m)), Ct);
+
+        var record = Assert.Single(await session.RecordsAsync<Price>(x => x.Nomenclature == nomenclature, Ct));
+        Assert.Equal(new DateTimeOffset(2026, 4, 24, 0, 0, 0, TimeSpan.FromHours(2)), record.Period);
+    }
 }

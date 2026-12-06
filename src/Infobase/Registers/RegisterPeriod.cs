@@ -17,7 +17,9 @@ public static class RegisterPeriod
     /// year 1 in a zone east of UTC, answers <see cref="DateTimeOffset.MinValue"/>. A start whose
     /// clock time lies in year 10000, as the last hours of year 9999 do east of UTC, answers the
     /// moment it stands for with the offset of UTC: no <see cref="DateTimeOffset"/> holds a clock
-    /// of year 10000.
+    /// of year 10000. A clock time the zone skips, as the midnight of the day its summer time
+    /// starts at midnight, stands for the moment the interval began: it is read with the offset in
+    /// effect before the clocks were put forward, as PostgreSQL reads it.
     /// </summary>
     public static DateTimeOffset Normalize(RegisterPeriodicity periodicity, DateTimeOffset value, TimeZoneInfo timeZone)
     {
@@ -102,8 +104,14 @@ public static class RegisterPeriod
     {
         // The calendar being the same 400 years on, the offset of the zone at a clock past the end of DateTime is read 400 years earlier.
         var later = clock > DateTime.MaxValue.Ticks ? FourHundredYears : 0;
-        var utc = TimeZoneInfo.ConvertTimeToUtc(new DateTime(clock - later, DateTimeKind.Unspecified), timeZone);
-        var offset = timeZone.GetUtcOffset(utc);
+        var wall = new DateTime(clock - later, DateTimeKind.Unspecified);
+
+        // A clock the zone skips, as the midnight of the day its summer time starts at midnight, stands for the moment the interval began:
+        // it is read with the offset in effect before the clocks were put forward, as PostgreSQL reads it. An invalid clock is in no
+        // summer time, and GetUtcOffset answers that offset for it.
+        var offset = timeZone.IsInvalidTime(wall)
+            ? timeZone.GetUtcOffset(wall)
+            : timeZone.GetUtcOffset(TimeZoneInfo.ConvertTimeToUtc(wall, timeZone));
         var instant = clock - offset.Ticks;
         if (instant < 0)
         {

@@ -562,6 +562,24 @@ public sealed class TotalsTests(PostgresFixture fixture)
         }
     }
 
+    [Fact]
+    public async Task A_write_of_the_day_before_the_zone_skips_midnight_is_carried_to_that_day()
+    {
+        Assert.SkipUnless(fixture.Available, "PostgreSQL is not available");
+        // In Cairo the clocks go forward at midnight on 24 April 2026, and that midnight is on no clock: a write the evening before opens the interval that starts there.
+        await using var store = fixture.CreateStore(timeZone: TimeZoneInfo.FindSystemTimeZoneById("Africa/Cairo"));
+        await using var session = await store.OpenSessionAsync(Ct);
+        var nomenclature = Guid.NewGuid();
+        var shop = $"cairo-{Guid.NewGuid():N}";
+        Expression<Func<BatchStockMovement, bool>> mine = x => x.Store == shop && x.Nomenclature == nomenclature;
+        await session.WriteAsync(TestSupport.BatchStock(store.Local(2026, 4, 23, 20, 0, 0), Guid.NewGuid(), TestSupport.BatchIncome(shop, nomenclature, 5m)), Ct);
+
+        // The start of the 24th is the moment the clocks were put forward, and the income of the evening before is in the totals of that day and of the day after.
+        Assert.Empty(await session.BalanceAsync<BatchStockMovement>(store.Local(2026, 4, 23), mine, cancellationToken: Ct));
+        Assert.Equal(5m, Assert.Single(await session.BalanceAsync<BatchStockMovement>(store.Local(2026, 4, 24), mine, cancellationToken: Ct)).Quantity);
+        Assert.Equal(5m, Assert.Single(await session.BalanceAsync<BatchStockMovement>(store.Local(2026, 4, 25), mine, cancellationToken: Ct)).Quantity);
+    }
+
     // January: 10 lenses come in. February: 4 go out, and 5 frames come in. March: 6 lenses go out.
     private static async Task<Goods> WriteGoodsAsync(InfobaseStore store, InfobaseSession session)
     {
