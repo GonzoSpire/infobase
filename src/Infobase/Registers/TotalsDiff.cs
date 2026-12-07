@@ -20,13 +20,13 @@ internal static class TotalsDiff
     /// so that two writes take the same rows in the same order.
     /// </summary>
     /// <param name="register">The register that keeps the totals; its periodicity of totals gives the intervals.</param>
-    /// <param name="timeZone">The time zone of the store, in which the intervals start.</param>
+    /// <param name="zone">The time zone of the store as PostgreSQL keeps it, in which the intervals start.</param>
     /// <param name="stored">The records of the recorder as they are stored.</param>
     /// <param name="written">The records of the set, prepared.</param>
     /// <param name="horizon">The latest start of an interval the totals cover.</param>
     public static List<TotalsRowChange> Rows(
         RegisterDefinition register,
-        TimeZoneInfo timeZone,
+        RegisterZone zone,
         IReadOnlyList<InformationRecord> stored,
         IReadOnlyList<InformationRecord> written,
         DateTimeOffset horizon)
@@ -41,11 +41,11 @@ internal static class TotalsDiff
         foreach (var change in changes.Values.Where(change => !change.IsZero()))
         {
             // No interval follows the last one of the clock: a record there is carried nowhere, whatever the horizon.
-            var interval = RegisterPeriod.Next(periodicity, RegisterPeriod.Normalize(periodicity, change.Period, timeZone), timeZone);
+            var interval = RegisterPeriod.Next(periodicity, RegisterPeriod.Normalize(periodicity, change.Period, zone), zone);
             while (interval is { } within && within <= horizon)
             {
                 Add(register, rows, within, change.Dimensions, change);
-                interval = RegisterPeriod.Next(periodicity, within, timeZone);
+                interval = RegisterPeriod.Next(periodicity, within, zone);
             }
         }
 

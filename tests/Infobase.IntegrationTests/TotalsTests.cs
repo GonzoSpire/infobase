@@ -225,7 +225,7 @@ public sealed class TotalsTests(PostgresFixture fixture)
         await session.RecalculateTotalsAsync<MonthlyStockMovement>(cancellationToken: Ct);
 
         // The interval of today is closed again, as it is before its first write.
-        var current = RegisterPeriod.Normalize(RegisterPeriodicity.Month, DateTimeOffset.UtcNow, store.TimeZone);
+        var current = RegisterPeriod.Normalize(RegisterPeriodicity.Month, DateTimeOffset.UtcNow, store.Zone);
         await ExecuteAsync(session, "DELETE FROM \"reg\".\"monthly_stock_totals\" WHERE \"period\" >= @p", new NpgsqlParameter("@p", current.ToUniversalTime()));
 
         // Until an interval is opened, the balance is summed from the movements.
@@ -427,7 +427,7 @@ public sealed class TotalsTests(PostgresFixture fixture)
         Assert.Empty(await session.BalanceAsync<BatchStockMovement>(store.Local(2026, 3, 13), central, cancellationToken: Ct));
 
         // The interval of today is closed again: the horizon falls back to the 12th of March.
-        var current = RegisterPeriod.Normalize(RegisterPeriodicity.Day, DateTimeOffset.UtcNow, store.TimeZone);
+        var current = RegisterPeriod.Normalize(RegisterPeriodicity.Day, DateTimeOffset.UtcNow, store.Zone);
         await ExecuteAsync(session, "DELETE FROM \"reg\".\"batch_stock_totals\" WHERE \"period\" >= @p", new NpgsqlParameter("@p", current.ToUniversalTime()));
 
         await session.WriteAsync(TestSupport.BatchStock(DateTimeOffset.UtcNow, Guid.NewGuid(), TestSupport.BatchIncome("central", item, 1m)), Ct);
@@ -580,6 +580,31 @@ public sealed class TotalsTests(PostgresFixture fixture)
         Assert.Equal(5m, Assert.Single(await session.BalanceAsync<BatchStockMovement>(store.Local(2026, 4, 25), mine, cancellationToken: Ct)).Quantity);
     }
 
+    [Fact]
+    public async Task A_balance_after_a_recalculation_and_a_write_is_read_from_the_totals_on_the_rules_of_the_zone_as_PostgreSQL_keeps_them()
+    {
+        Assert.SkipUnless(fixture.Available, "PostgreSQL is not available");
+        // PostgreSQL keeps Asuncion at UTC-3 from October of 2024 on, where data that knows nothing of that reads UTC-4 in June. A rounding
+        // on that data looks for the rows of a recalculation an hour later than PostgreSQL stands them and finds none, so that every balance
+        // sums the movements. A write then puts rows at the midnight of that data, with its difference alone, and a balance finds the write
+        // alone: 2 on hand where 14 are.
+        await using var store = fixture.CreateStore(timeZone: TimeZoneInfo.FindSystemTimeZoneById("America/Asuncion"));
+        await using var session = await store.OpenSessionAsync(Ct);
+        var nomenclature = Guid.NewGuid();
+        var shop = $"asuncion-{Guid.NewGuid():N}";
+        Expression<Func<BatchStockMovement, bool>> mine = x => x.Store == shop && x.Nomenclature == nomenclature;
+        await session.WriteAsync(TestSupport.BatchStock(store.Local(2026, 6, 10), Guid.NewGuid(), TestSupport.BatchIncome(shop, nomenclature, 5m)), Ct);
+        await session.WriteAsync(TestSupport.BatchStock(store.Local(2026, 6, 12), Guid.NewGuid(), TestSupport.BatchIncome(shop, nomenclature, 7m)), Ct);
+        await session.RecalculateTotalsAsync<BatchStockMovement>(cancellationToken: Ct);
+
+        Assert.Equal(12m, Assert.Single(await session.BalanceAsync<BatchStockMovement>(store.Local(2026, 6, 21), mine, cancellationToken: Ct)).Quantity);
+
+        await session.WriteAsync(TestSupport.BatchStock(store.Local(2026, 6, 20), Guid.NewGuid(), TestSupport.BatchIncome(shop, nomenclature, 2m)), Ct);
+
+        // The rows of the recalculation and of the write stand on one midnight, and the balance is the whole of them.
+        Assert.Equal(14m, Assert.Single(await session.BalanceAsync<BatchStockMovement>(store.Local(2026, 6, 21), mine, cancellationToken: Ct)).Quantity);
+    }
+
     // January: 10 lenses come in. February: 4 go out, and 5 frames come in. March: 6 lenses go out.
     private static async Task<Goods> WriteGoodsAsync(InfobaseStore store, InfobaseSession session)
     {
@@ -627,14 +652,14 @@ public sealed class TotalsTests(PostgresFixture fixture)
     private static DateTimeOffset DayHorizon(InfobaseStore store) => Horizon(store, RegisterPeriodicity.Day);
 
     private static DateTimeOffset Horizon(InfobaseStore store, RegisterPeriodicity periodicity) =>
-        RegisterPeriod.Next(periodicity, RegisterPeriod.Normalize(periodicity, DateTimeOffset.UtcNow, store.TimeZone), store.TimeZone)
+        RegisterPeriod.Next(periodicity, RegisterPeriod.Normalize(periodicity, DateTimeOffset.UtcNow, store.Zone), store.Zone)
             ?? throw new InvalidOperationException("No interval of the clock follows the current one.");
 
     private static List<DateTimeOffset> Intervals(InfobaseStore store, DateTimeOffset from, DateTimeOffset to)
     {
         var intervals = new List<DateTimeOffset>();
-        for (var interval = RegisterPeriod.Normalize(RegisterPeriodicity.Month, from, store.TimeZone); interval <= to;
-             interval = RegisterPeriod.Next(RegisterPeriodicity.Month, interval, store.TimeZone)
+        for (var interval = RegisterPeriod.Normalize(RegisterPeriodicity.Month, from, store.Zone); interval <= to;
+             interval = RegisterPeriod.Next(RegisterPeriodicity.Month, interval, store.Zone)
                  ?? throw new InvalidOperationException("No interval of the clock follows."))
         {
             intervals.Add(interval);

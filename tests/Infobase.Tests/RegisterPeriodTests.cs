@@ -4,12 +4,14 @@ namespace Infobase.Tests;
 
 public sealed class RegisterPeriodTests
 {
-    private static readonly TimeZoneInfo Plus3 = TimeZoneInfo.CreateCustomTimeZone("UTC+03", TimeSpan.FromHours(3), "UTC+03", "UTC+03");
+    private static readonly TimeSpan Plus3Hours = TimeSpan.FromHours(3);
 
-    private static readonly DateTimeOffset March15 = new(2026, 3, 15, 10, 30, 45, 678, Plus3.BaseUtcOffset);
+    private static readonly RegisterZone Plus3 = Zones.Fixed(Plus3Hours);
+
+    private static readonly DateTimeOffset March15 = new(2026, 3, 15, 10, 30, 45, 678, Plus3Hours);
 
     private static DateTimeOffset Plus3Time(int year, int month, int day, int hour = 0, int minute = 0, int second = 0) =>
-        new(year, month, day, hour, minute, second, Plus3.BaseUtcOffset);
+        new(year, month, day, hour, minute, second, Plus3Hours);
 
     [Fact]
     public void Day_drops_the_time()
@@ -104,7 +106,7 @@ public sealed class RegisterPeriodTests
     [Fact]
     public void The_last_hours_of_year_9999_west_of_UTC_stay_in_year_9999()
     {
-        var minus5 = TimeZoneInfo.CreateCustomTimeZone("UTC-05", TimeSpan.FromHours(-5), "UTC-05", "UTC-05");
+        var minus5 = Zones.Fixed(TimeSpan.FromHours(-5));
         var lastSecond = new DateTimeOffset(9999, 12, 31, 23, 59, 59, TimeSpan.Zero);
 
         Assert.Equal(lastSecond, RegisterPeriod.Normalize(RegisterPeriodicity.Second, lastSecond, minus5));
@@ -140,7 +142,7 @@ public sealed class RegisterPeriodTests
     [Fact]
     public void No_day_of_year_10000_starts_on_the_clock_west_of_UTC()
     {
-        var minus5 = TimeZoneInfo.CreateCustomTimeZone("UTC-05", TimeSpan.FromHours(-5), "UTC-05", "UTC-05");
+        var minus5 = Zones.Fixed(TimeSpan.FromHours(-5));
         var lastDay = new DateTimeOffset(9999, 12, 31, 0, 0, 0, TimeSpan.FromHours(-5));
 
         Assert.Null(RegisterPeriod.Next(RegisterPeriodicity.Day, lastDay, minus5));
@@ -159,7 +161,7 @@ public sealed class RegisterPeriodTests
     public void The_offset_is_the_one_of_the_start_of_the_interval()
     {
         // In New York the clocks go forward on March 8 of 2026: noon is UTC-4, midnight is UTC-5.
-        var zone = TimeZoneInfo.FindSystemTimeZoneById("America/New_York");
+        var zone = Zones.From(TimeZoneInfo.FindSystemTimeZoneById("America/New_York"));
         var noon = new DateTimeOffset(2026, 3, 8, 12, 0, 0, TimeSpan.FromHours(-4));
 
         var normalized = RegisterPeriod.Normalize(RegisterPeriodicity.Day, noon, zone);
@@ -178,12 +180,12 @@ public sealed class RegisterPeriodTests
     [InlineData("Atlantic/Azores", 2026, 3, 29, -1)]
     public void A_midnight_the_zone_skips_stands_for_the_moment_the_day_began(string zoneId, int year, int month, int day, int hours)
     {
-        var zone = TimeZoneInfo.FindSystemTimeZoneById(zoneId);
+        var zone = Zones.From(TimeZoneInfo.FindSystemTimeZoneById(zoneId));
         var dayBegan = new DateTimeOffset(year, month, day, 0, 0, 0, TimeSpan.FromHours(hours));
         var midnightBefore = new DateTime(year, month, day).AddDays(-1);
         var midnightAfter = new DateTime(year, month, day).AddDays(1);
-        var dayBefore = new DateTimeOffset(midnightBefore, zone.GetUtcOffset(midnightBefore));
-        var dayAfter = new DateTimeOffset(midnightAfter, zone.GetUtcOffset(midnightAfter));
+        var dayBefore = zone.ToMoment(midnightBefore);
+        var dayAfter = zone.ToMoment(midnightAfter);
 
         // The day began when the clocks were put forward, and its start is the midnight read with the offset of the day before. The day before is asked
         // a second back, not a tick: .NET puts the clocks of Santiago forward a millisecond before the midnight the zone skips.
@@ -200,8 +202,8 @@ public sealed class RegisterPeriodTests
     public void An_interval_that_starts_on_a_midnight_the_zone_skips_begins_at_the_moment_the_day_began()
     {
         // The first of October 2023 in Asuncion and Monday 22 March 2021 in Teheran are midnights the zone skips.
-        var asuncion = TimeZoneInfo.FindSystemTimeZoneById("America/Asuncion");
-        var tehran = TimeZoneInfo.FindSystemTimeZoneById("Asia/Tehran");
+        var asuncion = Zones.From(TimeZoneInfo.FindSystemTimeZoneById("America/Asuncion"));
+        var tehran = Zones.From(TimeZoneInfo.FindSystemTimeZoneById("Asia/Tehran"));
         var october = new DateTimeOffset(2023, 10, 1, 0, 0, 0, TimeSpan.FromHours(-4));
         var thatMonday = new DateTimeOffset(2021, 3, 22, 0, 0, 0, TimeSpan.FromHours(3.5));
 

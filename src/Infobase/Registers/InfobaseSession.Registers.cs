@@ -17,7 +17,9 @@ public sealed partial class InfobaseSession
     /// the keys of the written ones, and those matching the filter of the set. A register that
     /// keeps totals gets them corrected by the difference between the records of the set and the
     /// records they replace. In a store that checks references, the references of the set are read
-    /// before anything is written, and the set is refused while one names no stored element.
+    /// before anything is written, and the set is refused while one names no stored element. The
+    /// rules of the time zone of the store are read from PostgreSQL once, before the first period
+    /// is rounded.
     /// </summary>
     /// <exception cref="InvalidOperationException">
     /// The set cannot be written: a register subordinate to a recorder has no <c>Recorder</c>, an
@@ -33,7 +35,17 @@ public sealed partial class InfobaseSession
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
         var register = _store.Model.Get(typeof(T));
-        Prepare(register, set);
+        Check(register, set);
+        RequireTransaction();
+
+        // The rules of the zone are read once every refusal is made, as each of them leaves the database untouched.
+        if (register.HasTotals)
+        {
+            RequireReadCommitted(register);
+        }
+
+        var zone = await RequireTimeZoneAsync(cancellationToken);
+        Round(register, set, zone);
 
         await RunInTransactionAsync(token => WriteCoreAsync(register, set, token), cancellationToken);
     }
@@ -62,12 +74,14 @@ public sealed partial class InfobaseSession
                 $"The register '{register.Name}' keeps no totals: give it TotalsPeriodicity in its attribute to make it keep them.");
         }
 
+        RequireTransaction();
+        RequireReadCommitted(register);
+        await RequireTimeZoneAsync(cancellationToken);
         await RunInTransactionAsync(async token =>
         {
-            RequireReadCommitted(register);
             await ExecuteAsync(_store.Sql.LockTotals(register), token);
             var periodicity = register.TotalsPeriodicity!.Value;
-            var start = from is null ? DateTimeOffset.MinValue : RegisterPeriod.Normalize(periodicity, from.Value, _store.TimeZone);
+            var start = from is null ? DateTimeOffset.MinValue : RegisterPeriod.Normalize(periodicity, from.Value, _store.Zone);
             await BuildTotalsAsync(register, start, token);
         }, cancellationToken);
     }
@@ -109,16 +123,22 @@ public sealed partial class InfobaseSession
     /// of the moment. A grouping names the dimensions the rows are grouped by, like
     /// <c>x => x.Warehouse</c> or <c>x => new { x.Warehouse, x.Kind }</c>: the other dimensions of
     /// a row keep their default values. A condition over the columns leaves out the rows that do
-    /// not match it, like <c>x => x.Quantity > 0</c>.
+    /// not match it, like <c>x => x.Quantity > 0</c>. The rules of the time zone of the store are
+    /// read from PostgreSQL first when no session did, as a write reads them.
     /// </summary>
-    public Task<IReadOnlyList<T>> BalanceAsync<T>(
+    public async Task<IReadOnlyList<T>> BalanceAsync<T>(
         RegisterMoment moment,
         Expression<Func<T, bool>>? condition = null,
         Expression<Func<T, object?>>? grouping = null,
         Expression<Func<T, bool>>? having = null,
         CancellationToken cancellationToken = default)
-        where T : AccumulationRecord =>
-        QueryAsync<T>(_store.Sql.Balance(moment, condition, grouping, having), cancellationToken);
+        where T : AccumulationRecord
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        RequireTransaction();
+        await RequireTimeZoneAsync(cancellationToken);
+        return await QueryAsync<T>(_store.Sql.Balance<T>(moment, condition, grouping, having), cancellationToken);
+    }
 
     /// <summary>
     /// The turnovers of an accumulation register for a period: a row per combination of the
@@ -164,7 +184,7 @@ public sealed partial class InfobaseSession
     /// <c>&lt;Resource&gt;BalanceEnd</c>. A property of it names a column in a condition over
     /// the columns too.
     /// </typeparam>
-    public Task<IReadOnlyList<TRow>> BalanceAndTurnoversAsync<T, TRow>(
+    public async Task<IReadOnlyList<TRow>> BalanceAndTurnoversAsync<T, TRow>(
         DateTimeOffset begin,
         DateTimeOffset end,
         TurnoverPeriodicity periodicity = TurnoverPeriodicity.None,
@@ -172,40 +192,48 @@ public sealed partial class InfobaseSession
         Expression<Func<T, object?>>? grouping = null,
         Expression<Func<TRow, bool>>? having = null,
         CancellationToken cancellationToken = default)
-        where T : AccumulationRecord =>
-        QueryAsync<TRow>(_store.Sql.BalanceAndTurnovers<T, TRow>(begin, end, periodicity, condition, grouping, having), cancellationToken);
+        where T : AccumulationRecord
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        RequireTransaction();
+        await RequireTimeZoneAsync(cancellationToken);
+        return await QueryAsync<TRow>(_store.Sql.BalanceAndTurnovers<T, TRow>(begin, end, periodicity, condition, grouping, having), cancellationToken);
+    }
+
+    /// <summary>
+    /// The rules of the time zone of the store, read before a period is rounded: the store reads
+    /// them once, here on the connection of the session when no session did.
+    /// </summary>
+    private Task<RegisterZone> RequireTimeZoneAsync(CancellationToken cancellationToken) =>
+        _store.RequireTimeZoneAsync(Connection, Transaction, cancellationToken);
 
     /// <summary>Fills the standard fields of the records of a set and checks that the set can be written.</summary>
     internal void Prepare<T>(RegisterDefinition register, RegisterSet<T> set)
         where T : InformationRecord
     {
-        var records = set.Records;
+        Check(register, set);
+        Round(register, set, _store.Zone);
+    }
+
+    /// <summary>
+    /// Checks that a set can be written where no period is rounded, in the order recorder,
+    /// periods, dimensions: a write refuses the set here before the database is touched, and
+    /// reads the rules of the zone of the store after it alone.
+    /// </summary>
+    private static void Check<T>(RegisterDefinition register, RegisterSet<T> set)
+        where T : InformationRecord
+    {
         if (register.HasRecorder)
         {
-            var recorder = set.Recorder
-                ?? throw new InvalidOperationException($"The register '{register.Name}' is subordinate to a recorder: set Recorder of the set.");
-            RequirePeriods(register, set);
-            var period = register.AccumulationKind is null
-                ? (DateTimeOffset?)null
-                : RegisterPeriod.Normalize(RegisterPeriodicity.Second, set.Period, _store.TimeZone);
-            for (var index = 0; index < records.Count; index++)
+            if (set.Recorder is null)
             {
-                var record = records[index];
-                record.Recorder = recorder;
-                record.LineNumber = index + 1;
-                if (period is not null)
-                {
-                    record.Period = period.Value;
-                }
-                else if (register.IsPeriodic)
-                {
-                    record.Period = RegisterPeriod.Normalize(register.Periodicity, record.Period, _store.TimeZone);
-                }
+                throw new InvalidOperationException($"The register '{register.Name}' is subordinate to a recorder: set Recorder of the set.");
             }
 
+            RequirePeriods(register, set);
             if (register.HasTotals)
             {
-                RequireDimensions(register, records, "keeps totals");
+                RequireDimensions(register, set.Records, "keeps totals");
             }
 
             return;
@@ -217,7 +245,37 @@ public sealed partial class InfobaseSession
         }
 
         RequirePeriods(register, set);
-        RequireDimensions(register, records, "has independent write mode");
+        RequireDimensions(register, set.Records, "has independent write mode");
+    }
+
+    /// <summary>Fills the standard fields of the records of a set, rounds their periods, and refuses two records with one key.</summary>
+    private static void Round<T>(RegisterDefinition register, RegisterSet<T> set, RegisterZone zone)
+        where T : InformationRecord
+    {
+        var records = set.Records;
+        if (register.HasRecorder)
+        {
+            var recorder = set.Recorder!.Value;
+            var period = register.AccumulationKind is null
+                ? (DateTimeOffset?)null
+                : RegisterPeriod.Normalize(RegisterPeriodicity.Second, set.Period, zone);
+            for (var index = 0; index < records.Count; index++)
+            {
+                var record = records[index];
+                record.Recorder = recorder;
+                record.LineNumber = index + 1;
+                if (period is not null)
+                {
+                    record.Period = period.Value;
+                }
+                else if (register.IsPeriodic)
+                {
+                    record.Period = RegisterPeriod.Normalize(register.Periodicity, record.Period, zone);
+                }
+            }
+
+            return;
+        }
 
         // A double key would reach the primary key of the table in the middle of the write: the set is checked
         // first, whatever the periodicity.
@@ -226,7 +284,7 @@ public sealed partial class InfobaseSession
         {
             if (register.IsPeriodic)
             {
-                record.Period = RegisterPeriod.Normalize(register.Periodicity, record.Period, _store.TimeZone);
+                record.Period = RegisterPeriod.Normalize(register.Periodicity, record.Period, zone);
                 record.Recorder = null;
                 record.LineNumber = 0;
             }
@@ -428,7 +486,7 @@ public sealed partial class InfobaseSession
 
         if (horizon is not null)
         {
-            var rows = TotalsDiff.Rows(register, _store.TimeZone, stored, set.Records, horizon.Value);
+            var rows = TotalsDiff.Rows(register, _store.Zone, stored, set.Records, horizon.Value);
 
             // PostgreSQL takes 65535 parameters in a statement, and a write dated far back has a row per interval.
             foreach (var batch in rows.Chunk(TotalsRowsInAStatement))
@@ -533,7 +591,7 @@ public sealed partial class InfobaseSession
         while (horizon < target)
         {
             // The totals go as far as the clock does: no interval follows its last one.
-            if (RegisterPeriod.Next(register.TotalsPeriodicity!.Value, horizon, _store.TimeZone) is not { } next)
+            if (RegisterPeriod.Next(register.TotalsPeriodicity!.Value, horizon, _store.Zone) is not { } next)
             {
                 break;
             }
@@ -552,7 +610,7 @@ public sealed partial class InfobaseSession
     private DateTimeOffset AfterCurrentInterval(RegisterDefinition register)
     {
         var periodicity = register.TotalsPeriodicity!.Value;
-        return RegisterPeriod.Next(periodicity, RegisterPeriod.Normalize(periodicity, DateTimeOffset.UtcNow, _store.TimeZone), _store.TimeZone)
+        return RegisterPeriod.Next(periodicity, RegisterPeriod.Normalize(periodicity, DateTimeOffset.UtcNow, _store.Zone), _store.Zone)
             ?? DateTimeOffset.MaxValue;
     }
 

@@ -5,7 +5,7 @@ namespace Infobase.Tests;
 
 public sealed class TotalsDiffTests
 {
-    private static readonly TimeZoneInfo Utc = TimeZoneInfo.Utc;
+    private static readonly RegisterZone Utc = Zones.Fixed(TimeSpan.Zero);
 
     private static readonly RegisterDefinition Register = RegisterTypeInspector.Inspect(typeof(MonthlyStockMovement));
 
