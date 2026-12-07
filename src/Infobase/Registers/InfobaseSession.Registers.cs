@@ -19,7 +19,7 @@ public sealed partial class InfobaseSession
     /// records they replace. In a store that checks references, the references of the set are read
     /// before anything is written, and the set is refused while one names no stored element. The
     /// rules of the time zone of the store are read from PostgreSQL once, before the first period
-    /// is rounded.
+    /// is rounded: a write which rounds no period reads none.
     /// </summary>
     /// <exception cref="InvalidOperationException">
     /// The set cannot be written: a register subordinate to a recorder has no <c>Recorder</c>, an
@@ -38,14 +38,20 @@ public sealed partial class InfobaseSession
         Check(register, set);
         RequireTransaction();
 
-        // The rules of the zone are read once every refusal is made, as each of them leaves the database untouched.
+        // The rules of the zone are read once every refusal is made, as each of them leaves the database untouched, and only
+        // where a period is rounded: the records of an accumulation register take the period of the set, a periodic register
+        // rounds the period of every record, and the totals are corrected from those periods.
         if (register.HasTotals)
         {
             RequireReadCommitted(register);
         }
 
-        var zone = await RequireTimeZoneAsync(cancellationToken);
-        Round(register, set, zone);
+        if (register.IsPeriodic || register.AccumulationKind is not null)
+        {
+            await RequireTimeZoneAsync(cancellationToken);
+        }
+
+        Round(register, set, () => _store.Zone);
 
         await RunInTransactionAsync(token => WriteCoreAsync(register, set, token), cancellationToken);
     }
@@ -124,7 +130,8 @@ public sealed partial class InfobaseSession
     /// <c>x => x.Warehouse</c> or <c>x => new { x.Warehouse, x.Kind }</c>: the other dimensions of
     /// a row keep their default values. A condition over the columns leaves out the rows that do
     /// not match it, like <c>x => x.Quantity > 0</c>. The rules of the time zone of the store are
-    /// read from PostgreSQL first when no session did, as a write reads them.
+    /// read from PostgreSQL first when the register keeps totals and no session did: the totals
+    /// start where the rounding says.
     /// </summary>
     public async Task<IReadOnlyList<T>> BalanceAsync<T>(
         RegisterMoment moment,
@@ -136,7 +143,14 @@ public sealed partial class InfobaseSession
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
         RequireTransaction();
-        await RequireTimeZoneAsync(cancellationToken);
+
+        // The rules of the zone are read for the totals alone, which start where the rounding says: a balance summed
+        // from the movements is not charged for the read.
+        if (_store.Model.Get(typeof(T)).HasTotals)
+        {
+            await RequireTimeZoneAsync(cancellationToken);
+        }
+
         return await QueryAsync<T>(_store.Sql.Balance<T>(moment, condition, grouping, having), cancellationToken);
     }
 
@@ -173,7 +187,9 @@ public sealed partial class InfobaseSession
     /// keeps totals and the condition is over the dimensions alone, the balance at the start is
     /// read from them. A grouping names the dimensions the rows are grouped by, like
     /// <c>x => x.Warehouse</c>. A condition over the columns leaves out the rows that do not
-    /// match it, like <c>row => row.QuantityTurnover &lt; 0</c>.
+    /// match it, like <c>row => row.QuantityTurnover &lt; 0</c>. The rules of the time zone of
+    /// the store are read from PostgreSQL first when the rows are split by intervals and no
+    /// session did: the intervals are cut where the rounding says.
     /// </summary>
     /// <typeparam name="T">Record class of the register.</typeparam>
     /// <typeparam name="TRow">
@@ -196,7 +212,14 @@ public sealed partial class InfobaseSession
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
         RequireTransaction();
-        await RequireTimeZoneAsync(cancellationToken);
+
+        // The rules of the zone are read for the intervals alone, which are cut where the rounding says: the rows of
+        // the whole period are not charged for the read.
+        if (periodicity != TurnoverPeriodicity.None)
+        {
+            await RequireTimeZoneAsync(cancellationToken);
+        }
+
         return await QueryAsync<TRow>(_store.Sql.BalanceAndTurnovers<T, TRow>(begin, end, periodicity, condition, grouping, having), cancellationToken);
     }
 
@@ -212,7 +235,7 @@ public sealed partial class InfobaseSession
         where T : InformationRecord
     {
         Check(register, set);
-        Round(register, set, _store.Zone);
+        Round(register, set, () => _store.Zone);
     }
 
     /// <summary>
@@ -248,8 +271,12 @@ public sealed partial class InfobaseSession
         RequireDimensions(register, set.Records, "has independent write mode");
     }
 
-    /// <summary>Fills the standard fields of the records of a set, rounds their periods, and refuses two records with one key.</summary>
-    private static void Round<T>(RegisterDefinition register, RegisterSet<T> set, RegisterZone zone)
+    /// <summary>
+    /// Fills the standard fields of the records of a set, rounds their periods, and refuses two
+    /// records with one key. The rules of the zone come from the delegate, which the rounding
+    /// asks alone where a period is rounded.
+    /// </summary>
+    private static void Round<T>(RegisterDefinition register, RegisterSet<T> set, Func<RegisterZone> zone)
         where T : InformationRecord
     {
         var records = set.Records;
@@ -258,7 +285,7 @@ public sealed partial class InfobaseSession
             var recorder = set.Recorder!.Value;
             var period = register.AccumulationKind is null
                 ? (DateTimeOffset?)null
-                : RegisterPeriod.Normalize(RegisterPeriodicity.Second, set.Period, zone);
+                : RegisterPeriod.Normalize(RegisterPeriodicity.Second, set.Period, zone());
             for (var index = 0; index < records.Count; index++)
             {
                 var record = records[index];
@@ -270,7 +297,7 @@ public sealed partial class InfobaseSession
                 }
                 else if (register.IsPeriodic)
                 {
-                    record.Period = RegisterPeriod.Normalize(register.Periodicity, record.Period, zone);
+                    record.Period = RegisterPeriod.Normalize(register.Periodicity, record.Period, zone());
                 }
             }
 
@@ -284,7 +311,7 @@ public sealed partial class InfobaseSession
         {
             if (register.IsPeriodic)
             {
-                record.Period = RegisterPeriod.Normalize(register.Periodicity, record.Period, zone);
+                record.Period = RegisterPeriod.Normalize(register.Periodicity, record.Period, zone());
                 record.Recorder = null;
                 record.LineNumber = 0;
             }

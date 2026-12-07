@@ -157,6 +157,55 @@ public sealed class TimeZoneTests(PostgresFixture fixture)
             statement.Parameters.Select(parameter => parameter.Value).ToArray());
     }
 
+    [Fact]
+    public async Task A_session_which_never_rounds_a_period_reads_no_rules_of_the_zone()
+    {
+        Assert.SkipUnless(fixture.Available, "PostgreSQL is not available");
+        // The rules of the zone are asked by the rounding alone: a balance summed from the movements, balances and
+        // turnovers of the whole period and the write of a register without periodicity need none of them, and the
+        // store is not charged for the read.
+        await using var store = new InfobaseStore(options => options
+            .WithConnectionString(fixture.ConnectionString)
+            .WithTimeZone(TimeZoneInfo.FindSystemTimeZoneById("Africa/Cairo"))
+            .Register<StockMovement>()
+            .Register<StockReserve>());
+        await using var session = await store.OpenSessionAsync(Ct);
+        var warehouse = Guid.NewGuid();
+
+        Assert.Empty(await session.BalanceAsync<StockMovement>(
+            new DateTimeOffset(2026, 4, 10, 10, 0, 0, TimeSpan.Zero), x => x.Warehouse == warehouse, cancellationToken: Ct));
+        Assert.Empty(await session.BalanceAndTurnoversAsync<StockMovement, StockFlowRow>(
+            new DateTimeOffset(2026, 4, 10, 0, 0, 0, TimeSpan.Zero), new DateTimeOffset(2026, 4, 20, 0, 0, 0, TimeSpan.Zero),
+            condition: x => x.Warehouse == warehouse, cancellationToken: Ct));
+        var set = new RegisterSet<StockReserve> { Recorder = Guid.NewGuid() };
+        set.Records.Add(new StockReserve { Warehouse = warehouse, Nomenclature = Guid.NewGuid(), Quantity = 1m });
+        await session.WriteAsync(set, Ct);
+
+        // Nothing was rounded: the store has not read the rules of its zone.
+        Assert.Contains("has not read the rules of its time zone",
+            Assert.Throws<InvalidOperationException>(() => store.Zone).Message);
+    }
+
+    [Fact]
+    public async Task A_zone_the_server_does_not_know_is_refused_by_the_code_22023()
+    {
+        Assert.SkipUnless(fixture.Available, "PostgreSQL is not available");
+        // The data of the machine may know a zone which the data of the server has not, and the read refuses it with
+        // NotSupportedException on the code 22023 of the server. A store can carry no such zone: the builder turns an
+        // id with no IANA name away when it is built, and every IANA name of .NET is a zone of the server. So the read
+        // is asked here as its statements ask, over the connection of a session, and the mapping of the code to the
+        // refusal is the unit test's, in ZoneReaderTests.
+        await using var store = fixture.CreateStore();
+        await using var session = await store.OpenSessionAsync(Ct);
+        await using var command = session.Connection.CreateCommand();
+        command.CommandText = "SELECT (TIMESTAMPTZ 'epoch') AT TIME ZONE @zone";
+        command.Parameters.AddWithValue("@zone", "Infobase/Nowhere");
+
+        var error = await Assert.ThrowsAsync<PostgresException>(() => command.ExecuteReaderAsync(Ct));
+
+        Assert.Equal(PostgresErrorCodes.InvalidParameterValue, error.SqlState);
+    }
+
     private static DateTimeOffset Moment(long seconds) => DateTimeOffset.FromUnixTimeSeconds(seconds);
 
     /// <summary>The moment of every clock in a zone, in seconds of the Unix epoch, as PostgreSQL reads it.</summary>
