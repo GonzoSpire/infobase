@@ -1,5 +1,6 @@
 using Npgsql;
 using Infobase.Metadata;
+using Infobase.Registers;
 
 namespace Infobase;
 
@@ -12,6 +13,10 @@ public sealed class InfobaseStore : IDisposable, IAsyncDisposable
 {
     private readonly NpgsqlDataSource _dataSource;
     private readonly bool _ownsDataSource;
+
+    // The rules of the time zone of the store as PostgreSQL keeps them. They are read once, by the first session which rounds
+    // a period or by ReadTimeZoneAsync, and never again: a server whose tzdata changes under a store that runs is not seen.
+    private RegisterZone? _zone;
 
     /// <param name="configure">The settings of the store. Exactly one of a connection string or a data source is required.</param>
     /// <exception cref="InvalidOperationException">
@@ -30,7 +35,7 @@ public sealed class InfobaseStore : IDisposable, IAsyncDisposable
         TimeZone = options.TimeZone;
         Tenancy = Model.Tenancy;
         ChecksReferences = options.ReferenceChecks;
-        Sql = new InfobaseSqlBuilder(Model, TimeZone, Tenancy, ChecksReferences);
+        Sql = new InfobaseSqlBuilder(Model, TimeZone, () => Zone, Tenancy, ChecksReferences);
         _dataSource = options.DataSource ?? new NpgsqlDataSourceBuilder(options.ConnectionString!).Build();
         _ownsDataSource = options.DataSource is null;
     }
@@ -38,7 +43,11 @@ public sealed class InfobaseStore : IDisposable, IAsyncDisposable
     /// <summary>The registers and the catalogs of the store.</summary>
     public InfobaseModel Model { get; }
 
-    /// <summary>The time zone in which periods are rounded and intervals of the turnover tables are counted.</summary>
+    /// <summary>
+    /// The time zone in which periods are rounded and intervals of the turnover tables are
+    /// counted. It names the zone: its rules are those PostgreSQL keeps, which the store reads
+    /// once and <see cref="ReadTimeZoneAsync"/> answers.
+    /// </summary>
     public TimeZoneInfo TimeZone { get; }
 
     /// <summary>The tenancy of the store, or null when it keeps no tenants.</summary>
@@ -52,6 +61,59 @@ public sealed class InfobaseStore : IDisposable, IAsyncDisposable
     /// asks: the session reads the references of a set of records before it writes.
     /// </summary>
     internal bool ChecksReferences { get; }
+
+    /// <summary>
+    /// The rules of the time zone of the store, as PostgreSQL keeps them. They are read from the
+    /// server once, by the first read: the rounding of a period and the intervals of the turnover
+    /// tables and of the totals are of one mind from then on, whatever the data of .NET says of
+    /// the zone. A session of the store reads them by itself before it rounds a period; an
+    /// application which builds through <see cref="Sql"/> a statement that rounds a moment, as
+    /// <see cref="InfobaseSqlBuilder.Balance{T}"/> and <see cref="InfobaseSqlBuilder.BalanceAndTurnovers{T, TRow}"/>
+    /// do, calls this first. The read walks the clock for the transitions of the zone, and takes
+    /// about half a second: once for a store.
+    /// </summary>
+    /// <exception cref="NotSupportedException">PostgreSQL does not know the time zone of the store.</exception>
+    public async Task<RegisterZone> ReadTimeZoneAsync(CancellationToken cancellationToken = default)
+    {
+        if (Volatile.Read(ref _zone) is not { } zone)
+        {
+            await using var connection = await _dataSource.OpenConnectionAsync(cancellationToken);
+            zone = await ReadZoneAsync(connection, null, cancellationToken);
+        }
+
+        return zone;
+    }
+
+    /// <summary>
+    /// The rules of the time zone of the store, once they are read: the rounding of a period counts in them.
+    /// </summary>
+    /// <exception cref="InvalidOperationException">
+    /// They are not read yet. A session reads them before it rounds a period; a statement built
+    /// through <see cref="Sql"/> which rounds a moment needs <see cref="ReadTimeZoneAsync"/> first.
+    /// </exception>
+    internal RegisterZone Zone =>
+        Volatile.Read(ref _zone)
+            ?? throw new InvalidOperationException(
+                $"The store has not read the rules of its time zone '{TimeZone.Id}' from PostgreSQL yet: a session reads them before "
+                + "it rounds a period, and a statement which rounds a moment is built after ReadTimeZoneAsync.");
+
+    /// <summary>
+    /// The rules of the time zone of the store, read on the connection of a session, in its
+    /// transaction when it has one, when they are not read yet. Two sessions which round a period
+    /// at the same time may both read them: the server answers the same zone to both.
+    /// </summary>
+    internal async Task<RegisterZone> RequireTimeZoneAsync(NpgsqlConnection connection, NpgsqlTransaction? transaction, CancellationToken cancellationToken) =>
+        Volatile.Read(ref _zone) ?? await ReadZoneAsync(connection, transaction, cancellationToken);
+
+    /// <summary>Gives a store the rules of its zone as a read of them answers: a test which builds many stores gives them the zone read once.</summary>
+    internal void SetZone(RegisterZone zone) => Volatile.Write(ref _zone, zone);
+
+    private async Task<RegisterZone> ReadZoneAsync(NpgsqlConnection connection, NpgsqlTransaction? transaction, CancellationToken cancellationToken)
+    {
+        var zone = await ZoneReader.ReadAsync(Sql.TimeZoneId, new NpgsqlZoneOracle(Sql, connection, transaction), cancellationToken);
+        Volatile.Write(ref _zone, zone);
+        return zone;
+    }
 
     /// <summary>
     /// Creates the schemas and the tables of the registers and the catalogs where they do not exist

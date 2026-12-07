@@ -42,7 +42,8 @@ public sealed partial class InfobaseStoreOptions
     /// <summary>
     /// The time zone in which the periods of records are rounded and in which the days, months
     /// and other intervals of the turnover tables are counted. The local time zone of the
-    /// machine by default.
+    /// machine by default. It names the zone: its rules are those PostgreSQL keeps, which the
+    /// store reads once from the server, as its SQL reads them on every statement.
     /// </summary>
     public InfobaseStoreOptions WithTimeZone(TimeZoneInfo timeZone)
     {

@@ -244,6 +244,8 @@ SqlStatement byCode = session.Query<Nomenclature>().OrderBy(x => x.Code).Page(li
 // statement.Text and statement.Parameters
 ```
 
+A statement that rounds a moment in the zone of the store, as `Balance` of a register that keeps totals and `BalanceAndTurnovers` by intervals do, is built after `await store.ReadTimeZoneAsync()`: a session reads the rules of the zone by itself, and the statement throws `InvalidOperationException` until the store has them.
+
 Supported field types: `Guid`, `string`, `bool`, `short`, `int`, `long`, `float`, `double`, `decimal`, `DateTimeOffset`, `DateTime`, `DateOnly`, and their nullable versions. An enumeration is one too: it is stored as its underlying integer, so that is `short`, `int` or `long`. An enumeration cannot be a resource: a resource is summed. A reference to an element of a catalog is one too, `Ref<TElement>`, stored as a `uuid`: see [References](#references).
 
 A balance register can keep totals, so that a balance is not a sum over the whole history. Build them once, when the register gets its totals; from then on every write corrects them.
@@ -272,7 +274,7 @@ The virtual tables:
 | `TurnoversAsync` | The income and the expense (the turnover, for a turnover register) of a period: as a whole, per recorder, or per interval |
 | `BalanceAndTurnoversAsync` | The balance at the start, the income, the expense, the turnover and the balance at the end of every interval |
 
-The period of a record is rounded down to the periodicity of its register, and intervals and rounding are counted in the time zone of the store, the zone of the machine by default; `WithTimeZone` changes it. A condition applies to the records before they are aggregated, and combinations where every value is zero are left out. Every rule of the boundaries, the rounding, the `grouping` and the `having` is on the [Time and Periodicity](https://github.com/GonzoSpire/infobase/wiki/Time-and-Periodicity) and [Conditions](https://github.com/GonzoSpire/infobase/wiki/Conditions) pages of the Wiki.
+The period of a record is rounded down to the periodicity of its register, and intervals and rounding are counted in the time zone of the store, the zone of the machine by default; `WithTimeZone` changes it. The rules of the zone are those PostgreSQL keeps: the store reads them from the server once, by itself before the first period is rounded, and rounds in them as its SQL cuts every interval, so the two are of one mind whatever the data of .NET says of the zone. A condition applies to the records before they are aggregated, and combinations where every value is zero are left out. Every rule of the boundaries, the rounding, the time zone, the `grouping` and the `having` is on the [Time and Periodicity](https://github.com/GonzoSpire/infobase/wiki/Time-and-Periodicity) and [Conditions](https://github.com/GonzoSpire/infobase/wiki/Conditions) pages of the Wiki.
 
 ## Catalogs
 

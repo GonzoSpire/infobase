@@ -18,7 +18,7 @@ public sealed class SqlBuilderTests
 
     private static readonly DateTimeOffset March1 = new(2026, 3, 1, 0, 0, 0, TimeSpan.Zero);
 
-    private static InfobaseStore CreateStore() => new(options => options
+    private static InfobaseStore CreateStore() => new InfobaseStore(options => options
         .WithConnectionString("Host=localhost")
         .Register<Price>()
         .Register<DocumentPrice>()
@@ -28,7 +28,7 @@ public sealed class SqlBuilderTests
         .Register<MonthlyStockMovement>()
         .Register<TillMovement>()
         .Register<Sale>()
-        .Register<DealerStockMovement>());
+        .Register<DealerStockMovement>()).WithZone();
 
     private static InfobaseStore CreateReferenceStore() => new(options => options
         .WithConnectionString("Host=localhost")
@@ -186,7 +186,7 @@ public sealed class SqlBuilderTests
             WHERE NOT ("quantity" = 0 AND "amount" = 0)
             """, statement.Text);
         Assert.Equal(
-            new object?[] { March1, RegisterPeriod.Normalize(RegisterPeriodicity.Month, March1, store.TimeZone) },
+            new object?[] { March1, RegisterPeriod.Normalize(RegisterPeriodicity.Month, March1, store.Zone) },
             statement.Parameters.Select(parameter => parameter.Value).ToArray());
     }
 
@@ -499,8 +499,8 @@ public sealed class SqlBuilderTests
             new object?[]
             {
                 IanaId(store.TimeZone),
-                RegisterPeriod.Normalize(RegisterPeriodicity.Month, February1, store.TimeZone).DateTime,
-                RegisterPeriod.Normalize(RegisterPeriodicity.Month, April1, store.TimeZone).DateTime,
+                RegisterPeriod.Normalize(RegisterPeriodicity.Month, February1, store.Zone).DateTime,
+                RegisterPeriod.Normalize(RegisterPeriodicity.Month, April1, store.Zone).DateTime,
             },
             statement.Parameters.Select(parameter => parameter.Value).ToArray());
     }
@@ -670,7 +670,7 @@ public sealed class SqlBuilderTests
         using var store = new InfobaseStore(options => options
             .WithConnectionString("Host=localhost")
             .WithTimeZone(TimeZoneInfo.FindSystemTimeZoneById("Europe/Moscow"))
-            .Register<StockMovement>());
+            .Register<StockMovement>()).WithZone();
 
         // At 23:00 UTC the last day of year 9999 is the first of January 10000 on the clock of UTC+3, which no DateTime holds:
         // the opening balance takes the day before, and a series of days from it holds the first one.
@@ -835,6 +835,72 @@ public sealed class SqlBuilderTests
         Assert.NotSame(first.Parameters[0], second.Parameters[0]);
         Assert.Equal(first.Parameters[0].ParameterName, second.Parameters[0].ParameterName);
     }
+
+    [Fact]
+    public void The_offsets_of_the_zone_are_read_from_PostgreSQL_at_every_instant_of_an_array()
+    {
+        using var store = CreateStoreAtUtc();
+
+        var statement = store.Sql.ZoneOffsets([1, 2]);
+
+        Assert.Equal("""
+            SELECT "source"."at", CAST(EXTRACT(EPOCH FROM ((TIMESTAMPTZ 'epoch' + "source"."at" * INTERVAL '1 second') AT TIME ZONE @p0)) - EXTRACT(EPOCH FROM (TIMESTAMPTZ 'epoch' + "source"."at" * INTERVAL '1 second')) AS integer)
+            FROM unnest(@p1) AS "source" ("at")
+            """, statement.Text);
+        Assert.Equal("UTC", statement.Parameters[0].Value);
+        Assert.Equal(new long[] { 1, 2 }, (long[])statement.Parameters[1].Value!);
+    }
+
+    [Fact]
+    public void The_changes_of_the_zone_are_read_from_PostgreSQL_a_step_at_a_time()
+    {
+        using var store = CreateStoreAtUtc();
+
+        var statement = store.Sql.ZoneChanges(10, 100, 3);
+
+        // The offset of the zone at an instant: its wall clock read as if it were UTC, less the instant itself.
+        string Offset(string at) =>
+            $"CAST(EXTRACT(EPOCH FROM ((TIMESTAMPTZ 'epoch' + {at} * INTERVAL '1 second') AT TIME ZONE @p0)) "
+            + $"- EXTRACT(EPOCH FROM (TIMESTAMPTZ 'epoch' + {at} * INTERVAL '1 second')) AS integer)";
+
+        Assert.Equal($"""
+            SELECT "step"."at", LEAST("step"."at" + @p3, @p2), {Offset("\"step\".\"at\"")}, {Offset("LEAST(\"step\".\"at\" + @p3, @p2)")}
+            FROM generate_series(@p1, @p2 - 1, @p3) AS "step" ("at")
+            WHERE {Offset("\"step\".\"at\"")} <> {Offset("LEAST(\"step\".\"at\" + @p3, @p2)")}
+            UNION ALL
+            SELECT @p1, @p1, {Offset("@p1")}, {Offset("@p1")}
+            ORDER BY 2
+            """, statement.Text);
+        Assert.Equal(new object?[] { "UTC", 10L, 100L, 3L }, statement.Parameters.Select(parameter => parameter.Value).ToArray());
+    }
+
+    [Fact]
+    public void A_statement_which_rounds_a_moment_is_refused_until_the_store_reads_the_zone()
+    {
+        using var store = CreateStoreAtUtc();
+
+        // A balance from the totals and the opening balance of an interval round a moment; nothing else in the statements of the store does.
+        var refused = Assert.Throws<InvalidOperationException>(() => store.Sql.Balance<MonthlyStockMovement>(NoonMarch15));
+
+        Assert.Equal(
+            "The store has not read the rules of its time zone 'UTC' from PostgreSQL yet: a session reads them before it rounds a period, "
+            + "and a statement which rounds a moment is built after ReadTimeZoneAsync.",
+            refused.Message);
+        Assert.Equal(refused.Message, Assert.Throws<InvalidOperationException>(
+            () => store.Sql.BalanceAndTurnovers<StockMovement, StockFlowRow>(January1, April1, TurnoverPeriodicity.Month)).Message);
+        store.Sql.Turnovers<StockMovement, StockTurnoverRow>(January1, April1);
+        store.Sql.Balance<StockMovement>(NoonMarch15);
+        store.Sql.BalanceAndTurnovers<StockMovement, StockFlowRow>(January1, April1);
+    }
+
+    // A store at UTC, whose zone every test reads the same whatever the zone of the machine is, which never read the rules of its zone.
+    private static InfobaseStore CreateStoreAtUtc() => new(options => options
+        .WithConnectionString("Host=localhost")
+        .WithTimeZone(TimeZoneInfo.Utc)
+        .Register<Price>()
+        .Register<StockMovement>()
+        .Register<MonthlyStockMovement>()
+        .Register<Sale>());
 
     // The id PostgreSQL needs: the IANA id of the zone, or the one its Windows id converts to.
     private static string? IanaId(TimeZoneInfo timeZone) =>

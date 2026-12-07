@@ -246,7 +246,7 @@ public sealed class TenancyTests
     [Fact]
     public void The_totals_of_every_tenant_are_kept_under_their_own_key()
     {
-        using var store = CreateStore();
+        using var store = CreateStore().WithZone();
         var register = store.Model.Get<TenantStockMovement>();
         TotalsRowChange[] rows = [new(March1, ["main"], [3m])];
 

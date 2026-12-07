@@ -7,12 +7,12 @@ namespace Infobase.IntegrationTests.Support;
 /// <summary>Sample registers written as sets, moments on the wall clock of the time zone of the store, and the ending of the writes a test leaves in flight.</summary>
 public static class TestSupport
 {
-    /// <summary>A moment of the time zone of the store, whatever the time zone of the machine is.</summary>
-    public static DateTimeOffset Local(this InfobaseStore store, int year, int month, int day, int hour = 0, int minute = 0, int second = 0)
-    {
-        var wallClock = new DateTime(year, month, day, hour, minute, second, DateTimeKind.Unspecified);
-        return new DateTimeOffset(wallClock, store.TimeZone.GetUtcOffset(wallClock));
-    }
+    /// <summary>
+    /// A moment of the time zone of the store as PostgreSQL keeps it, whatever the time zone of
+    /// the machine is and whatever the data of .NET says of the zone.
+    /// </summary>
+    public static DateTimeOffset Local(this InfobaseStore store, int year, int month, int day, int hour = 0, int minute = 0, int second = 0) =>
+        store.Zone.ToMoment(new DateTime(year, month, day, hour, minute, second, DateTimeKind.Unspecified));
 
     /// <summary>
     /// Ends the writes a test started as tasks, whatever came of the test itself: a session that

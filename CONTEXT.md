@@ -10,13 +10,17 @@ The kernel of a business application on .NET and PostgreSQL with the semantics o
 The data of one application together with the description of its objects, as 1C:Enterprise calls it: the registers and the catalogs of the application.
 
 **Store**:
-`InfobaseStore`: one for the application, the owner of its model and of its SQL.
+`InfobaseStore`: one for the application, the owner of its model, of its SQL and of its zone.
 
 **Session**:
 `InfobaseSession`: one connection, through which records are written and read.
 
 **Model**:
 `InfobaseModel`: the registers and the catalogs of a store.
+
+**Zone**:
+The time zone of a store as PostgreSQL keeps it, `RegisterZone`: the rules of the zone, which the store reads from the server once, by itself before the first period is rounded or by `ReadTimeZoneAsync`. A period is rounded in the zone, and every interval is cut in it, by that one set of rules: the `TimeZoneInfo` given to `WithTimeZone` names the zone and says nothing of how it reads.
+_Avoid_: Time zone data, tzdata, the zone of .NET
 
 **Tenant**:
 A part of a store that holds the rows of one customer of the application. On behalf of one tenant the rows of another are neither seen nor changed.
@@ -47,7 +51,7 @@ Additional data of an element of a catalog or of a record of a register, beyond 
 _Avoid_: Attribute, extension, additional attribute
 
 **Period**:
-The `Period` of a record: a `DateTimeOffset`, rounded down to the periodicity of its register when the record is written. A record of a periodic register is not written without one. An accumulation register gives the `Period` of its set to all its records; an information register takes no period on its set.
+The `Period` of a record: a `DateTimeOffset`, rounded down, in the zone of the store, to the periodicity of its register when the record is written. A record of a periodic register is not written without one. An accumulation register gives the `Period` of its set to all its records; an information register takes no period on its set.
 
 **Moment, boundary**:
 The point of time a slice or a balance is built on, a `RegisterMoment`. `At` is a moment, which includes the records of that period; `StartOf` is a boundary, which leaves them after it.

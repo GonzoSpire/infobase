@@ -170,7 +170,7 @@ public sealed class AccumulationRegisterTests(PostgresFixture fixture)
             new DateTimeOffset(9999, 12, 31, 0, 0, 0, TimeSpan.Zero), DateTimeOffset.MaxValue, TurnoverPeriodicity.Day, x => x.Warehouse == warehouse, cancellationToken: Ct));
 
         // The SQL cuts the day on the clock of Berlin, and the period of the row is the moment Normalize answers for its start.
-        Assert.Equal(RegisterPeriod.Normalize(RegisterPeriodicity.Day, period, store.TimeZone), row.Period);
+        Assert.Equal(RegisterPeriod.Normalize(RegisterPeriodicity.Day, period, store.Zone), row.Period);
         Assert.Equal(new DateTimeOffset(9999, 12, 31, 23, 0, 0, TimeSpan.Zero), row.Period);
         Assert.Equal(3m, row.QuantityIncome);
     }
@@ -467,8 +467,31 @@ public sealed class AccumulationRegisterTests(PostgresFixture fixture)
             store.Local(2026, 4, 24), store.Local(2026, 4, 25), TurnoverPeriodicity.Day, x => x.Warehouse == warehouse, cancellationToken: Ct));
 
         // The SQL cuts the day where PostgreSQL starts it, and it is the moment Normalize answers for its start.
-        Assert.Equal(RegisterPeriod.Normalize(RegisterPeriodicity.Day, noon, store.TimeZone), row.Period);
+        Assert.Equal(RegisterPeriod.Normalize(RegisterPeriodicity.Day, noon, store.Zone), row.Period);
         Assert.Equal(new DateTimeOffset(2026, 4, 24, 0, 0, 0, TimeSpan.FromHours(2)), row.Period);
+        Assert.Equal(3m, row.QuantityIncome);
+    }
+
+    [Fact]
+    public async Task A_movement_is_of_one_day_to_the_rounding_and_to_the_turnovers_on_the_rules_of_the_zone_as_PostgreSQL_keeps_them()
+    {
+        Assert.SkipUnless(fixture.Available, "PostgreSQL is not available");
+        // PostgreSQL keeps Asuncion at UTC-3 from October of 2024 on. Data that knows nothing of that reads half past midnight of the 16th of June
+        // 2026 on the 15th: the rounding and the SQL were of two minds on such a day, and a movement was of one day to each.
+        await using var store = fixture.CreateStore(timeZone: TimeZoneInfo.FindSystemTimeZoneById("America/Asuncion"));
+        await using var session = await store.OpenSessionAsync(Ct);
+        var warehouse = Guid.NewGuid();
+        var nomenclature = Guid.NewGuid();
+        var movement = new DateTimeOffset(2026, 6, 16, 3, 30, 0, TimeSpan.Zero);
+        await session.WriteAsync(TestSupport.Stock(movement, Guid.NewGuid(), TestSupport.Income(warehouse, nomenclature, 3m, 30m)), Ct);
+
+        var row = Assert.Single(await session.TurnoversAsync<StockMovement, StockTurnoverRow>(
+            new DateTimeOffset(2026, 6, 13, 0, 0, 0, TimeSpan.Zero), new DateTimeOffset(2026, 6, 18, 0, 0, 0, TimeSpan.Zero),
+            TurnoverPeriodicity.Day, x => x.Warehouse == warehouse, cancellationToken: Ct));
+
+        // The SQL cuts the day where the rounding starts it, and both count on the clock of PostgreSQL: the 16th.
+        Assert.Equal(RegisterPeriod.Normalize(RegisterPeriodicity.Day, movement, store.Zone), row.Period);
+        Assert.Equal(new DateTimeOffset(2026, 6, 16, 0, 0, 0, TimeSpan.FromHours(-3)), row.Period);
         Assert.Equal(3m, row.QuantityIncome);
     }
 }

@@ -72,6 +72,12 @@ public sealed partial class InfobaseSqlBuilder
     /// The grouping names a property that is not a dimension of the register, or the condition
     /// over the columns a property that is not a column of the balance.
     /// </exception>
+    /// <exception cref="InvalidOperationException">
+    /// The balance is read from the totals, which start where the rounding says, and the store has
+    /// not read the rules of its time zone yet: a session of the store reads them before it rounds
+    /// a period, and <see cref="InfobaseStore.ReadTimeZoneAsync"/> reads them for an application
+    /// which runs the statement its own way.
+    /// </exception>
     public SqlStatement Balance<T>(
         RegisterMoment moment,
         Expression<Func<T, bool>>? condition = null,
@@ -159,7 +165,7 @@ public sealed partial class InfobaseSqlBuilder
     {
         var head = dimensions.Select(Naming.Quote).ToList();
         var sums = register.Resources.Select(field => $"{Sum(field.QuotedColumnName, field)} AS {field.QuotedColumnName}");
-        var start = sql.Param(RegisterPeriod.Normalize(register.TotalsPeriodicity!.Value, moment.Value, _timeZone));
+        var start = sql.Param(RegisterPeriod.Normalize(register.TotalsPeriodicity!.Value, moment.Value, _zone()));
         var covers = $"(SELECT 1 FROM {register.QuotedTotalsTableName} WHERE \"period\" = {start})";
         var inner = indent + "    ";
 
@@ -284,6 +290,12 @@ public sealed partial class InfobaseSqlBuilder
     /// names a property that is not a dimension of the register, or the condition over the columns
     /// a property that is not a column of the balances and turnovers.
     /// </exception>
+    /// <exception cref="InvalidOperationException">
+    /// The rows are split by intervals or read from the totals, and the store has not read the
+    /// rules of its time zone yet: a session of the store reads them before it rounds a period,
+    /// and <see cref="InfobaseStore.ReadTimeZoneAsync"/> reads them for an application which runs
+    /// the statement its own way.
+    /// </exception>
     public SqlStatement BalanceAndTurnovers<T, TRow>(
         DateTimeOffset begin,
         DateTimeOffset end,
@@ -322,7 +334,7 @@ public sealed partial class InfobaseSqlBuilder
         {
             key.Add("\"bucket_local\"");
             movements.Add("\"bucket_local\"");
-            var first = RegisterPeriod.Bucket(PeriodicityOf(periodicity), begin, _timeZone);
+            var first = RegisterPeriod.Bucket(PeriodicityOf(periodicity), begin, _zone());
             opening.Add($"{sql.ParamLocal(first)} AS \"bucket_local\"");
         }
 
@@ -748,9 +760,11 @@ public sealed partial class InfobaseSqlBuilder
         var sql = new SqlText();
         var periodicity = register.TotalsPeriodicity!.Value;
         var timeZone = sql.Param(_timeZoneId);
+        var zone = _zone();
+
         // The beginning of time cannot be rounded in a zone east of Greenwich; as a bound it needs no rounding.
-        var begin = sql.ParamLocal(from == DateTimeOffset.MinValue ? from.DateTime : RegisterPeriod.Bucket(periodicity, from, _timeZone));
-        var end = sql.ParamLocal(RegisterPeriod.Bucket(periodicity, horizon, _timeZone));
+        var begin = sql.ParamLocal(from == DateTimeOffset.MinValue ? from.DateTime : RegisterPeriod.Bucket(periodicity, from, zone));
+        var end = sql.ParamLocal(RegisterPeriod.Bucket(periodicity, horizon, zone));
         var dimensions = register.Dimensions.Select(field => field.ColumnName).ToList();
         var key = QuoteColumns(dimensions);
         var partition = dimensions.Count == 0 ? string.Empty : $"PARTITION BY {key} ";

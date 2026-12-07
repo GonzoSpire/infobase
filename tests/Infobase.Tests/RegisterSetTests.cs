@@ -19,7 +19,7 @@ public sealed class RegisterSetTests
         public string Second { get; set; } = string.Empty;
     }
 
-    private static InfobaseStore CreateStore(TimeZoneInfo? timeZone = null) => new(options =>
+    private static InfobaseStore CreateStore(TimeZoneInfo? timeZone = null) => new InfobaseStore(options =>
     {
         options.WithConnectionString("Host=localhost")
             .Register<Price>()
@@ -33,7 +33,7 @@ public sealed class RegisterSetTests
         {
             options.WithTimeZone(timeZone);
         }
-    });
+    }).WithZone();
 
     // The session is never connected: a set is prepared and checked before the database is touched.
     private static InfobaseSession OpenSession(InfobaseStore store) => new(new NpgsqlConnection("Host=localhost"), store);
@@ -54,7 +54,7 @@ public sealed class RegisterSetTests
         Assert.All(set.Records, record =>
         {
             Assert.Equal(recorder, record.Recorder);
-            Assert.Equal(RegisterPeriod.Normalize(RegisterPeriodicity.Second, March15HalfPastTen, store.TimeZone), record.Period);
+            Assert.Equal(RegisterPeriod.Normalize(RegisterPeriodicity.Second, March15HalfPastTen, store.Zone), record.Period);
         });
     }
 
@@ -88,7 +88,7 @@ public sealed class RegisterSetTests
 
         session.Prepare(store.Model.Get<Price>(), set);
 
-        Assert.Equal(RegisterPeriod.Normalize(RegisterPeriodicity.Day, March15HalfPastTen, store.TimeZone), set.Records[0].Period);
+        Assert.Equal(RegisterPeriod.Normalize(RegisterPeriodicity.Day, March15HalfPastTen, store.Zone), set.Records[0].Period);
         Assert.Null(set.Records[0].Recorder);
     }
 

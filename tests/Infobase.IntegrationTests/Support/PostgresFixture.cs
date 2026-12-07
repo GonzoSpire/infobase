@@ -1,3 +1,4 @@
+using Infobase.Registers;
 using Infobase.Tests.Samples;
 using Testcontainers.PostgreSql;
 using Xunit;
@@ -17,6 +18,9 @@ public sealed class PostgresFixture : IAsyncLifetime
     public const string ConnectionStringVariable = "INFOBASE_TEST_CONNECTION_STRING";
 
     private PostgreSqlContainer? _container;
+
+    // The rules of every zone the tests asked for, read from PostgreSQL once for a zone: the read walks a thousand years of the clock.
+    private readonly Dictionary<string, RegisterZone> _zones = new(StringComparer.Ordinal);
 
     public string ConnectionString { get; private set; } = null!;
 
@@ -58,9 +62,22 @@ public sealed class PostgresFixture : IAsyncLifetime
     /// <summary>
     /// A store with every sample register and every sample catalog, which checks the references
     /// of what is written when <paramref name="checkReferences"/> is true, and rounds the periods
-    /// in the zone of the machine, or in <paramref name="timeZone"/> when one is given.
+    /// in the zone of the machine, or in <paramref name="timeZone"/> when one is given. The rules
+    /// of the zone are those PostgreSQL keeps: they are read from the server once for a zone, as a
+    /// session of a store reads them by itself before it rounds a period, and every store of that
+    /// zone gets them here. A test builds its moments on them before it writes.
     /// </summary>
-    public InfobaseStore CreateStore(bool checkReferences = false, TimeZoneInfo? timeZone = null) => new(options => Configure(options, checkReferences, timeZone));
+    public InfobaseStore CreateStore(bool checkReferences = false, TimeZoneInfo? timeZone = null)
+    {
+        var store = new InfobaseStore(options => Configure(options, checkReferences, timeZone));
+        if (!_zones.TryGetValue(store.Sql.TimeZoneId, out var zone))
+        {
+            _zones[store.Sql.TimeZoneId] = zone = store.ReadTimeZoneAsync(TestContext.Current.CancellationToken).GetAwaiter().GetResult();
+        }
+
+        store.SetZone(zone);
+        return store;
+    }
 
     private void Configure(InfobaseStoreOptions options, bool checkReferences, TimeZoneInfo? timeZone)
     {
