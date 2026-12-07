@@ -144,8 +144,9 @@ public sealed partial class InfobaseSession
         ObjectDisposedException.ThrowIf(_disposed, this);
         RequireTransaction();
 
-        // The rules of the zone are read for the totals alone, which start where the rounding says: a balance summed
-        // from the movements is not charged for the read.
+        // The rules of the zone are read for a register which keeps totals: the balance at the start of an interval is
+        // read from them, and they start where the rounding says. A register which keeps none sums its movements, and
+        // is not charged for the read.
         if (_store.Model.Get(typeof(T)).HasTotals)
         {
             await RequireTimeZoneAsync(cancellationToken);
@@ -188,8 +189,9 @@ public sealed partial class InfobaseSession
     /// read from them. A grouping names the dimensions the rows are grouped by, like
     /// <c>x => x.Warehouse</c>. A condition over the columns leaves out the rows that do not
     /// match it, like <c>row => row.QuantityTurnover &lt; 0</c>. The rules of the time zone of
-    /// the store are read from PostgreSQL first when the rows are split by intervals and no
-    /// session did: the intervals are cut where the rounding says.
+    /// the store are read from PostgreSQL first when the rows are split by intervals or the
+    /// register keeps totals, and no session did: the intervals are cut where the rounding says,
+    /// and the totals, which the balance at the start of the period is read from, start there.
     /// </summary>
     /// <typeparam name="T">Record class of the register.</typeparam>
     /// <typeparam name="TRow">
@@ -213,9 +215,10 @@ public sealed partial class InfobaseSession
         ObjectDisposedException.ThrowIf(_disposed, this);
         RequireTransaction();
 
-        // The rules of the zone are read for the intervals alone, which are cut where the rounding says: the rows of
-        // the whole period are not charged for the read.
-        if (periodicity != TurnoverPeriodicity.None)
+        // The rules of the zone are read where a moment is rounded: the intervals are cut where the rounding says, and
+        // so start the totals the balance at the start of the period is read from. The rows of the whole period of a
+        // register which keeps no totals round nothing, and are not charged for the read.
+        if (periodicity != TurnoverPeriodicity.None || _store.Model.Get(typeof(T)).HasTotals)
         {
             await RequireTimeZoneAsync(cancellationToken);
         }

@@ -162,8 +162,8 @@ public sealed class TimeZoneTests(PostgresFixture fixture)
     {
         Assert.SkipUnless(fixture.Available, "PostgreSQL is not available");
         // The rules of the zone are asked by the rounding alone: a balance summed from the movements, balances and
-        // turnovers of the whole period and the write of a register without periodicity need none of them, and the
-        // store is not charged for the read.
+        // turnovers of the whole period of a register which keeps no totals, and the write of a register without
+        // periodicity need none of them, and the store is not charged for the read.
         await using var store = new InfobaseStore(options => options
             .WithConnectionString(fixture.ConnectionString)
             .WithTimeZone(TimeZoneInfo.FindSystemTimeZoneById("Africa/Cairo"))
@@ -184,6 +184,27 @@ public sealed class TimeZoneTests(PostgresFixture fixture)
         // Nothing was rounded: the store has not read the rules of its zone.
         Assert.Contains("has not read the rules of its time zone",
             Assert.Throws<InvalidOperationException>(() => store.Zone).Message);
+    }
+
+    [Fact]
+    public async Task A_balance_and_turnovers_of_the_whole_period_reads_the_rules_of_the_zone_when_the_register_keeps_totals()
+    {
+        Assert.SkipUnless(fixture.Available, "PostgreSQL is not available");
+        // A store which no fixture has read the zone for. The rows of the whole period are cut by no interval, but the
+        // balance at their start comes from the totals, which start where the rounding says: the statement rounds a
+        // moment as one cut by intervals does, and the session reads the rules before it builds it.
+        await using var store = new InfobaseStore(options => options
+            .WithConnectionString(fixture.ConnectionString)
+            .WithTimeZone(TimeZoneInfo.FindSystemTimeZoneById("Africa/Cairo"))
+            .Register<MonthlyStockMovement>());
+        await using var session = await store.OpenSessionAsync(Ct);
+
+        Assert.Empty(await session.BalanceAndTurnoversAsync<MonthlyStockMovement, StockFlowRow>(
+            new DateTimeOffset(2026, 5, 1, 0, 0, 0, TimeSpan.Zero), new DateTimeOffset(2026, 6, 1, 0, 0, 0, TimeSpan.Zero),
+            condition: x => x.Warehouse == Guid.NewGuid(), cancellationToken: Ct));
+
+        // The rules were read for the opening balance: the store answers its zone.
+        Assert.Equal("Africa/Cairo", store.Zone.Name);
     }
 
     [Fact]
