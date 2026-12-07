@@ -180,3 +180,28 @@ _Avoid_: Foreign key, integrity constraint, cascade
 **Use**:
 A field of a register or of a catalog that holds the id of an element: the element is used through it. `UsedByAsync` answers one use per field that holds the id of the element, with how many records or elements, as `FindByRef` does in 1C:Enterprise.
 _Avoid_: Dependency, usage record
+
+### Migrations
+
+**Migration**:
+A change that brings the tables of an existing store to its model. The migrations a store needs are read from its tables alone: nothing records what a store used to be, and what the tables do not show is the application's.
+_Avoid_: Update, restructuring, reformation, schema sync
+
+**Plan**:
+The migrations a store needs, as its tables tell: the steps the library makes and what it leaves to the application.
+_Avoid_: Script, diff
+
+**Step**:
+One migration the library makes, with its SQL. The library adds and rebuilds by itself; a step that loses values is destructive.
+
+**Destructive step**:
+A step that loses part of the values: a column of a field the model no longer names, a narrowed key, a change of a type whose conversion loses. The plan names it; `MigrateAsync` makes it only when the application asks.
+_Avoid_: Dangerous, dropping, cascade
+
+**Left to the application**:
+A difference the plan names and makes nothing of: what the library cannot make without a risk to the data, what it cannot tell is its own, or what it will not decide for the application.
+_Avoid_: Warning, refusal, pending
+
+**Former name**:
+The name a table or a column had in a store before its class or its field was renamed. `RenamedFrom` on the attribute tells it, as the plan cannot tell a rename from something removed and something added.
+_Avoid_: Old name, previous name
