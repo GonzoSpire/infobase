@@ -244,7 +244,7 @@ SqlStatement byCode = session.Query<Nomenclature>().OrderBy(x => x.Code).Page(li
 // statement.Text and statement.Parameters
 ```
 
-A statement that rounds a moment in the zone of the store, as `Balance` of a register that keeps totals and `BalanceAndTurnovers` by intervals do, is built after `await store.ReadTimeZoneAsync()`: a session reads the rules of the zone by itself, and the statement throws `InvalidOperationException` until the store has them.
+A statement that rounds a moment in the zone of the store, as `Balance` of a register that keeps totals and `BalanceAndTurnovers` by intervals or of a register that keeps totals do, is built after `await store.ReadTimeZoneAsync()`: a session reads the rules of the zone by itself, and the statement throws `InvalidOperationException` until the store has them.
 
 Supported field types: `Guid`, `string`, `bool`, `short`, `int`, `long`, `float`, `double`, `decimal`, `DateTimeOffset`, `DateTime`, `DateOnly`, and their nullable versions. An enumeration is one too: it is stored as its underlying integer, so that is `short`, `int` or `long`. An enumeration cannot be a resource: a resource is summed. A reference to an element of a catalog is one too, `Ref<TElement>`, stored as a `uuid`: see [References](#references).
 

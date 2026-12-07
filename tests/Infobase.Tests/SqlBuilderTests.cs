@@ -6,6 +6,8 @@ namespace Infobase.Tests;
 
 public sealed class SqlBuilderTests
 {
+    private static CancellationToken Ct => TestContext.Current.CancellationToken;
+
     private static readonly DateTimeOffset NoonMarch15 = new(2026, 3, 15, 12, 0, 0, TimeSpan.Zero);
 
     private static readonly DateTimeOffset MidnightMarch15 = new(2026, 3, 15, 0, 0, 0, TimeSpan.Zero);
@@ -879,7 +881,7 @@ public sealed class SqlBuilderTests
     {
         using var store = CreateStoreAtUtc();
 
-        // A balance from the totals and the opening balance of an interval round a moment; nothing else in the statements of the store does.
+        // A balance from the totals, the opening balance of an interval and the opening balance of a period read from the totals round a moment; nothing else in the statements of the store does.
         var refused = Assert.Throws<InvalidOperationException>(() => store.Sql.Balance<MonthlyStockMovement>(NoonMarch15));
 
         Assert.Equal(
@@ -888,9 +890,25 @@ public sealed class SqlBuilderTests
             refused.Message);
         Assert.Equal(refused.Message, Assert.Throws<InvalidOperationException>(
             () => store.Sql.BalanceAndTurnovers<StockMovement, StockFlowRow>(January1, April1, TurnoverPeriodicity.Month)).Message);
+        Assert.Equal(refused.Message, Assert.Throws<InvalidOperationException>(
+            () => store.Sql.BalanceAndTurnovers<MonthlyStockMovement, StockFlowRow>(January1, April1)).Message);
         store.Sql.Turnovers<StockMovement, StockTurnoverRow>(January1, April1);
         store.Sql.Balance<StockMovement>(NoonMarch15);
         store.Sql.BalanceAndTurnovers<StockMovement, StockFlowRow>(January1, April1);
+    }
+
+    [Fact]
+    public async Task A_session_asks_for_the_rules_of_the_zone_where_its_statement_rounds_a_moment()
+    {
+        using var store = CreateStoreAtUtc();
+        // The connection is never opened: the read of the rules fails where it is asked for, on the connection, and not on the store.
+        await using var session = new InfobaseSession(new NpgsqlConnection("Host=localhost"), store);
+
+        // The rows of the whole period of a register which keeps totals take their opening balance from them: the statement rounds a moment.
+        var failure = await Assert.ThrowsAsync<InvalidOperationException>(
+            () => session.BalanceAndTurnoversAsync<MonthlyStockMovement, StockFlowRow>(January1, April1, cancellationToken: Ct));
+
+        Assert.DoesNotContain("has not read the rules of its time zone", failure.Message);
     }
 
     // A store at UTC, whose zone every test reads the same whatever the zone of the machine is, which never read the rules of its zone.

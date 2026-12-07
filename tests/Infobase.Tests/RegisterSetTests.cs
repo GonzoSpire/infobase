@@ -19,21 +19,26 @@ public sealed class RegisterSetTests
         public string Second { get; set; } = string.Empty;
     }
 
-    private static InfobaseStore CreateStore(TimeZoneInfo? timeZone = null) => new InfobaseStore(options =>
+    private static InfobaseStore CreateStore(TimeZoneInfo? timeZone = null, bool zone = true)
     {
-        options.WithConnectionString("Host=localhost")
-            .Register<Price>()
-            .Register<DocumentPrice>()
-            .Register<StockReserve>()
-            .Register<Setting>()
-            .Register<StockMovement>()
-            .Register<BatchStockMovement>()
-            .Register<Label>();
-        if (timeZone is not null)
+        var store = new InfobaseStore(options =>
         {
-            options.WithTimeZone(timeZone);
-        }
-    }).WithZone();
+            options.WithConnectionString("Host=localhost")
+                .Register<Price>()
+                .Register<DocumentPrice>()
+                .Register<StockReserve>()
+                .Register<Setting>()
+                .Register<StockMovement>()
+                .Register<BatchStockMovement>()
+                .Register<Label>();
+            if (timeZone is not null)
+            {
+                options.WithTimeZone(timeZone);
+            }
+        });
+
+        return zone ? store.WithZone() : store;
+    }
 
     // The session is never connected: a set is prepared and checked before the database is touched.
     private static InfobaseSession OpenSession(InfobaseStore store) => new(new NpgsqlConnection("Host=localhost"), store);
@@ -76,6 +81,36 @@ public sealed class RegisterSetTests
 
         Assert.Contains("has independent write mode",
             Assert.Throws<InvalidOperationException>(() => session.Prepare(store.Model.Get<Price>(), new RegisterSet<Price> { Recorder = Guid.NewGuid() })).Message);
+    }
+
+    [Fact]
+    public async Task A_write_which_rounds_no_period_is_prepared_while_the_store_has_not_read_the_rules_of_its_zone()
+    {
+        // The rules of the zone are asked by the rounding alone: the write of a register without
+        // periodicity needs none of them, and the store is not charged for the read.
+        await using var store = CreateStore(zone: false);
+        await using var session = OpenSession(store);
+        var recorder = Guid.NewGuid();
+        var set = new RegisterSet<StockReserve> { Recorder = recorder };
+        set.Records.Add(new StockReserve { Warehouse = Guid.NewGuid(), Nomenclature = Guid.NewGuid(), Quantity = 3m });
+
+        session.Prepare(store.Model.Get<StockReserve>(), set);
+
+        Assert.Equal(recorder, set.Records[0].Recorder);
+        Assert.Equal(1, set.Records[0].LineNumber);
+    }
+
+    [Fact]
+    public async Task A_write_which_rounds_a_period_is_refused_while_the_store_has_not_read_the_rules_of_its_zone()
+    {
+        await using var store = CreateStore(zone: false);
+        await using var session = OpenSession(store);
+        var set = new RegisterSet<Price>();
+        set.Records.Add(new Price { Period = March15HalfPastTen, Nomenclature = Guid.NewGuid() });
+
+        var error = Assert.Throws<InvalidOperationException>(() => session.Prepare(store.Model.Get<Price>(), set));
+
+        Assert.Contains("has not read the rules of its time zone", error.Message);
     }
 
     [Fact]
