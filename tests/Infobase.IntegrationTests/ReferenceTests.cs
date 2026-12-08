@@ -2,6 +2,7 @@ using Infobase.Catalogs;
 using Infobase.IntegrationTests.Support;
 using Infobase.Registers;
 using Infobase.Tests.Samples;
+using Npgsql;
 
 namespace Infobase.IntegrationTests;
 
@@ -95,10 +96,11 @@ public sealed class ReferenceTests(PostgresFixture fixture)
         var nomenclature = new Nomenclature { Code = Code(11), Description = "Lens" };
         await session.InsertAsync(nomenclature, Ct);
         var day = store.Local(2031, 5, 6);
+        var recorder = Guid.NewGuid();
 
         await session.WriteAsync(new RegisterSet<PartnerStockMovement>
         {
-            Recorder = Guid.NewGuid(),
+            Recorder = recorder,
             Period = day,
             Records = { new PartnerStockMovement { Movement = MovementType.Income, Partner = Ref<Partner>.Empty, Quantity = 1m } },
         }, Ct);
@@ -111,7 +113,8 @@ public sealed class ReferenceTests(PostgresFixture fixture)
             },
         }, Ct);
 
-        Assert.Equal(Ref<Partner>.Empty, Assert.Single(await session.RecordsAsync<PartnerStockMovement>(x => x.Partner == Ref<Partner>.Empty, Ct)).Partner);
+        // An earlier run leaves its record behind: this one is told from it by its recorder.
+        Assert.Equal(Ref<Partner>.Empty, Assert.Single(await session.RecordsAsync<PartnerStockMovement>(x => x.Recorder == recorder && x.Partner == Ref<Partner>.Empty, Ct)).Partner);
         Assert.Equal(
             [null, (Ref<Currency>?)Ref<Currency>.Empty],
             (await session.RecordsAsync<Discount>(x => x.Nomenclature == nomenclature, Ct)).OrderBy(discount => discount.Percent).Select(discount => discount.Currency).ToArray());
@@ -322,6 +325,9 @@ public sealed class ReferenceTests(PostgresFixture fixture)
     {
         Assert.SkipUnless(fixture.Available, "PostgreSQL is not available");
 
+        // A declaration is refused when it is written, and an earlier run leaves both stored: the tables go first, and EnsureCreatedAsync makes them again.
+        await DropAsync("\"cat\".\"rate_bases\"", "\"cat\".\"base_currencies\"");
+
         // The catalogs are written in the order of the model, after their owners: one that comes first is not stored while the declaration that refers to it is written.
         await using (var referredLast = new InfobaseStore(options => options
             .WithConnectionString(fixture.ConnectionString)
@@ -344,6 +350,14 @@ public sealed class ReferenceTests(PostgresFixture fixture)
         await using var session = await referredFirst.OpenSessionAsync(Ct);
 
         Assert.Equal(new Ref<BaseCurrency>(BaseCurrency.MoneyId), (await session.GetPredefinedAsync<RateBase>(nameof(RateBase.Default), Ct))!.Currency);
+    }
+
+    private async Task DropAsync(params string[] tables)
+    {
+        await using var connection = new NpgsqlConnection(fixture.ConnectionString);
+        await connection.OpenAsync(Ct);
+        await using var command = new NpgsqlCommand("DROP TABLE IF EXISTS " + string.Join(", ", tables), connection);
+        await command.ExecuteNonQueryAsync(Ct);
     }
 
     // A catalog whose elements refer to one another.
