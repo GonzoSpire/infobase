@@ -9,6 +9,9 @@ namespace Infobase.IntegrationTests;
 // of its register. A change of the library changes the example, and this test is what tells when
 // it does: the group without a code, the update before the mark and the delete from the leaves each
 // became what they are once.
+// Every test shares its tables with the others and with the earlier runs: what the example reads of
+// a whole catalog is asserted on the elements this test wrote alone, whatever another test or an
+// earlier run left in it.
 [Collection(PostgresFixture.CollectionName)]
 public sealed class ReadmeExampleTests(PostgresFixture fixture)
 {
@@ -101,7 +104,7 @@ public sealed class ReadmeExampleTests(PostgresFixture fixture)
         Assert.Empty(rejected);
         Assert.Equal([lens.Id], children.Select(element => element.Id));
         Assert.Equal([lens.Id], tree.Select(element => element.Id));
-        Assert.Empty(services);
+        Assert.DoesNotContain(services, element => element.Id == lenses.Id || element.Id == lens.Id || element.Id == filters.Id || element.Id == uv.Id || element.Id == polarizer.Id);
         Assert.InRange(page.Count, 0, 20);
         Assert.Equal([box.Id, pcs!.Id], sorted.Select(unit => unit.Id).ToArray());
         Assert.Equal(2L, units);

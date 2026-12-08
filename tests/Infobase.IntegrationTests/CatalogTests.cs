@@ -25,9 +25,12 @@ public sealed class CatalogTests(PostgresFixture fixture)
         var element = new Nomenclature { Code = Code(11), Description = "Lens", Article = "A-1", DefaultUnit = unit, Service = true };
 
         await session.InsertAsync(element, Ct);
+        var stored = await session.GetAsync<Nomenclature>(element.Id, Ct);
+
+        // The tables are shared: what has a requisite the other tests count goes again.
+        await session.DeleteAsync<Nomenclature>(element.Id, cancellationToken: Ct);
 
         Assert.NotEqual(Guid.Empty, element.Id);
-        var stored = await session.GetAsync<Nomenclature>(element.Id, Ct);
         Assert.Equal(element.Code, stored!.Code);
         Assert.Equal("Lens", stored.Description);
         Assert.Equal("A-1", stored.Article);
