@@ -1,14 +1,17 @@
+using System.Linq.Expressions;
+using Infobase.Catalogs;
+using Infobase.Documents;
 using Infobase.Metadata;
 using Infobase.Registers;
 
 namespace Infobase;
 
 /// <summary>
-/// SQL of the registers and the catalogs of a store: their tables, the record sets and the
-/// virtual tables of the registers, and the elements of the catalogs. The statements are public,
-/// so an application can run them its own way (Dapper, EF Core). In a store that keeps tenants
-/// every table starts with the column of the tenant, every key and index with it too, and the
-/// script secures the rows of every table.
+/// SQL of the registers, the catalogs and the document kinds of a store: their tables, the
+/// record sets and the virtual tables of the registers, the elements of the catalogs and the
+/// documents. The statements are public, so an application can run them its own way (Dapper,
+/// EF Core). In a store that keeps tenants every table starts with the column of the tenant,
+/// every key and index with it too, and the script secures the rows of every table.
 /// </summary>
 public sealed partial class InfobaseSqlBuilder
 {
@@ -28,15 +31,70 @@ public sealed partial class InfobaseSqlBuilder
     }
 
     /// <summary>
-    /// Creates the schema <c>reg</c> and the table and the indexes of every register, and the
-    /// schema <c>cat</c> and those of every catalog. The part of the catalogs comes only when the
+    /// Creates the schema <c>reg</c> and the table and the indexes of every register, the schema
+    /// <c>cat</c> and those of every catalog, and the schema <c>doc</c> and those of every
+    /// document kind. The parts of the catalogs and of the document kinds come only when the
     /// model has one. In a store that keeps tenants every table gets its column, and its
     /// row-level security. Every table of a catalog gets the column of the names of its predefined
     /// elements, and a catalog that declares some gets the unique index on it. Safe to run again,
     /// with one exception: on a table made before that column, which nothing alters, the script of
     /// a catalog that declares predefined elements is refused until the application adds the column.
     /// </summary>
-    public string CreateScript() => RegisterScript() + CatalogScript();
+    public string CreateScript() => RegisterScript() + CatalogScript() + DocumentScript();
+
+    /// <summary>
+    /// The element of a catalog or the document of a document kind with the id, with every
+    /// column the catalog or the document kind stores.
+    /// </summary>
+    /// <typeparam name="T">Element class of the catalog or document class of the document kind.</typeparam>
+    /// <param name="id">Id of the element or of the document.</param>
+    /// <exception cref="InvalidOperationException">The class is neither an element class of a catalog nor a document class of a document kind of the store.</exception>
+    public SqlStatement Get<T>(Guid id)
+        where T : class =>
+        _model.Mapped(typeof(T)) switch
+        {
+            CatalogDefinition catalog => Get(catalog, id),
+            DocumentDefinition kind => Get(kind, id),
+            _ => throw InfobaseModel.NotAnObject(typeof(T)),
+        };
+
+    /// <summary>
+    /// The stored elements of a catalog or the documents of a document kind that match a
+    /// condition, in the order of the catalog or of the document kind; a page of them when an
+    /// offset or a limit is given.
+    /// </summary>
+    /// <typeparam name="T">Element class of the catalog or document class of the document kind.</typeparam>
+    /// <param name="condition">The condition of the elements or of the documents; null answers every row.</param>
+    /// <param name="offset">How many rows are left out before the first one answered.</param>
+    /// <param name="limit">How many rows are answered at most; null answers every row.</param>
+    /// <exception cref="InvalidOperationException">The class is neither an element class of a catalog nor a document class of a document kind of the store.</exception>
+    /// <exception cref="NotSupportedException">The condition cannot be translated.</exception>
+    /// <exception cref="ArgumentOutOfRangeException">The offset or the limit is negative.</exception>
+    public SqlStatement Select<T>(Expression<Func<T, bool>>? condition = null, int offset = 0, int? limit = null)
+        where T : class
+    {
+        var type = typeof(T);
+        return Query(_model.ObjectType(type), condition is null ? [] : [condition], [], offset, limit);
+    }
+
+    /// <summary>
+    /// What refers to an element of a catalog or to a document of a document kind: for every
+    /// field of a register, of a catalog and of a document kind which is a reference to it, how
+    /// many records, elements or documents hold its id in that field; for a document, also the
+    /// records of every register which declares its document kind, by their recorder. One row per
+    /// field that holds at least one of them; nothing refers through the other fields.
+    /// </summary>
+    /// <typeparam name="T">Element class of the catalog or document class of the document kind.</typeparam>
+    /// <param name="id">The id of the element or of the document.</param>
+    /// <exception cref="InvalidOperationException">The class is neither an element class of a catalog nor a document class of a document kind of the store.</exception>
+    public SqlStatement UsedBy<T>(Guid id)
+        where T : class =>
+        _model.Mapped(typeof(T)) switch
+        {
+            CatalogDefinition catalog => UsedBy(catalog, id),
+            DocumentDefinition kind => UsedBy(kind, id),
+            _ => throw InfobaseModel.NotAnObject(typeof(T)),
+        };
 
     private static string ToIanaId(TimeZoneInfo timeZone)
     {

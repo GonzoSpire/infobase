@@ -1,23 +1,31 @@
 using System.Collections;
 using System.Linq.Expressions;
 using Infobase.Catalogs;
+using Infobase.Documents;
 using Infobase.Registers;
 
 namespace Infobase;
 
 /// <summary>
-/// Translates a condition over the fields of a record, or of an element, into SQL: comparisons,
-/// AND, OR, NOT, arithmetic, comparisons with null, <c>Contains</c> of a list or an array,
-/// <c>Contains</c>, <c>StartsWith</c> and <c>EndsWith</c> of a string and <c>Equals</c>. Values
-/// become parameters. A condition over the columns a statement answers is translated the same
-/// way, a grouping of a virtual table becomes the dimensions it names, and a key of an order
-/// over a catalog the column it names.
+/// Translates a condition over the fields of a record, of an element or of a document into SQL:
+/// comparisons, AND, OR, NOT, arithmetic, comparisons with null, <c>Contains</c> of a list or an
+/// array, <c>Contains</c>, <c>StartsWith</c> and <c>EndsWith</c> of a string and <c>Equals</c>.
+/// Values become parameters. A condition over the columns a statement answers is translated the
+/// same way, a grouping of a virtual table becomes the dimensions it names, and a key of an
+/// order over a catalog or a document kind the column it names.
 /// </summary>
 internal static class FilterTranslator
 {
     private const string RecordExample = "x => x.Warehouse == id";
 
     private const string ElementExample = "x => x.Description == name";
+
+    private const string DocumentExample = "x => x.Number == number";
+
+    // A key of an order names one field alone, which the example of a condition does not.
+    private const string ElementOrderExample = "x => x.Code";
+
+    private const string DocumentOrderExample = "x => x.Number";
 
     /// <summary>Appends the condition over the fields of a record to the SQL, in parentheses.</summary>
     public static void Append(SqlText sql, RegisterDefinition register, LambdaExpression filter) =>
@@ -26,6 +34,26 @@ internal static class FilterTranslator
     /// <summary>Appends the condition over the fields of an element to the SQL, in parentheses.</summary>
     internal static void Append(SqlText sql, CatalogDefinition catalog, LambdaExpression filter) =>
         Append(sql, propertyName => Naming.Quote(StoredColumn(catalog, propertyName)), "a catalog", "element", ElementExample, filter);
+
+    /// <summary>Appends the condition over the fields of a document to the SQL, in parentheses.</summary>
+    internal static void Append(SqlText sql, DocumentDefinition kind, LambdaExpression filter) =>
+        Append(sql, propertyName => Naming.Quote(StoredColumn(kind, propertyName)), "a document kind", "document", DocumentExample, filter);
+
+    /// <summary>Appends the condition over the fields of an element or of a document to the SQL, in parentheses.</summary>
+    internal static void Append(SqlText sql, IObjectType type, LambdaExpression filter)
+    {
+        switch (type)
+        {
+            case CatalogDefinition catalog:
+                Append(sql, catalog, filter);
+                break;
+            case DocumentDefinition kind:
+                Append(sql, kind, filter);
+                break;
+            default:
+                throw new NotSupportedException($"A condition cannot be translated for '{type.ClrType.FullName}'.");
+        }
+    }
 
     private static void Append(
         SqlText sql,
@@ -140,21 +168,55 @@ internal static class FilterTranslator
                     $"'{propertyName}' is not a stored field of the catalog '{catalog.Name}' and cannot be used in its {usedIn}."),
         };
 
+    /// <summary>The column that stores a property of a document: a standard one, or a requisite.</summary>
+    private static string StoredColumn(DocumentDefinition kind, string propertyName, string usedIn = "condition") =>
+        propertyName switch
+        {
+            nameof(Document.Id) => "id",
+            nameof(Document.Number) when kind.HasNumbers => "number",
+            nameof(Document.Date) => "date",
+            nameof(Document.Posted) => "posted",
+            nameof(Document.DeletionMark) => "deletion_mark",
+            _ => kind.Requisites.FirstOrDefault(field => field.PropertyName == propertyName)?.ColumnName
+                ?? throw new NotSupportedException(
+                    $"'{propertyName}' is not a stored field of the document kind '{kind.Name}' and cannot be used in its {usedIn}."),
+        };
+
     /// <summary>
     /// The quoted column that stores the field an order of the elements of a catalog names,
     /// <c>x => x.Code</c>.
     /// </summary>
     /// <exception cref="NotSupportedException">The key is anything else, or names a property that is not a stored field.</exception>
-    internal static string OrderColumn(CatalogDefinition catalog, LambdaExpression key)
+    internal static string OrderColumn(CatalogDefinition catalog, LambdaExpression key) =>
+        OrderColumn(propertyName => StoredColumn(catalog, propertyName, "order"), "element", "catalog", ElementOrderExample, key);
+
+    /// <summary>
+    /// The quoted column that stores the field an order of the documents of a document kind
+    /// names, <c>x => x.Number</c>.
+    /// </summary>
+    /// <exception cref="NotSupportedException">The key is anything else, or names a property that is not a stored field.</exception>
+    internal static string OrderColumn(DocumentDefinition kind, LambdaExpression key) =>
+        OrderColumn(propertyName => StoredColumn(kind, propertyName, "order"), "document", "document kind", DocumentOrderExample, key);
+
+    /// <summary>The quoted column that stores the field an order names, over a catalog or over a document kind.</summary>
+    /// <exception cref="NotSupportedException">The key is anything else, or names a property that is not a stored field.</exception>
+    internal static string OrderColumn(IObjectType type, LambdaExpression key) => type switch
+    {
+        CatalogDefinition catalog => OrderColumn(catalog, key),
+        DocumentDefinition kind => OrderColumn(kind, key),
+        _ => throw new NotSupportedException($"An order cannot be translated for '{type.ClrType.FullName}'."),
+    };
+
+    private static string OrderColumn(Func<string, string> column, string noun, string typeName, string example, LambdaExpression key)
     {
         var body = WithoutConversion(key.Body);
         if (body is not MemberExpression { Expression: var owner } member || owner != key.Parameters[0])
         {
             throw new NotSupportedException(
-                $"Only a stored field of the element itself can order the elements of a catalog, like x => x.Code: {body}.");
+                $"Only a stored field of the {noun} itself can order the {noun}s of a {typeName}, like {example}: {body}.");
         }
 
-        return Naming.Quote(StoredColumn(catalog, member.Member.Name, "order"));
+        return Naming.Quote(column(member.Member.Name));
     }
 
     /// <summary>

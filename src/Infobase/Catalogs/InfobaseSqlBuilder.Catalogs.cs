@@ -146,14 +146,12 @@ public sealed partial class InfobaseSqlBuilder
     private string CreatePredefinedIndex(CatalogDefinition catalog) =>
         $"CREATE UNIQUE INDEX IF NOT EXISTS {Naming.Quote("ux_" + catalog.Name + "_predef")} ON {catalog.QuotedTableName} ({QuoteColumns(WithTenant(["predefined"]))}) WHERE \"predefined\" IS NOT NULL;";
 
-    /// <summary>What a reader of a catalog answers: every column it stores, then the version of the row.</summary>
-    private static string SelectedColumns(CatalogDefinition catalog) => $"{QuoteColumns(catalog.Columns)}, {VersionColumn}";
+    /// <summary>What a reader of a catalog or of a document kind answers: every column it stores, then the version of the row.</summary>
+    private static string SelectedColumns(IObjectType type) => $"{QuoteColumns(type.Columns)}, {VersionColumn}";
 
     /// <summary>The element of a catalog with the id, with every column the catalog stores.</summary>
-    public SqlStatement Get<T>(Guid id)
-        where T : CatalogElement
+    private SqlStatement Get(CatalogDefinition catalog, Guid id)
     {
-        var catalog = _model.GetCatalog(typeof(T));
         var sql = new SqlText();
         sql.Append($"SELECT {SelectedColumns(catalog)}\nFROM {catalog.QuotedTableName}\nWHERE \"id\" = {sql.Param(id)}");
         return sql.Build();
@@ -261,24 +259,10 @@ public sealed partial class InfobaseSqlBuilder
     }
 
     /// <summary>
-    /// The stored elements of a catalog that match a condition, in the order of the catalog;
-    /// only those that match it, when there is one. A marked element is among them. A page of
-    /// them is answered when an offset or a limit is given: the rows from the offset, at most
-    /// the limit.
-    /// </summary>
-    /// <param name="condition">The condition of the elements, over the stored standard attributes and the requisites.</param>
-    /// <param name="offset">How many rows are left out before the first one answered.</param>
-    /// <param name="limit">How many rows are answered at most; null answers every row.</param>
-    /// <exception cref="ArgumentOutOfRangeException">The offset or the limit is negative.</exception>
-    public SqlStatement Select<T>(Expression<Func<T, bool>>? condition = null, int offset = 0, int? limit = null)
-        where T : CatalogElement =>
-        Query(_model.GetCatalog(typeof(T)), condition is null ? [] : [condition], [], offset, limit);
-
-    /// <summary>
     /// The elements and groups directly under a parent, in the order of the catalog; without a
     /// parent, those of the root. Only those that match a condition, when there is one. A page
-    /// of them is answered when an offset or a limit is given: the rows from the offset, at
-    /// most the limit.
+    /// of them when an offset or a limit is given: the rows from the offset, at most the
+    /// limit.
     /// </summary>
     /// <param name="parent">The parent of the elements and groups; null for the root.</param>
     /// <param name="condition">The condition of the elements and groups, over the stored standard attributes and the requisites.</param>
@@ -383,55 +367,56 @@ public sealed partial class InfobaseSqlBuilder
     }
 
     /// <summary>
-    /// The statement of a query over the elements of a catalog: its conditions joined by AND,
-    /// then its order, the keys it names with the id ending them, or the order of the catalog
-    /// when it names none, then its page. A query without a key and with one condition is the
-    /// statement of <c>Select</c>.
+    /// The statement of a query over the elements of a catalog or the documents of a document
+    /// kind: its conditions joined by AND, then its order, the keys it names with the id ending
+    /// them, or the order of the catalog or of the document kind when it names none, then its
+    /// page. A query without a key and with one condition is the statement of <c>Select</c>.
     /// </summary>
     internal SqlStatement Query(
-        CatalogDefinition catalog,
+        IObjectType type,
         IReadOnlyList<LambdaExpression> conditions,
         IReadOnlyList<(LambdaExpression Key, bool Descending)> keys,
         int offset = 0,
         int? limit = null)
     {
         var sql = new SqlText();
-        sql.Append($"SELECT {SelectedColumns(catalog)}\nFROM {catalog.QuotedTableName}");
-        AppendConditions(sql, catalog, conditions);
-        sql.Append($"\nORDER BY {(keys.Count > 0 ? OrderOf(catalog, keys) : Order(catalog))}");
+        sql.Append($"SELECT {SelectedColumns(type)}\nFROM {type.QuotedTableName}");
+        AppendConditions(sql, type, conditions);
+        sql.Append($"\nORDER BY {(keys.Count > 0 ? OrderOf(type, keys) : type.Order)}");
         Page(sql, offset, limit);
         return sql.Build();
     }
 
     /// <summary>
-    /// The statement that counts the elements of a catalog its conditions match: the count of a
-    /// query, which the keys and the page of the query do not reach.
+    /// The statement that counts the elements of a catalog or the documents of a document kind
+    /// its conditions match: the count of a query, which the keys and the page of the query do
+    /// not reach.
     /// </summary>
-    internal SqlStatement Count(CatalogDefinition catalog, IReadOnlyList<LambdaExpression> conditions)
+    internal SqlStatement Count(IObjectType type, IReadOnlyList<LambdaExpression> conditions)
     {
         var sql = new SqlText();
-        sql.Append($"SELECT count(*)\nFROM {catalog.QuotedTableName}");
-        AppendConditions(sql, catalog, conditions);
+        sql.Append($"SELECT count(*)\nFROM {type.QuotedTableName}");
+        AppendConditions(sql, type, conditions);
         return sql.Build();
     }
 
     // The conditions of a query after WHERE, joined by AND: each compound one is parenthesized as a
     // whole, so that an OR inside it does not reach past the AND. The first stands alone, as the
     // condition of a reader does.
-    private static void AppendConditions(SqlText sql, CatalogDefinition catalog, IReadOnlyList<LambdaExpression> conditions)
+    private static void AppendConditions(SqlText sql, IObjectType type, IReadOnlyList<LambdaExpression> conditions)
     {
         for (var index = 0; index < conditions.Count; index++)
         {
             sql.Append(index == 0 ? "\nWHERE " : " AND ");
-            FilterTranslator.Append(sql, catalog, conditions[index]);
+            FilterTranslator.Append(sql, type, conditions[index]);
         }
     }
 
-    // The order of a query by the keys it names. The id ends it, as it ends the order of the catalog: the
+    // The order of a query by the keys it names. The id ends it, as it ends the order of the catalog or of the document kind: the
     // order is total, so no tie repeats or loses a row between two pages.
-    private static string OrderOf(CatalogDefinition catalog, IReadOnlyList<(LambdaExpression Key, bool Descending)> keys)
+    private static string OrderOf(IObjectType type, IReadOnlyList<(LambdaExpression Key, bool Descending)> keys)
     {
-        var columns = keys.Select(key => FilterTranslator.OrderColumn(catalog, key.Key) + (key.Descending ? " DESC" : string.Empty)).ToList();
+        var columns = keys.Select(key => FilterTranslator.OrderColumn(type, key.Key) + (key.Descending ? " DESC" : string.Empty)).ToList();
         if (columns[^1] != "\"id\"")
         {
             columns.Add("\"id\"");
@@ -682,11 +667,11 @@ public sealed partial class InfobaseSqlBuilder
     // What gives a parameter the type of an id: a parameter whose value is NULL has no type of its own, and PostgreSQL cannot tell it from a test for NULL.
     private const string AsUuid = "::uuid";
 
-    // Whether a value names a stored element of the catalog a requisite refers to, or no element at all: NULL and the empty reference pass.
+    // Whether a value names a stored element of the catalog or a stored document of the document kind a requisite refers to, or nothing at all: NULL and the empty reference pass.
     private string RequisiteIsStored(CatalogField field, string value)
     {
         var noValue = Nullable.GetUnderlyingType(field.ClrType) is not null ? $"{value} IS NULL OR " : string.Empty;
-        return $"({noValue}{value} = {EmptyReference} OR EXISTS (SELECT 1 FROM {_model.GetCatalog(field.Reference!).QuotedTableName} WHERE \"id\" = {value}))";
+        return $"({noValue}{value} = {EmptyReference} OR EXISTS (SELECT 1 FROM {_model.ReferenceTarget(field.Reference!).QuotedTableName} WHERE \"id\" = {value}))";
     }
 
     // The flags that say whether each requisite which is a reference names a stored element, one per requisite, where the store checks references.
@@ -991,28 +976,29 @@ public sealed partial class InfobaseSqlBuilder
     }
 
     /// <summary>
-    /// What refers to an element of the catalog: for every field of a register and of a catalog
-    /// which is a reference to it, how many records or elements hold its id in that field. One
-    /// row per field that holds at least one of them; nothing refers through the other fields.
-    /// In a store that keeps tenants the policy of every table leaves the rows of the other tenants out.
+    /// What refers to an element of the catalog: for every field of a register, of a catalog and
+    /// of a document kind which is a reference to it, how many records, elements or documents
+    /// hold its id in that field. One row per field that holds at least one of them; nothing
+    /// refers through the other fields. In a store that keeps tenants the policy of every table
+    /// leaves the rows of the other tenants out.
     /// </summary>
-    /// <typeparam name="T">Element class of the catalog.</typeparam>
+    /// <param name="catalog">The catalog of the element.</param>
     /// <param name="id">The id of the element.</param>
-    public SqlStatement UsedBy<T>(Guid id)
-        where T : CatalogElement => UsedBy(_model.GetCatalog<T>(), id);
+    private SqlStatement UsedBy(CatalogDefinition catalog, Guid id) => UsedBy(ReferencesTo(catalog.ElementType).ToList(), id);
 
-    private SqlStatement UsedBy(CatalogDefinition catalog, Guid id)
+    /// <summary>
+    /// The statement of what refers to an element or to a document: one row per field among the
+    /// uses that holds its id at least once, in the order of the names, and no row when nothing
+    /// does. The id is a parameter of every branch and of the condition around them.
+    /// </summary>
+    /// <param name="uses">The fields which can refer to it: whether the table is a register, the name of the register, catalog or document kind, the property of the class, and the table and the column that hold the id.</param>
+    /// <param name="id">The id of the element or of the document.</param>
+    private static SqlStatement UsedBy(IReadOnlyList<(bool Register, string Name, string PropertyName, string Table, string ColumnName)> uses, Guid id)
     {
         var sql = new SqlText();
         var parameter = sql.Param(id);
-        var element = catalog.ElementType;
-        var uses = _model.Registers
-            .SelectMany(register => register.Fields.Where(field => field.Reference == element), (register, field) => (Register: true, register.Name, field.PropertyName, Table: register.QuotedTableName, field.ColumnName))
-            .Concat(_model.Catalogs.SelectMany(other => other.Requisites.Where(field => field.Reference == element),
-                (other, field) => (Register: false, other.Name, field.PropertyName, Table: other.QuotedTableName, field.ColumnName)))
-            .ToList();
 
-        // Nothing in the store refers to the catalog: the statement keeps the shape of the answer and says no row.
+        // Nothing in the store refers to it: the statement keeps the shape of the answer and says no row.
         var none = $"SELECT false AS \"is_register\", '' AS \"name\", '' AS \"field\", 0::bigint AS \"count\" WHERE false";
         var branches = uses.Count == 0 ? none : string.Join("\n    UNION ALL\n    ", uses.Select(use =>
             $"SELECT {(use.Register ? "true" : "false")} AS \"is_register\", '{use.Name}' AS \"name\", '{use.PropertyName}' AS \"field\", "
@@ -1746,20 +1732,6 @@ public sealed partial class InfobaseSqlBuilder
         return catalog;
     }
 
-    // The order of the rows of a catalog: by code, else by description, else by id; the id ends a tie.
-    // A row without a code, which only a group can be, comes first, by its description: it sorts as if its code were empty.
-    private static string Order(CatalogDefinition catalog)
-    {
-        if (!catalog.HasCode)
-        {
-            return catalog.HasDescription ? "\"description\", \"id\"" : "\"id\"";
-        }
-
-        if (catalog.HasGroups)
-        {
-            return $"COALESCE(\"code\", ''){(catalog.HasDescription ? ", \"description\"" : string.Empty)}, \"id\"";
-        }
-
-        return "\"code\", \"id\"";
-    }
+    // The order of the rows of a catalog, by code, else by description, else by id, as the catalog defines it.
+    private static string Order(CatalogDefinition catalog) => ((IObjectType)catalog).Order;
 }

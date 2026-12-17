@@ -25,9 +25,9 @@ public sealed class SchemaTests(PostgresFixture fixture)
         Assert.Equal(
             new[]
             {
-                "batch_stock", "batch_stock_totals", "dealer_stock", "dealer_stock_totals", "discounts", "document_prices", "monthly_stock",
-                "monthly_stock_totals", "partner_stock", "partner_stock_totals", "prices", "rates", "sales", "settings", "stock",
-                "stock_reserves", "till", "till_totals",
+                "batch_stock", "batch_stock_totals", "dealer_stock", "dealer_stock_totals", "discounts", "document_prices", "document_reserves",
+                "document_sales", "document_stock", "document_stock_totals", "monthly_stock", "monthly_stock_totals", "partner_stock", "partner_stock_totals",
+                "prices", "rates", "sales", "settings", "stock", "stock_reserves", "till", "till_totals",
             },
             tables.Select(table => table.TableName).ToArray());
     }
@@ -49,9 +49,11 @@ public sealed class SchemaTests(PostgresFixture fixture)
             new[]
             {
                 "ix_batch_stock_dims", "ix_batch_stock_period", "ix_dealer_stock_dims", "ix_dealer_stock_period", "ix_discounts_dims",
-                "ix_document_prices_dims", "ix_monthly_stock_dims", "ix_monthly_stock_period", "ix_partner_stock_dims", "ix_partner_stock_period",
+                "ix_document_prices_dims", "ix_document_reserves_dims", "ix_document_sales_dims", "ix_document_stock_dims", "ix_document_stock_period",
+                "ix_monthly_stock_dims", "ix_monthly_stock_period", "ix_partner_stock_dims", "ix_partner_stock_period",
                 "ix_prices_dims", "ix_rates_dims", "ix_sales_dims", "ix_stock_dims", "ix_till_period", "pk_batch_stock", "pk_batch_stock_totals",
-                "pk_dealer_stock", "pk_dealer_stock_totals", "pk_discounts", "pk_document_prices", "pk_monthly_stock",
+                "pk_dealer_stock", "pk_dealer_stock_totals", "pk_discounts", "pk_document_prices", "pk_document_reserves", "pk_document_sales",
+                "pk_document_stock", "pk_document_stock_totals", "pk_monthly_stock",
                 "pk_monthly_stock_totals", "pk_partner_stock", "pk_partner_stock_totals", "pk_prices", "pk_rates", "pk_sales",
                 "pk_settings", "pk_stock", "pk_stock_reserves", "pk_till", "pk_till_totals",
             },
@@ -161,6 +163,79 @@ public sealed class SchemaTests(PostgresFixture fixture)
     private static SqlStatement OverTheCatalogsOf(InfobaseStore store, string sql) =>
         new(sql, [new NpgsqlParameter("@p0", store.Model.Catalogs.Select(catalog => catalog.Name).ToArray())]);
 
+    // A test of the document kinds reads the tables of its store alone, as one of the catalogs does.
+    private static SqlStatement OverTheDocumentKindsOf(InfobaseStore store, string sql) =>
+        new(sql, [new NpgsqlParameter("@p0", store.Model.Documents.Select(kind => kind.Name).ToArray())]);
+
+    [Fact]
+    public async Task EnsureCreated_creates_every_table_of_the_document_kinds_and_runs_again()
+    {
+        Assert.SkipUnless(fixture.Available, "PostgreSQL is not available");
+        await using var store = fixture.CreateStore();
+        await using var session = await store.OpenSessionAsync(Ct);
+
+        await store.EnsureCreatedAsync(Ct);
+        await store.EnsureCreatedAsync(Ct);
+
+        var tables = await session.QueryAsync<TableNameRow>(OverTheDocumentKindsOf(store, """
+            SELECT table_name FROM information_schema.tables
+            WHERE table_schema = 'doc' AND table_name = ANY(@p0)
+            ORDER BY table_name
+            """), Ct);
+        var indexes = await session.QueryAsync<IndexRow>(OverTheDocumentKindsOf(store, """
+            SELECT indexname AS index_name FROM pg_indexes
+            WHERE schemaname = 'doc' AND tablename = ANY(@p0)
+              AND (indexname LIKE 'pk\_%' OR indexname LIKE 'ix\_%' OR indexname LIKE 'ux\_%')
+            ORDER BY indexname
+            """), Ct);
+
+        Assert.Equal(["document_adjustments", "document_payments", "document_receipts", "document_sale_invoices"], tables.Select(table => table.TableName).ToArray());
+        Assert.Equal(
+            new[]
+            {
+                "ix_document_adjustments_date", "ix_document_payments_date", "ix_document_receipts_date", "ix_document_sale_invoices_date", "pk_document_adjustments", "pk_document_payments", "pk_document_receipts",
+                "pk_document_sale_invoices", "ux_document_payments_number", "ux_document_receipts_number", "ux_document_sale_invoices_number",
+            },
+            indexes.Select(index => index.IndexName).ToArray());
+    }
+
+    [Fact]
+    public async Task The_numbers_of_the_documents_are_unique_within_the_period_of_their_date_and_the_date_of_the_documents_is_an_instant()
+    {
+        Assert.SkipUnless(fixture.Available, "PostgreSQL is not available");
+        await using var store = fixture.CreateStore();
+        await using var session = await store.OpenSessionAsync(Ct);
+
+        await store.EnsureCreatedAsync(Ct);
+
+        // The database tells which columns an index stands on: the period of the number comes before the number where the numbers are unique within it.
+        var uniques = await session.QueryAsync<UniqueIndexRow>(OverTheDocumentKindsOf(store, """
+            SELECT c.relname AS index_name,
+                   (SELECT string_agg(pg_get_indexdef(i.indexrelid, k, true), ', ' ORDER BY k)
+                    FROM generate_series(1, i.indnkeyatts) AS k) AS columns
+            FROM pg_index i
+            JOIN pg_class c ON c.oid = i.indexrelid
+            JOIN pg_class t ON t.oid = i.indrelid
+            JOIN pg_namespace n ON n.oid = t.relnamespace
+            WHERE n.nspname = 'doc' AND t.relname = ANY(@p0) AND i.indisunique AND NOT i.indisprimary
+            ORDER BY c.relname
+            """), Ct);
+        var columns = await session.QueryAsync<ColumnRow>(OverTheDocumentKindsOf(store, """
+            SELECT table_name, column_name, data_type, is_nullable AS nullable
+            FROM information_schema.columns
+            WHERE table_schema = 'doc' AND table_name = 'document_receipts' AND column_name IN ('date', 'number_period', 'number', 'posted')
+            ORDER BY ordinal_position
+            """), Ct);
+
+        Assert.Equal(
+            [("ux_document_payments_number", "number"), ("ux_document_receipts_number", "number_period, number"), ("ux_document_sale_invoices_number", "number_period, number")],
+            uniques.Select(index => (index.IndexName, index.Columns)).ToArray());
+        Assert.Equal(
+            [("document_receipts", "number", "character varying", "NO"), ("document_receipts", "number_period", "timestamp with time zone", "NO"),
+             ("document_receipts", "date", "timestamp with time zone", "NO"), ("document_receipts", "posted", "boolean", "NO")],
+            columns.Select(column => (column.TableName, column.ColumnName, column.DataType, column.Nullable)).ToArray());
+    }
+
     public sealed class TableNameRow
     {
         public string TableName { get; set; } = string.Empty;
@@ -178,5 +253,16 @@ public sealed class SchemaTests(PostgresFixture fixture)
         public string Columns { get; set; } = string.Empty;
 
         public string? Predicate { get; set; }
+    }
+
+    public sealed class ColumnRow
+    {
+        public string TableName { get; set; } = string.Empty;
+
+        public string ColumnName { get; set; } = string.Empty;
+
+        public string DataType { get; set; } = string.Empty;
+
+        public string Nullable { get; set; } = string.Empty;
     }
 }

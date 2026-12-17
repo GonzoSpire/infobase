@@ -5,7 +5,7 @@ namespace Infobase;
 
 /// <summary>
 /// Settings of a <see cref="InfobaseStore"/>: the database, the time zone, the tenants, the check
-/// of the references, the registers and the catalogs.
+/// of the references, the registers, the catalogs and the document kinds.
 /// </summary>
 public sealed partial class InfobaseStoreOptions
 {
@@ -21,8 +21,7 @@ public sealed partial class InfobaseStoreOptions
 
     internal bool ReferenceChecks { get; private set; }
 
-
-    /// <summary>Collects the registers and the catalogs of the store.</summary>
+    /// <summary>Collects the registers, the catalogs and the document kinds of the store.</summary>
     internal InfobaseModelBuilder Model => _model;
 
     /// <summary>The connection string of the PostgreSQL database with the tables of the registers.</summary>
@@ -55,9 +54,9 @@ public sealed partial class InfobaseStoreOptions
     /// The store keeps tenants: the rows of one tenant are never seen or changed on behalf of
     /// another, which PostgreSQL enforces by the row-level security of every table. The tenant is
     /// the standard column <paramref name="column"/> of every table, which every key and index
-    /// starts with; a record and an element have no field for it. PostgreSQL fills the column from
-    /// the setting <paramref name="setting"/> of the transaction, which the application sets
-    /// before it reads or writes.
+    /// starts with; a record, an element and a document have no field for it. PostgreSQL fills the
+    /// column from the setting <paramref name="setting"/> of the transaction, which the application
+    /// sets before it reads or writes.
     /// </summary>
     /// <exception cref="InvalidOperationException">A name is not one PostgreSQL takes for it.</exception>
     public InfobaseStoreOptions WithTenancy(string column = "tenant_id", string setting = "infobase.tenant_id")
@@ -67,12 +66,15 @@ public sealed partial class InfobaseStoreOptions
     }
 
     /// <summary>
-    /// The store checks the references of what it writes. A reference is a dimension of a record
-    /// or a requisite of an element of the type <see cref="Ref{TElement}"/>, and in such a store
-    /// a write is refused when one of them names no stored element of its catalog: nothing is
-    /// written to a register, and an element is refused as a missing parent refuses it. Off by
-    /// default: a store whose rows name elements that are gone writes as it did, and every check
-    /// reads the table of the catalog. The empty reference and NULL name no element, and pass.
+    /// The store checks the references of what it writes. A reference is a dimension of a record,
+    /// a requisite of an element or a requisite of a document of the type <see cref="Ref{TElement}"/>,
+    /// and in such a store a write is refused when one of them names no stored element of its
+    /// catalog or no stored document of its document kind: nothing is written to a register, and
+    /// an element or a document is refused as a missing parent refuses an element. The recorder of
+    /// a set of a register which declares its document kinds is read the same way: it has to name
+    /// a stored document of one of them. Off by default: a store whose rows name elements and
+    /// documents that are gone writes as it did, and every check reads the table. The empty
+    /// reference and NULL name nothing, and pass.
     /// </summary>
     public InfobaseStoreOptions WithReferenceChecks()
     {

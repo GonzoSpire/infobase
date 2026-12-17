@@ -6,7 +6,7 @@ namespace Infobase.Catalogs;
 /// description, the parent, the kind and the owner. The name of a predefined element follows
 /// from the declarations of the class.
 /// </summary>
-public abstract class CatalogElement
+public abstract class CatalogElement : IReferenceTarget
 {
     /// <summary>
     /// Id of the element: the key of its table. An element written with none gets one before

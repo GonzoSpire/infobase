@@ -13,13 +13,14 @@ public sealed partial class InfobaseSession
 
     /// <summary>
     /// Writes a set of records. A register subordinate to a recorder loses the records of that
-    /// recorder first; a register with independent write mode replaces the stored records with
-    /// the keys of the written ones, and those matching the filter of the set. A register that
+    /// recorder first; a register with independent write mode replaces the stored records with the
+    /// keys of the written ones, and those matching the filter of the set. A register that
     /// keeps totals gets them corrected by the difference between the records of the set and the
     /// records they replace. In a store that checks references, the references of the set are read
-    /// before anything is written, and the set is refused while one names no stored element. The
-    /// rules of the time zone of the store are read from PostgreSQL once, before the first period
-    /// is rounded: a write which rounds no period reads none.
+    /// before anything is written, and the set is refused while one names no stored element, and
+    /// while the recorder of a register which declares its recorders names no stored document of
+    /// them. The rules of the time zone of the store are read from PostgreSQL once, before the
+    /// first period is rounded: a write which rounds no period reads none.
     /// </summary>
     /// <exception cref="InvalidOperationException">
     /// The set cannot be written: a register subordinate to a recorder has no <c>Recorder</c>, an
@@ -28,13 +29,27 @@ public sealed partial class InfobaseSession
     /// information register or the set of an accumulation register has no period, or the set of
     /// an information register has one. Nothing reaches the database.
     /// Or, in a store that checks references, a reference of a record names no stored element of
-    /// its catalog: nothing is written, in the transaction of the caller too.
+    /// its catalog or no stored document of its document kind, or the recorder of the set names no
+    /// stored document of a declared kind: nothing is written, in the transaction of the caller too.
     /// </exception>
     public async Task WriteAsync<T>(RegisterSet<T> set, CancellationToken cancellationToken = default)
         where T : InformationRecord
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
         var register = _store.Model.Get(typeof(T));
+        await PrepareSetAsync(register, set, cancellationToken);
+        await RunInTransactionAsync(token => WriteCoreAsync(register, set, token), cancellationToken);
+    }
+
+    /// <summary>
+    /// Checks that a set can be written and fills the standard fields of its records, before
+    /// anything is written: the recorder, the periods and the dimensions, then the rounding of the
+    /// periods. A posting of a document prepares every one of its sets this way before it writes
+    /// the document, so that a refusal of a set leaves the registers as they were.
+    /// </summary>
+    private async Task PrepareSetAsync<T>(RegisterDefinition register, RegisterSet<T> set, CancellationToken cancellationToken)
+        where T : InformationRecord
+    {
         Check(register, set);
         RequireTransaction();
 
@@ -52,8 +67,35 @@ public sealed partial class InfobaseSession
         }
 
         Round(register, set, () => _store.Zone);
+    }
 
-        await RunInTransactionAsync(token => WriteCoreAsync(register, set, token), cancellationToken);
+    /// <summary>
+    /// Prepares a set for a posting, and reads what a write refuses the set for before anything
+    /// is written: its references, where the store checks them. The recorder of the set is the
+    /// document of the posting, which the posting writes itself and whose document kind the
+    /// register declares, so it is not looked for. The write of the prepared set follows,
+    /// inside the transaction of the posting.
+    /// </summary>
+    internal async Task PrepareSetForPostingAsync<T>(RegisterSet<T> set, CancellationToken cancellationToken)
+        where T : InformationRecord
+    {
+        var register = _store.Model.Get(typeof(T));
+        await PrepareSetAsync(register, set, cancellationToken);
+        await RequireStoredReferencesAsync(register, set, cancellationToken);
+    }
+
+    /// <summary>
+    /// Writes a set prepared by <see cref="PrepareSetForPostingAsync{T}"/>, without reading its
+    /// references again: in the transaction of the session or of the caller. A posting writes its
+    /// sets this way after the document, and takes the movements of a document from a register by
+    /// an empty set written this way.
+    /// </summary>
+    internal async Task WritePreparedAsync<T>(RegisterSet<T> set, CancellationToken cancellationToken)
+        where T : InformationRecord
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        var register = _store.Model.Get(typeof(T));
+        await RunInTransactionAsync(token => WritePreparedCoreAsync(register, set, token), cancellationToken);
     }
 
     /// <summary>
@@ -394,8 +436,15 @@ public sealed partial class InfobaseSession
     private async Task WriteCoreAsync<T>(RegisterDefinition register, RegisterSet<T> set, CancellationToken cancellationToken)
         where T : InformationRecord
     {
+        await RequireStoredRecorderAsync(register, set.Recorder, cancellationToken);
         await RequireStoredReferencesAsync(register, set, cancellationToken);
+        await WritePreparedCoreAsync(register, set, cancellationToken);
+    }
 
+    /// <summary>Writes the movements of a set whose recorder and references were read, or which a posting vouches for.</summary>
+    private async Task WritePreparedCoreAsync<T>(RegisterDefinition register, RegisterSet<T> set, CancellationToken cancellationToken)
+        where T : InformationRecord
+    {
         if (register.HasTotals)
         {
             await WriteWithTotalsAsync(register, set, cancellationToken);
@@ -406,13 +455,35 @@ public sealed partial class InfobaseSession
     }
 
     /// <summary>
+    /// In a store that checks references, reads that the recorder of a set names a stored
+    /// document of one of the document kinds the register declares, where it declares them. A
+    /// register which declares none takes any id. The read comes first, as nothing is written
+    /// while it fails.
+    /// </summary>
+    /// <exception cref="InvalidOperationException">The recorder of the set names no stored document of a declared kind. Nothing is written.</exception>
+    private async Task RequireStoredRecorderAsync(RegisterDefinition register, Guid? recorder, CancellationToken cancellationToken)
+    {
+        // The movements of a set belong to a document which is stored, where the register says which kinds may write it.
+        if (!_store.ChecksReferences || register.Recorders.Count == 0 || recorder is not { } id)
+        {
+            return;
+        }
+
+        if (await ExecuteScalarAsync(_store.Sql.RecorderIsStored(register, id), cancellationToken) is not true)
+        {
+            throw new InvalidOperationException(RecorderNotStored(register, id));
+        }
+    }
+
+    /// <summary>
     /// In a store that checks references, reads before anything is written that every reference of
-    /// the set names a stored element of its catalog. The read comes first: a write is several
-    /// statements, and a refusal after the first of them would leave a register without the records
-    /// the write replaces, and the totals of a register that keeps them wrong.
+    /// the set names a stored element of its catalog or a stored document of its document kind.
+    /// The read comes first: a write is several statements, and a refusal after the first of them
+    /// would leave a register without the records the write replaces, and the totals of a register
+    /// that keeps them wrong.
     /// </summary>
     /// <exception cref="InvalidOperationException">
-    /// A reference of a record names no stored element. Nothing is written, in the transaction of the caller too.
+    /// A reference of a record names no stored element or document. Nothing is written, in the transaction of the caller too.
     /// </exception>
     private async Task RequireStoredReferencesAsync<T>(RegisterDefinition register, RegisterSet<T> set, CancellationToken cancellationToken)
         where T : InformationRecord
@@ -452,15 +523,24 @@ public sealed partial class InfobaseSession
 
     private string ReferencesNotStored(RegisterDefinition register, RegisterField field, IReadOnlyList<Guid> missing)
     {
-        var catalog = _store.Model.GetCatalog(field.Reference!);
+        var target = _store.Model.ReferenceTarget(field.Reference!);
         var role = field.Kind.ToString().ToLowerInvariant();
         var named = missing.Order().ToList();
         var head = $"Nothing was written to the register '{register.Name}': the {role} '{field.PropertyName}' of its records names ";
         return named.Count == 1
-            ? head + $"the element '{named[0]}' of the catalog '{catalog.Name}', which is not stored."
-            : head + $"{named.Count} elements of the catalog '{catalog.Name}' which are not stored: "
+            ? head + $"the {target.Noun} '{named[0]}' of the {target.TypeName} '{target.Name}', which is not stored."
+            : head + $"{named.Count} {target.Noun}s of the {target.TypeName} '{target.Name}' which are not stored: "
                 + string.Join(", ", named.Take(IdsInASentence).Select(id => $"'{id}'"))
                 + (named.Count > IdsInASentence ? $" and {named.Count - IdsInASentence} more." : ".");
+    }
+
+    private static string RecorderNotStored(RegisterDefinition register, Guid recorder)
+    {
+        var kinds = register.Recorders.Select(kind => $"'{kind.Name}'").ToList();
+        return $"Nothing was written to the register '{register.Name}': the recorder '{recorder}' of its set names no stored document "
+            + (kinds.Count == 1
+                ? $"of the document kind {kinds[0]}."
+                : $"of the document kinds {string.Join(", ", kinds)}.");
     }
 
     /// <summary>Writes the movements of a set: the records of its recorder or of its filter go, then the records of the set come.</summary>

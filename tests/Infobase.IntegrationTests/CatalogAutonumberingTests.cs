@@ -381,25 +381,5 @@ public sealed class CatalogAutonumberingTests(PostgresFixture fixture)
     // A code, or a prefix of a code, of a length with a random start: unique over the runs on one server.
     private static string Token(int length) => Guid.NewGuid().ToString("N")[..length].ToUpperInvariant();
 
-    /// <summary>
-    /// Waits until as many backends as given wait for the lock of a code series, or fails ten
-    /// seconds later: the tests of two sessions start their writes together and go on when both wait.
-    /// </summary>
-    private static async Task WaitUntilWaitingAsync(InfobaseSession session, int count)
-    {
-        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
-        timeout.CancelAfter(TimeSpan.FromSeconds(10));
-        while (true)
-        {
-            await using var waiting = new NpgsqlCommand(
-                "SELECT count(*) FROM pg_stat_activity WHERE \"wait_event_type\" = 'Lock' AND \"query\" LIKE 'SELECT pg_advisory_xact_lock%'",
-                session.Connection);
-            if ((long)(await waiting.ExecuteScalarAsync(timeout.Token))! >= count)
-            {
-                return;
-            }
-
-            await Task.Delay(50, timeout.Token);
-        }
-    }
+    private static Task WaitUntilWaitingAsync(InfobaseSession session, int count) => TestSupport.WaitUntilWaitingForALockAsync(session, count);
 }

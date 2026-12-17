@@ -1,9 +1,9 @@
 namespace Infobase;
 
-/// <summary>PostgreSQL types of the columns of the tables of the registers and of the catalogs.</summary>
+/// <summary>PostgreSQL types of the columns of the tables of the registers, of the catalogs and of the document kinds.</summary>
 internal static class SqlTypes
 {
-    /// <summary>The PostgreSQL type for the type of a property of a record or of an element.</summary>
+    /// <summary>The PostgreSQL type for the type of a property of a record, of an element or of a document.</summary>
     public static string FromClr(Type type)
     {
         var declared = Nullable.GetUnderlyingType(type) ?? type;

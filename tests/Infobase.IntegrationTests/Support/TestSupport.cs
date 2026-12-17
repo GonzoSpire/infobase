@@ -1,6 +1,7 @@
 using Infobase;
 using Infobase.Registers;
 using Infobase.Tests.Samples;
+using Npgsql;
 
 namespace Infobase.IntegrationTests.Support;
 
@@ -34,6 +35,43 @@ public static class TestSupport
             // A write that the cancel or the refusal of the test ended is its consequence, never its cause.
         }
     }
+
+    /// <summary>
+    /// Waits until as many backends as given wait for the lock of a series, of a code or of a
+    /// number, or fails ten seconds later: the tests of two sessions start their writes together
+    /// and go on when both wait.
+    /// </summary>
+    public static async Task WaitUntilWaitingForALockAsync(InfobaseSession session, int count)
+    {
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
+        timeout.CancelAfter(TimeSpan.FromSeconds(10));
+        while (true)
+        {
+            await using var waiting = new NpgsqlCommand(
+                "SELECT count(*) FROM pg_stat_activity WHERE \"wait_event_type\" = 'Lock' AND \"query\" LIKE 'SELECT pg_advisory_xact_lock%'",
+                session.Connection);
+            if ((long)(await waiting.ExecuteScalarAsync(timeout.Token))! >= count)
+            {
+                return;
+            }
+
+            await Task.Delay(50, timeout.Token);
+        }
+    }
+
+    /// <summary>A record set of any sample register for a posting: the posting gives it its recorder and the periods it names none.</summary>
+    public static RegisterSet<T> Movements<T>(params T[] records)
+        where T : InformationRecord
+        => Set(records);
+
+    public static DocumentStockMovement DocumentIncome(Guid warehouse, Guid nomenclature, decimal quantity) =>
+        new() { Movement = MovementType.Income, Warehouse = warehouse, Nomenclature = nomenclature, Quantity = quantity };
+
+    public static DocumentSale Sale(Guid warehouse, decimal quantity) =>
+        new() { Warehouse = warehouse, Quantity = quantity };
+
+    public static DocumentReserve Reserve(Guid warehouse, Guid nomenclature, decimal quantity) =>
+        new() { Warehouse = warehouse, Nomenclature = nomenclature, Quantity = quantity };
 
     public static Price Price(DateTimeOffset period, Guid nomenclature, Guid priceType, decimal value, string? note = null) =>
         new() { Period = period, Nomenclature = nomenclature, PriceType = priceType, Value = value, Note = note };

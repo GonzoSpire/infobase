@@ -129,8 +129,54 @@ public sealed class QueryTests
         Assert.Contains("is not a catalog of this store", Assert.Throws<InvalidOperationException>(() => session.Query<Country>()).Message);
     }
 
+    [Fact]
+    public async Task A_query_over_the_documents_of_a_document_kind_is_the_statement_of_a_reader_with_its_keys_and_its_page()
+    {
+        using var store = CreateDocumentStore();
+        // The connection is never opened: a query that reached the database would fail another way.
+        await using var session = new InfobaseSession(new NpgsqlConnection("Host=localhost"), store);
+
+        var open = session.Query<Receipt>().Where(x => x.Number == "5");
+
+        // Without a key the documents come in the order of the document kind, by their date; a key replaces it, and the id ends it.
+        Assert.Equal(store.Sql.Select<Receipt>(x => x.Number == "5").Text, open.ToStatement().Text);
+        Assert.Contains("ORDER BY \"date\" DESC, \"id\"", open.OrderByDescending(x => x.Date).ToStatement().Text);
+        Assert.Contains("ORDER BY \"number\", \"store\" DESC, \"id\"", open.OrderBy(x => x.Number).ThenByDescending(x => x.Store).ToStatement().Text);
+        Assert.Contains("ORDER BY \"date\", \"id\"\nLIMIT @p1\nOFFSET @p2", open.Page(offset: 40, limit: 20).ToStatement().Text);
+
+        // The statement is built by the last call: the refusal comes there, before the database is touched.
+        Assert.Equal(
+            "'NumberPrefix' is not a stored field of the document kind 'document_receipts' and cannot be used in its order.",
+            Assert.Throws<NotSupportedException>(() => session.Query<Receipt>().OrderBy(x => x.NumberPrefix).ToStatement()).Message);
+        Assert.Equal(
+            "Only a stored field of the document itself can order the documents of a document kind, like x => x.Number: x.Date.Month.",
+            Assert.Throws<NotSupportedException>(() => session.Query<Receipt>().OrderBy(x => x.Date.Month).ToStatement()).Message);
+        Assert.Equal(
+            "'NumberPrefix' is not a stored field of the document kind 'document_receipts' and cannot be used in its condition.",
+            (await Assert.ThrowsAsync<NotSupportedException>(() => session.Query<Receipt>().Where(x => x.NumberPrefix == "AB").ToListAsync(Ct))).Message);
+
+        // The prefix of a number is no column, and a standard attribute the document kind does not store is no field of a query either.
+        Assert.Equal(
+            "'Number' is not a stored field of the document kind 'document_adjustments' and cannot be used in its condition.",
+            (await Assert.ThrowsAsync<NotSupportedException>(() => session.Query<Adjustment>().Where(x => x.Number == "5").ToListAsync(Ct))).Message);
+        Assert.Equal(
+            "The document itself is not a condition: compare its fields, like x => x.Number == number.",
+            (await Assert.ThrowsAsync<NotSupportedException>(() => session.Query<Receipt>().Where(x => x == null).ToListAsync(Ct))).Message);
+        Assert.Equal(
+            "The query over the document kind 'document_receipts' is ordered already: a key after the first goes by ThenBy or ThenByDescending.",
+            Assert.Throws<InvalidOperationException>(() => open.OrderBy(x => x.Date).OrderBy(x => x.Number)).Message);
+    }
+
     private static InfobaseStore CreateStore() => new(options => options
         .WithConnectionString("Host=localhost")
         .Catalog<Partner>()
         .Catalog<Country>());
+
+    private static InfobaseStore CreateDocumentStore() => new(options => options
+        .WithConnectionString("Host=localhost")
+        .Catalog<Warehouse>()
+        .Catalog<Partner>()
+        .Document<Receipt>()
+        .Document<SaleInvoice>()
+        .Document<Adjustment>());
 }

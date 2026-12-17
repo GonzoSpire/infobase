@@ -4,7 +4,7 @@ namespace Infobase;
 
 /// <summary>
 /// A class of the model whose marked properties are stored in the columns of a table: a record
-/// class of a register, or an element class of a catalog.
+/// class of a register, an element class of a catalog or a document class of a document kind.
 /// </summary>
 internal interface IMappedType
 {
@@ -15,6 +15,32 @@ internal interface IMappedType
     /// Its marked properties: the name of each, the column that stores it and the property itself.
     /// </summary>
     IReadOnlyList<(string PropertyName, string ColumnName, PropertyInfo Property)> MappedProperties { get; }
+}
+
+/// <summary>
+/// What a catalog and a document kind share, which a condition, an order and a query need: the
+/// table, the columns a reader answers, the order of the rows when no key is named, and the words
+/// their messages call them by.
+/// </summary>
+internal interface IObjectType : IMappedType
+{
+    /// <summary>Name of the catalog or of the document kind, which is the name of its table.</summary>
+    string Name { get; }
+
+    /// <summary>What the type is called after "the" in a message: "catalog" or "document kind".</summary>
+    string TypeName { get; }
+
+    /// <summary>What a row of the table is called in a message: "element" or "document".</summary>
+    string Noun { get; }
+
+    /// <summary>The columns every statement selects or inserts.</summary>
+    IReadOnlyList<string> Columns { get; }
+
+    /// <summary>The table quoted for SQL.</summary>
+    string QuotedTableName { get; }
+
+    /// <summary>The order of the rows when no key is named, as SQL: the id ends it.</summary>
+    string Order { get; }
 }
 
 /// <summary>A property of a class of the model with the column that stores it.</summary>

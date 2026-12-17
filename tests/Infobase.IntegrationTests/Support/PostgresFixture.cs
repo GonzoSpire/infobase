@@ -60,12 +60,13 @@ public sealed class PostgresFixture : IAsyncLifetime
     }
 
     /// <summary>
-    /// A store with every sample register and every sample catalog, which checks the references
-    /// of what is written when <paramref name="checkReferences"/> is true, and rounds the periods
-    /// in the zone of the machine, or in <paramref name="timeZone"/> when one is given. The rules
-    /// of the zone are those PostgreSQL keeps: they are read from the server once for a zone, as a
-    /// session of a store reads them by itself before it rounds a period, and every store of that
-    /// zone gets them here. A test builds its moments on them before it writes.
+    /// A store with every sample register, every sample catalog and every sample document kind,
+    /// which checks the references of what is written when <paramref name="checkReferences"/> is
+    /// true, and rounds the periods in the zone of the machine, or in <paramref name="timeZone"/>
+    /// when one is given. The rules of the zone are those PostgreSQL keeps: they are read from the
+    /// server once for a zone, as a session of a store reads them by itself before it rounds a
+    /// period, and every store of that zone gets them here. A test builds its moments on them
+    /// before it writes.
     /// </summary>
     public InfobaseStore CreateStore(bool checkReferences = false, TimeZoneInfo? timeZone = null)
     {
@@ -96,6 +97,9 @@ public sealed class PostgresFixture : IAsyncLifetime
             .Register<Sale>()
             .Register<Discount>()
             .Register<PartnerStockMovement>()
+            .Register<DocumentStockMovement>()
+            .Register<DocumentSale>()
+            .Register<DocumentReserve>()
             .Catalog<Nomenclature>()
             .Catalog<Unit>()
             .Catalog<Package>()
@@ -111,7 +115,11 @@ public sealed class PostgresFixture : IAsyncLifetime
             .Catalog<Category>()
             .Catalog<Vehicle>()
             .Catalog<Wheel>()
-            .Catalog<Deal>();
+            .Catalog<Deal>()
+            .Document<Receipt>()
+            .Document<SaleInvoice>()
+            .Document<Payment>()
+            .Document<Adjustment>();
 
         if (checkReferences)
         {

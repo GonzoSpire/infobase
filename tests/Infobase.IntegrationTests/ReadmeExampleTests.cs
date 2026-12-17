@@ -1,3 +1,4 @@
+using Infobase.Documents;
 using Infobase.IntegrationTests.Support;
 using Infobase.Registers;
 using Infobase.Tests.Samples;
@@ -116,6 +117,87 @@ public sealed class ReadmeExampleTests(PostgresFixture fixture)
         Assert.Null(await session.GetAsync<Nomenclature>(lenses.Id, Ct));
     }
 
+    // The example of the documents of the README, step for step as it stands there: a receipt is posted with
+    // the movements of the register which declares its kind, read as an element is read, unposted, marked and deleted.
+    // The register and the document kind are the ones the README declares, on the tables it names; the rows are the
+    // documents of the test alone, and a number is known by being set rather than by its digits, as the table is shared.
+    [Fact]
+    public async Task The_example_of_the_documents_in_the_readme_runs_as_it_is_written()
+    {
+        Assert.SkipUnless(fixture.Available, "PostgreSQL is not available");
+        await using var store = new InfobaseStore(options => options
+            .WithConnectionString(fixture.ConnectionString)
+            .WithReferenceChecks()
+            .Register<ReceiptStockMovement>()
+            .Document<ReceiptDocument>());
+        await store.EnsureCreatedAsync(Ct);
+        await store.ReadTimeZoneAsync(Ct);
+        await using var session = await store.OpenSessionAsync(Ct);
+        var receiptDate = store.Local(2026, 3, 18);
+        var warehouse = Guid.NewGuid();
+        var lens = Guid.NewGuid();
+        var frame = Guid.NewGuid();
+
+        var receipt = new ReceiptDocument { Date = receiptDate.AddHours(12), Warehouse = warehouse };
+        await session.PostAsync(new Posting(receipt)
+        {
+            new RegisterSet<ReceiptStockMovement>
+            {
+                Records =
+                {
+                    new ReceiptStockMovement { Movement = MovementType.Income, Warehouse = warehouse, Nomenclature = lens, Quantity = 10m, Amount = 100m },
+                    new ReceiptStockMovement { Movement = MovementType.Income, Warehouse = warehouse, Nomenclature = frame, Quantity = 1m, Amount = 7m },
+                },
+            },
+        }, Ct);
+
+        var posted = await session.FindByNumberAsync<ReceiptDocument>(receipt.Number!, receiptDate, Ct);
+        var ofTheDay = await session.SelectAsync<ReceiptDocument>(x => x.Date >= receiptDate && x.Posted, cancellationToken: Ct);
+        var latest = await session.Query<ReceiptDocument>().OrderByDescending(x => x.Date).Page(limit: 20).ToListAsync(Ct);
+        var movements = await session.UsedByAsync<ReceiptDocument>(receipt.Id, Ct);
+
+        await session.UnpostAsync<ReceiptDocument>(receipt.Id, receipt.Version, Ct);
+        var unposted = await session.GetAsync<ReceiptDocument>(receipt.Id, Ct);
+        await session.SetDeletionMarkAsync<ReceiptDocument>(receipt.Id, cancellationToken: Ct);
+        await session.DeleteAsync<ReceiptDocument>(receipt.Id, cancellationToken: Ct);
+
+        Assert.NotNull(receipt.Number);
+        Assert.Equal(11, receipt.Number.Length);
+        Assert.True(receipt.Posted);
+        Assert.Equal(receipt.Id, posted!.Id);
+        Assert.Contains(ofTheDay, document => document.Id == receipt.Id);
+        Assert.Contains(latest, document => document.Id == receipt.Id);
+        Assert.Equal([("stock", "Recorder", 2L)], movements.Select(use => (use.Name, use.Field, use.Count)).ToArray());
+        Assert.False(unposted!.Posted);
+        Assert.Empty(await session.RecordsAsync<ReceiptStockMovement>(x => x.Recorder == receipt.Id, Ct));
+        Assert.Null(await session.GetAsync<ReceiptDocument>(receipt.Id, Ct));
+    }
+
     // A code of the 11 characters the catalog takes, unlike any of another run.
     private static string Code() => Guid.NewGuid().ToString("N")[..11].ToUpperInvariant();
+
+    // The register of the example of the README: the movements of receipts, on the table of stock the samples share.
+    [AccumulationRegister("stock", Recorders = [typeof(ReceiptDocument)])]
+    private sealed class ReceiptStockMovement : AccumulationRecord
+    {
+        [Dimension]
+        public Guid Warehouse { get; set; }
+
+        [Dimension]
+        public Guid Nomenclature { get; set; }
+
+        [Resource]
+        public decimal Quantity { get; set; }
+
+        [Resource]
+        public decimal Amount { get; set; }
+    }
+
+    // The document kind of the example of the README.
+    [Document("receipts", NumberLength = 11, NumberPeriodicity = NumberPeriodicity.Year)]
+    private sealed class ReceiptDocument : Document
+    {
+        [Requisite]
+        public Guid Warehouse { get; set; }
+    }
 }

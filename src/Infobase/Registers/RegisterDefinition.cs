@@ -20,7 +20,8 @@ public sealed class RegisterDefinition : IMappedType
         RegisterPeriodicity? totalsPeriodicity,
         IReadOnlyList<RegisterField> dimensions,
         IReadOnlyList<RegisterField> resources,
-        IReadOnlyList<RegisterField> requisites)
+        IReadOnlyList<RegisterField> requisites,
+        IReadOnlyList<Type> recorderTypes)
     {
         RecordType = recordType;
         Name = name;
@@ -31,6 +32,7 @@ public sealed class RegisterDefinition : IMappedType
         Dimensions = dimensions;
         Resources = resources;
         Requisites = requisites;
+        RecorderTypes = recorderTypes;
         Fields = [.. dimensions, .. resources, .. requisites];
         _keyColumns = HasRecorder
             ? ["recorder", "line_number"]
@@ -75,6 +77,20 @@ public sealed class RegisterDefinition : IMappedType
 
     /// <summary>Whether the table has a column with the direction of the movement.</summary>
     public bool HasMovement => AccumulationKind == AccumulationRegisterKind.Balance;
+
+    /// <summary>
+    /// The document classes the attribute of the register names as its recorders, in their order.
+    /// The model checks that each is a document kind of the store.
+    /// </summary>
+    public IReadOnlyList<Type> RecorderTypes { get; }
+
+    /// <summary>
+    /// The document kinds which declare the register among their recorders, as the model knows
+    /// them: the documents of which may write the register, and whose posting, unposting, delete
+    /// and deletion mark go through it. The model sets it when the store is built; empty when the
+    /// register declares none, and then its recorder is any id.
+    /// </summary>
+    public IReadOnlyList<Documents.DocumentDefinition> Recorders { get; internal set; } = [];
 
     /// <summary>Dimensions: the key of a record and the grouping of the virtual tables.</summary>
     public IReadOnlyList<RegisterField> Dimensions { get; }

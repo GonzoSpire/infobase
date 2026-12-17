@@ -1,5 +1,6 @@
 using System.Data;
 using Infobase.Catalogs;
+using Infobase.Documents;
 using Infobase.IntegrationTests.Support;
 using Infobase.Registers;
 using Infobase.Tests.Samples;
@@ -48,7 +49,7 @@ public sealed class TenancyTests(PostgresFixture fixture) : IAsyncLifetime
                 END IF;
             END
             $infobase$;
-            GRANT USAGE ON SCHEMA "reg", "cat" TO {{AppRole}};
+            GRANT USAGE ON SCHEMA "reg", "cat", "doc" TO {{AppRole}};
             """, connection);
         await command.ExecuteNonQueryAsync(Ct);
         await GrantAsync();
@@ -60,7 +61,7 @@ public sealed class TenancyTests(PostgresFixture fixture) : IAsyncLifetime
         await using var connection = new NpgsqlConnection(fixture.ConnectionString);
         await connection.OpenAsync(Ct);
         await using var command = new NpgsqlCommand(
-            $"GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA \"reg\", \"cat\" TO {AppRole}", connection);
+            $"GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA \"reg\", \"cat\", \"doc\" TO {AppRole}", connection);
         await command.ExecuteNonQueryAsync(Ct);
     }
 
@@ -202,7 +203,7 @@ public sealed class TenancyTests(PostgresFixture fixture) : IAsyncLifetime
                            WHERE p.schemaname = n.nspname AND p.tablename = c.relname AND p.policyname = 'tenant')
             FROM pg_class c
             JOIN pg_namespace n ON n.oid = c.relnamespace
-            WHERE c.relkind = 'r' AND n.nspname IN ('reg', 'cat') AND c.relname LIKE 'tenant\_%'
+            WHERE c.relkind = 'r' AND n.nspname IN ('reg', 'cat', 'doc') AND c.relname LIKE 'tenant\_%'
             ORDER BY n.nspname, c.relname
             """, connection);
         await using var reader = await command.ExecuteReaderAsync(Ct);
@@ -215,11 +216,66 @@ public sealed class TenancyTests(PostgresFixture fixture) : IAsyncLifetime
         Assert.Equal(
             new[]
             {
-                ("cat", "tenant_nomenclature"), ("cat", "tenant_partners"), ("cat", "tenant_units"), ("reg", "tenant_discounts"),
-                ("reg", "tenant_prices"), ("reg", "tenant_stock"), ("reg", "tenant_stock_totals"),
+                ("cat", "tenant_nomenclature"), ("cat", "tenant_partners"), ("cat", "tenant_units"), ("doc", "tenant_receipts"),
+                ("reg", "tenant_discounts"), ("reg", "tenant_prices"), ("reg", "tenant_receipt_stock"), ("reg", "tenant_receipt_stock_totals"),
+                ("reg", "tenant_stock"), ("reg", "tenant_stock_totals"),
             },
             tables.Select(table => (table.Schema, table.Table)).ToArray());
         Assert.All(tables, table => Assert.True(table.Secured, $"{table.Schema}.{table.Table}"));
+    }
+
+    [Fact]
+    public async Task A_document_belongs_to_the_tenant_of_its_transaction_and_every_tenant_numbers_its_documents_apart()
+    {
+        Assert.SkipUnless(fixture.Available, "PostgreSQL is not available");
+        await using var store = CreateStore();
+        var first = Guid.NewGuid();
+        var second = Guid.NewGuid();
+        var prefix = Guid.NewGuid().ToString("N")[..2].ToUpperInvariant();
+
+        var receipt = await InTenantAsync(store, first, async session =>
+        {
+            var document = new TenantReceipt { Date = March15, NumberPrefix = prefix };
+            await session.PostAsync(new Posting(document) { Movements(5m) }, Ct);
+            return document;
+        });
+
+        Assert.Equal(prefix + "000000001", receipt.Number);
+        Assert.True(receipt.Posted);
+
+        // The same number goes into another tenant, which sees neither the document of the first nor its movements.
+        var other = await InTenantAsync(
+            store,
+            second,
+            async session =>
+            {
+                var document = new TenantReceipt { Date = March15, NumberPrefix = prefix };
+                await session.PostAsync(new Posting(document) { Movements(7m) }, Ct);
+                Assert.Null(await session.GetAsync<TenantReceipt>(receipt.Id, Ct));
+                Assert.Empty(await session.RecordsAsync<TenantReceiptStockMovement>(x => x.Recorder == receipt.Id, Ct));
+                return document;
+            });
+
+        Assert.Equal(prefix + "000000001", other.Number);
+        Assert.Equal(5m, await ReceivedAsync(store, first));
+        Assert.Equal(7m, await ReceivedAsync(store, second));
+
+        // A number which another tenant stored is free here: a number is unique within a tenant.
+        await InTenantAsync(
+            store,
+            second,
+            session => session.InsertAsync(new TenantReceipt { Date = March15, Number = prefix + "000000007" }, Ct));
+        var given = await InTenantAsync(
+            store,
+            first,
+            async session =>
+            {
+                var document = new TenantReceipt { Date = March15, Number = prefix + "000000007" };
+                await session.InsertAsync(document, Ct);
+                return document.Number;
+            });
+
+        Assert.Equal(prefix + "000000007", given);
     }
 
     [Fact]
@@ -510,9 +566,11 @@ public sealed class TenancyTests(PostgresFixture fixture) : IAsyncLifetime
             .Register<TenantPrice>()
             .Register<TenantStockMovement>()
             .Register<TenantDiscount>()
+            .Register<TenantReceiptStockMovement>()
             .Catalog<TenantNomenclature>()
             .Catalog<TenantUnit>()
-            .Catalog<TenantPartner>();
+            .Catalog<TenantPartner>()
+            .Document<TenantReceipt>();
 
         if (checkReferences)
         {
@@ -608,4 +666,16 @@ public sealed class TenancyTests(PostgresFixture fixture) : IAsyncLifetime
             store,
             tenant,
             async session => Assert.Single(await session.BalanceAsync<TenantStockMovement>(March17, cancellationToken: Ct)).Quantity);
+
+    // Goods received into the store of a receipt: the movements of a posting, whose recorder the posting gives.
+    private static RegisterSet<TenantReceiptStockMovement> Movements(decimal quantity) => new()
+    {
+        Records = { new TenantReceiptStockMovement { Movement = MovementType.Income, Store = "main", Quantity = quantity } },
+    };
+
+    private Task<decimal> ReceivedAsync(InfobaseStore store, Guid tenant) =>
+        InTenantAsync(
+            store,
+            tenant,
+            async session => Assert.Single(await session.BalanceAsync<TenantReceiptStockMovement>(March17, cancellationToken: Ct)).Quantity);
 }

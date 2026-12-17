@@ -6,7 +6,7 @@ namespace Infobase.Catalogs;
 /// One catalog of a model: its element class, its table, its requisites, its predefined
 /// elements and the rules of its elements.
 /// </summary>
-public sealed class CatalogDefinition : IMappedType
+public sealed class CatalogDefinition : IObjectType
 {
     private IReadOnlyList<(string PropertyName, string ColumnName, PropertyInfo Property)>? _mappedProperties;
 
@@ -139,6 +139,30 @@ public sealed class CatalogDefinition : IMappedType
 
     /// <summary>The table quoted for SQL, for example <c>"cat"."nomenclature"</c>.</summary>
     public string QuotedTableName => $"{Naming.Quote("cat")}.{Naming.Quote(Name)}";
+
+    string IObjectType.TypeName => "catalog";
+
+    string IObjectType.Noun => "element";
+
+    // The order of the rows of a catalog: by code, else by description, else by id; the id ends a tie.
+    // A row without a code, which only a group can be, comes first, by its description: it sorts as if its code were empty.
+    string IObjectType.Order
+    {
+        get
+        {
+            if (!HasCode)
+            {
+                return HasDescription ? "\"description\", \"id\"" : "\"id\"";
+            }
+
+            if (HasGroups)
+            {
+                return $"COALESCE(\"code\", ''){(HasDescription ? ", \"description\"" : string.Empty)}, \"id\"";
+            }
+
+            return "\"code\", \"id\"";
+        }
+    }
 
     Type IMappedType.ClrType => ElementType;
 
