@@ -1,4 +1,5 @@
 using Infobase.Catalogs;
+using Infobase.Documents;
 using Infobase.Registers;
 using Infobase.Tests.Samples;
 using Npgsql;
@@ -8,6 +9,8 @@ namespace Infobase.Tests;
 public sealed class TenancyTests
 {
     private const string Tenant = "NULLIF(current_setting('infobase.tenant_id', true), '')::uuid";
+
+    private static readonly Guid Id = Guid.Parse("11111111-1111-1111-1111-111111111111");
 
     private static readonly DateTimeOffset NoonMarch15 = new(2026, 3, 15, 12, 0, 0, TimeSpan.Zero);
 
@@ -161,6 +164,10 @@ public sealed class TenancyTests
     [InlineData("owner")]
     [InlineData("version")]
     [InlineData("predefined")]
+    [InlineData("number")]
+    [InlineData("number_period")]
+    [InlineData("date")]
+    [InlineData("posted")]
     [InlineData("")]
     public void A_column_of_the_tenant_that_a_table_cannot_take_is_rejected(string column)
     {
@@ -378,6 +385,72 @@ public sealed class TenancyTests
             store.Sql.LockSeries(store.Model.GetCatalog<Unit>(), [Guid.NewGuid()]).Text);
     }
 
+    [Fact]
+    public void A_document_is_inserted_with_the_tenant_of_the_transaction_and_its_numbers_are_unique_within_a_tenant()
+    {
+        using var store = new InfobaseStore(options => options
+            .WithConnectionString("Host=localhost")
+            .WithTenancy("customer_id", "app.customer_id")
+            .WithTimeZone(TimeZoneInfo.FindSystemTimeZoneById("UTC"))
+            .Document<TenantReceipt>());
+        var kind = store.Model.GetDocument<TenantReceipt>();
+        var document = new TenantReceipt { Id = Id, Number = "00000000005", Date = NoonMarch15 };
+
+        Assert.Equal(
+            """
+            CREATE SCHEMA IF NOT EXISTS "reg";
+            CREATE SCHEMA IF NOT EXISTS "doc";
+            CREATE TABLE IF NOT EXISTS "doc"."tenant_receipts" (
+                "customer_id" uuid NOT NULL,
+                "id" uuid NOT NULL,
+                "number" varchar(11) NOT NULL,
+                "number_period" timestamptz NOT NULL,
+                "date" timestamptz NOT NULL,
+                "posted" boolean NOT NULL,
+                "deletion_mark" boolean NOT NULL,
+                CONSTRAINT "pk_tenant_receipts" PRIMARY KEY ("customer_id", "id")
+            );
+            CREATE UNIQUE INDEX IF NOT EXISTS "ux_tenant_receipts_number" ON "doc"."tenant_receipts" ("customer_id", "number_period", "number");
+            CREATE INDEX IF NOT EXISTS "ix_tenant_receipts_date" ON "doc"."tenant_receipts" ("customer_id", "date", "id");
+
+            """ + "ALTER TABLE \"doc\".\"tenant_receipts\" ENABLE ROW LEVEL SECURITY;\n"
+            + "ALTER TABLE \"doc\".\"tenant_receipts\" FORCE ROW LEVEL SECURITY;\n"
+            + "DO $infobase$\nBEGIN\n"
+            + "    IF NOT EXISTS (SELECT 1 FROM pg_policies WHERE schemaname = 'doc' AND tablename = 'tenant_receipts' AND policyname = 'tenant') THEN\n"
+            + "        CREATE POLICY \"tenant\" ON \"doc\".\"tenant_receipts\""
+            + " USING (\"customer_id\" = NULLIF(current_setting('app.customer_id', true), '')::uuid);\n"
+            + "    END IF;\nEND\n$infobase$;\n",
+            store.Sql.CreateScript());
+
+        Assert.Equal($"""
+            INSERT INTO "doc"."tenant_receipts" ("customer_id", "id", "number", "number_period", "date", "posted", "deletion_mark")
+            VALUES
+                (NULLIF(current_setting('app.customer_id', true), '')::uuid, @p0, @p1, date_trunc('year', @p2 AT TIME ZONE @p4) AT TIME ZONE @p4, @p2, @p3, false)
+            RETURNING ("xmin"::text)::bigint
+            """, store.Sql.Insert(kind, document, posted: false).Text);
+
+        // The tenant comes from the setting of the transaction: the numbers of one period of one tenant do not wait for those of another.
+        Assert.Equal(
+            "SELECT pg_advisory_xact_lock(hashtextextended('doc.tenant_receipts|' "
+            + "|| extract(epoch FROM date_trunc('year', @p0 AT TIME ZONE @p1) AT TIME ZONE @p1)::text "
+            + "|| '|' || coalesce(NULLIF(current_setting('app.customer_id', true), '')::uuid::text, ''), 0))",
+            store.Sql.LockNumberSeries(kind, NoonMarch15).Text);
+    }
+
+    [Fact]
+    public void A_field_of_a_document_in_the_column_of_the_tenant_is_rejected()
+    {
+        var error = Assert.Throws<InvalidOperationException>(() => new InfobaseStore(options => options
+            .WithConnectionString("Host=localhost")
+            .WithTenancy()
+            .Document<RequisiteInColumnOfTenantDocument>()));
+
+        Assert.Equal(
+            $"The field 'Customer' of '{typeof(RequisiteInColumnOfTenantDocument).FullName}' maps to the column 'tenant_id', which is the tenant of the store: "
+            + "every key starts with it, and no field is stored in it.",
+            error.Message);
+    }
+
     // The row-level security the script writes after a table and its indexes: the policy is created only when no policy of its name is on the table.
     private static string Security(string schema, string table) =>
         $"ALTER TABLE \"{schema}\".\"{table}\" ENABLE ROW LEVEL SECURITY;\n"
@@ -438,6 +511,13 @@ public sealed class TenancyTests
 
     [Catalog("requisite_in_column_of_tenant")]
     private sealed class RequisiteInColumnOfTenant : CatalogElement
+    {
+        [Requisite(ColumnName = "tenant_id")]
+        public Guid Customer { get; set; }
+    }
+
+    [Document("requisite_in_column_of_tenant")]
+    private sealed class RequisiteInColumnOfTenantDocument : Document
     {
         [Requisite(ColumnName = "tenant_id")]
         public Guid Customer { get; set; }

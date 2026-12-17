@@ -6,8 +6,8 @@ namespace Infobase;
 
 /// <summary>
 /// The store of an infobase: the data of one application and the sessions that read and write
-/// them. One store serves the whole application. Today the infobase holds the registers and the
-/// catalogs, with their model and their SQL.
+/// them. One store serves the whole application. Today the infobase holds the registers, the
+/// catalogs and the documents, with their model and their SQL.
 /// </summary>
 public sealed class InfobaseStore : IDisposable, IAsyncDisposable
 {
@@ -20,7 +20,7 @@ public sealed class InfobaseStore : IDisposable, IAsyncDisposable
 
     /// <param name="configure">The settings of the store. Exactly one of a connection string or a data source is required.</param>
     /// <exception cref="InvalidOperationException">
-    /// The settings are incomplete, or a register or a catalog cannot be stored.
+    /// The settings are incomplete, or a register, a catalog or a document kind cannot be stored.
     /// </exception>
     public InfobaseStore(Action<InfobaseStoreOptions> configure)
     {
@@ -40,7 +40,7 @@ public sealed class InfobaseStore : IDisposable, IAsyncDisposable
         _ownsDataSource = options.DataSource is null;
     }
 
-    /// <summary>The registers and the catalogs of the store.</summary>
+    /// <summary>The registers, the catalogs and the document kinds of the store.</summary>
     public InfobaseModel Model { get; }
 
     /// <summary>
@@ -53,12 +53,13 @@ public sealed class InfobaseStore : IDisposable, IAsyncDisposable
     /// <summary>The tenancy of the store, or null when it keeps no tenants.</summary>
     public InfobaseTenancy? Tenancy { get; }
 
-    /// <summary>The SQL of the registers, of the virtual tables and of the catalogs.</summary>
+    /// <summary>The SQL of the registers, of the virtual tables, of the catalogs and of the documents.</summary>
     public InfobaseSqlBuilder Sql { get; }
 
     /// <summary>
     /// Whether the store checks the references of what it writes, as <c>WithReferenceChecks</c>
-    /// asks: the session reads the references of a set of records before it writes.
+    /// asks: the session reads the references of a set of records, and the recorder of its set
+    /// where the register declares its document kinds, before it writes.
     /// </summary>
     internal bool ChecksReferences { get; }
 
@@ -116,8 +117,9 @@ public sealed class InfobaseStore : IDisposable, IAsyncDisposable
     }
 
     /// <summary>
-    /// Creates the schemas and the tables of the registers and the catalogs where they do not exist
-    /// yet, with the row-level security of their tenants when the store keeps them. Adds nothing
+    /// Creates the schemas and the tables of the registers, the catalogs and the document kinds
+    /// where they do not exist yet, with the row-level security of their tenants when the store
+    /// keeps them. Adds nothing
     /// to a table that exists. In a store that keeps no tenants it writes the predefined elements
     /// that are absent, as <see cref="InfobaseSession.WritePredefinedAsync"/> does; in a store that
     /// keeps tenants they are rows of a tenant, and the application writes them when it creates one.

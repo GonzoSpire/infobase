@@ -10,15 +10,16 @@ namespace Infobase;
 
 /// <summary>
 /// Reads the rows of a query into objects: a column fills the property whose name is the
-/// PascalCase form of the column name. Into a record class or an element class, a column of its
-/// table fills the field that stores it, whatever the name of its property: a custom
-/// <c>ColumnName</c> reads back. A property without a column keeps its default value.
+/// PascalCase form of the column name. Into a record class, an element class or a document
+/// class, a column of its table fills the field that stores it, whatever the name of its
+/// property: a custom <c>ColumnName</c> reads back. A property without a column keeps its
+/// default value.
 /// </summary>
 internal static class Materializer
 {
     private static readonly ConcurrentDictionary<Type, PropertyInfo[]> Properties = new();
 
-    // By record class or element class: the columns of its table follow from the attributes of the class, whatever the store.
+    // By record class, element class or document class: the columns of its table follow from the attributes of the class, whatever the store.
     private static readonly ConcurrentDictionary<Type, Dictionary<string, PropertyInfo>> FieldColumns = new();
 
     /// <summary>Reads every row of a reader into a new object.</summary>
@@ -39,7 +40,7 @@ internal static class Materializer
     /// Reads every row of a reader into a new object.
     /// </summary>
     /// <param name="reader">The rows to read.</param>
-    /// <param name="mapped">The register or the catalog of the rows when they are records or elements, or null for a class of the application.</param>
+    /// <param name="mapped">The register, the catalog or the document kind of the rows when they are records, elements or documents, or null for a class of the application.</param>
     /// <param name="cancellationToken">Cancels the reading.</param>
     public static async Task<List<TRow>> ReadAsync<TRow>(DbDataReader reader, IMappedType? mapped, CancellationToken cancellationToken)
     {

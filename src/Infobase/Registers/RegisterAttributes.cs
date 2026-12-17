@@ -17,6 +17,15 @@ public sealed class InformationRegisterAttribute(string name) : Attribute
 
     /// <summary>Write mode of the register. Independent by default.</summary>
     public RegisterWriteMode WriteMode { get; init; }
+
+    /// <summary>
+    /// The document classes whose documents write the register, as the list of recorders of a
+    /// register of 1C:Enterprise does. A register which declares some takes a stored document of
+    /// one of them for the recorder of a set, in a store that checks references; one which
+    /// declares none takes any id. A register with independent write mode has no recorder and
+    /// declares none.
+    /// </summary>
+    public Type[] Recorders { get; init; } = [];
 }
 
 /// <summary>Marks a record class as an accumulation register and names its table.</summary>
@@ -33,6 +42,14 @@ public sealed class AccumulationRegisterAttribute(string name) : Attribute
 
     /// <summary>Balance or turnover. Balance by default.</summary>
     public AccumulationRegisterKind Kind { get; init; }
+
+    /// <summary>
+    /// The document classes whose documents write the register, as the list of recorders of a
+    /// register of 1C:Enterprise does. In a store that checks references a set of the register is
+    /// refused when its recorder names no stored document of one of them; a register which
+    /// declares none takes any id.
+    /// </summary>
+    public Type[] Recorders { get; init; } = [];
 
     /// <summary>
     /// Periodicity of the intervals of the totals table of a balance register, or

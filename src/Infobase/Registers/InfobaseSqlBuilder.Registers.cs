@@ -549,9 +549,10 @@ public sealed partial class InfobaseSqlBuilder
     }
 
     /// <summary>
-    /// The ids among the given ones that name no stored element of the catalog a field refers to:
-    /// what a write refuses before it writes anything. In a store that keeps tenants the policy of
-    /// the table of the catalog leaves the elements of the other tenants out.
+    /// The ids among the given ones that name no stored element of the catalog or no stored
+    /// document of the document kind a field refers to: what a write refuses before it writes
+    /// anything. In a store that keeps tenants the policy of the table leaves the rows of the
+    /// other tenants out.
     /// </summary>
     /// <param name="field">A field of the register which is a reference.</param>
     /// <param name="ids">The ids the records of the set hold in the field, each once.</param>
@@ -560,7 +561,7 @@ public sealed partial class InfobaseSqlBuilder
         var sql = new SqlText();
         sql.Append("SELECT DISTINCT \"source\".\"id\"\n")
             .Append($"FROM unnest({sql.ParamArray(typeof(Guid), ids.Select(id => (object?)id).ToArray())}) AS \"source\" (\"id\")\n")
-            .Append($"WHERE NOT EXISTS (SELECT 1 FROM {_model.GetCatalog(field.Reference!).QuotedTableName} \"stored\" WHERE \"stored\".\"id\" = \"source\".\"id\")");
+            .Append($"WHERE NOT EXISTS (SELECT 1 FROM {_model.ReferenceTarget(field.Reference!).QuotedTableName} \"stored\" WHERE \"stored\".\"id\" = \"source\".\"id\")");
         return sql.Build();
     }
 

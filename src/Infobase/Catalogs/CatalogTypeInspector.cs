@@ -1,5 +1,6 @@
 using System.Reflection;
 using System.Text.RegularExpressions;
+using Infobase.Documents;
 using Infobase.Registers;
 
 namespace Infobase.Catalogs;
@@ -28,12 +29,18 @@ public static class CatalogTypeInspector
         var attribute = type.GetCustomAttribute<CatalogAttribute>(inherit: false)
             ?? throw new InvalidOperationException($"'{type.FullName}' has no [Catalog] attribute.");
 
-        // A class is one of them: an element class of a catalog or a record class of a register.
+        // A class is one of them: an element class of a catalog, a record class of a register or a document class of a document kind.
         if (type.IsDefined(typeof(InformationRegisterAttribute), inherit: false)
             || type.IsDefined(typeof(AccumulationRegisterAttribute), inherit: false))
         {
             throw new InvalidOperationException(
                 $"'{type.FullName}' has both [Catalog] and a register attribute; a class is one of them, an element class or a record class.");
+        }
+
+        if (type.IsDefined(typeof(DocumentAttribute), inherit: false))
+        {
+            throw new InvalidOperationException(
+                $"'{type.FullName}' has both [Catalog] and [Document]; a class is one of them, an element class or a document class.");
         }
 
         if (!type.IsClass || type.IsAbstract || type.GetConstructor(Type.EmptyTypes) is null)

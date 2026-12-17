@@ -1,6 +1,7 @@
 using System.Reflection;
 using System.Text.RegularExpressions;
 using Infobase.Catalogs;
+using Infobase.Documents;
 
 namespace Infobase.Registers;
 
@@ -29,12 +30,19 @@ public static class RegisterTypeInspector
                 $"'{type.FullName}' has both [InformationRegister] and [AccumulationRegister]; a register is one of them.");
         }
 
-        // A class is one of them: an element class of a catalog or a record class of a register.
+        // A class is one of them: a record class of a register, an element class of a catalog or a document class of a document kind.
         if (type.IsDefined(typeof(CatalogAttribute), inherit: false) && (information is not null || accumulation is not null))
         {
             throw new InvalidOperationException(
                 $"'{type.FullName}' has both [Catalog] and {(information is not null ? "[InformationRegister]" : "[AccumulationRegister]")}; "
                 + "a class is one of them, an element class or a record class.");
+        }
+
+        if (type.IsDefined(typeof(DocumentAttribute), inherit: false) && (information is not null || accumulation is not null))
+        {
+            throw new InvalidOperationException(
+                $"'{type.FullName}' has both [Document] and {(information is not null ? "[InformationRegister]" : "[AccumulationRegister]")}; "
+                + "a class is one of them, a document class or a record class.");
         }
 
         if (information is null && accumulation is null)
@@ -72,6 +80,15 @@ public static class RegisterTypeInspector
 
         var periodicity = accumulation is not null ? RegisterPeriodicity.Second : information!.Periodicity;
         var writeMode = accumulation is not null ? RegisterWriteMode.RecorderSubordinate : information!.WriteMode;
+
+        // A register which documents write is subordinate to a recorder: an independent one has no recorder for their documents to be.
+        var recorders = accumulation?.Recorders ?? information!.Recorders;
+        if (recorders.Length > 0 && writeMode == RegisterWriteMode.Independent)
+        {
+            throw new InvalidOperationException(
+                $"'{type.FullName}' has Recorders and independent write mode: a register which documents write is subordinate to a recorder. "
+                + "Set WriteMode to RecorderSubordinate, or leave Recorders out.");
+        }
 
         // The dimensions of a register with independent write mode are part of the key of every record.
         var fields = type.GetProperties(BindingFlags.Public | BindingFlags.Instance)
@@ -139,7 +156,7 @@ public static class RegisterTypeInspector
 
         return new RegisterDefinition(
             type, name, accumulation?.Kind, periodicity, writeMode,
-            keepsTotals ? accumulation!.TotalsPeriodicity : null, dimensions, resources, requisites);
+            keepsTotals ? accumulation!.TotalsPeriodicity : null, dimensions, resources, requisites, recorders);
     }
 
     /// <summary>
