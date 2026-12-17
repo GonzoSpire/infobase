@@ -20,3 +20,9 @@ A register subordinate to a recorder has a `recorder` column, a `uuid`, and it t
 - The kind of the document behind a recorder is neither stored nor answered. It is a difference from 1C:Enterprise, in "Differences from 1C" of the README.
 - A register which declares no recorders is what it was, and the stores and the tests which write a recorder of their own go on as before.
 - The folders of the other areas change where they take what every area shares, and their statements stay as they were: the attributes of a register carry `Recorders`, a reference is resolved to a catalog or to a document kind, and the write of a set is split into its preparation and its writing for a posting.
+
+## Sources
+
+- v8.1c.ru, [Регистр накопления](https://v8.1c.ru/platforma/registr-nakopleniya): «каждая запись регистра связана с определенным документом — регистратором, номером строки этого документа, и датой — периодом».
+- 1C:ИТС, [the types of the applied objects](https://its.1c.ru/db/content/metod8dev/src/platform81/transitq/applied%20objects/i8102465.htm): a reference to a document is typed by its kind, `ДокументСсылка.Счет` and `ДокументСсылка.Накладная`, so that a field which names a document of any of several kinds is a composite type of them.
+- That the `Регистратор` of a record is such a composite type was said from memory and confirmed by the owner in the review of #49: a register is written by documents of several kinds, so its recorder names any of them.

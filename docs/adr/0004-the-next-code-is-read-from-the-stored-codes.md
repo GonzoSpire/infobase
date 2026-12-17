@@ -20,3 +20,9 @@ A catalog can number its elements itself, as in 1C:Enterprise does. An element w
 - A code given to an element stays on the object when the write is refused, as its id does.
 - The greatest code is read backwards from the room the prefix leaves, by the index of the code series, without a check of the form: the planner expects few rows of the form and would read the whole series for it. When the greatest code of the room is of another form, the series is read once more for the form alone.
 - No table, no sequence and no column stands for the numbers: the script is what it was.
+
+## Sources
+
+- 1C:ИТС, «Автонумерация», <https://its.1c.ru/db/content/metod8dev/src/developers/platform/metod/applied/i8102745.htm>: a new code has leading zeros, always, so that the index orders the codes; with a prefix it is the next after the greatest code having the prefix, and without one it is the greatest code with its right numeric part increased, the rest unchanged.
+- 1C:ИТС, «Особенности работы механизма автонумерации», <https://its.1c.ru/db/metod8dev/content/1550/hdoc>: numbers are issued per number space and per prefix, after the greatest issued, which the database is read for once; a number set by hand raises the greatest when it is greater; a greatest number of another form stops the numbering until it is corrected or deleted; and the greatest number is taken again after the greatest one is changed or deleted.
+- 1C:Enterprise Platform FAQ, "Applied objects", <https://kb.1ci.com/1C_Enterprise_Platform/FAQ/Development/Standards/Applied_objects>: the code of a deleted greatest object is given again, and a code is locked from the moment it is issued until the object is written.
